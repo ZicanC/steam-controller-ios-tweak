@@ -1,0 +1,178 @@
+# 真机测试指南
+
+这份指南对应交接文档的第 1–4 步。代码已经在模拟器里（包括模拟器版 LiveContainer）用
+合成数据跑通，但**还没有接触过真实的手柄和 iPad**。协议来自对 SDL 和 Linux 驱动源码的阅读，
+所以第一次真机测试很可能要根据日志调整几处。下面每一步都写了"看到什么算通过"和
+"没通过时把什么发回来"。
+
+所有判断都以日志文件 `SCTweak.log` 为准，它和 dylib 在同一个文件夹里。
+
+## 准备
+
+在 Mac 上构建（需要 Xcode）：
+
+```bash
+make ios testapp probe
+```
+
+得到三样东西：
+
+| 文件 | 用途 |
+|---|---|
+| `build/ios/SCTweak.dylib` | 插件本体 |
+| `build/ios/SCTestApp.ipa` | 测试用的"假游戏"，只用公开 API 读手柄和陀螺仪，并把读到的东西显示在屏幕上 |
+| `build/mac/scprobe` | 在 Mac 上直接连手柄的命令行工具，用的是和插件相同的蓝牙和解析代码 |
+
+如果 `make` 提示找不到 iOS SDK，先执行：
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+```
+
+## 第 0 步（强烈建议先做）：在 Mac 上用 scprobe 连手柄
+
+这一步不需要 iPad，几分钟就能回答最关键的硬件问题：特征值是否存在、IMU 能否被打开、
+各轴方向对不对。
+
+1. 在 Mac 的"系统设置 > 蓝牙"里把手柄配对上。
+2. 运行：
+
+   ```bash
+   ./build/mac/scprobe
+   ```
+
+   第一次运行 macOS 会询问蓝牙权限，允许即可。
+3. 动一动摇杆、按几个键、转动手柄，终端会打印解码后的摇杆、按键和陀螺仪数值。
+
+通过的标志（终端或当前目录下的 `SCTweak.log`）：
+
+- `BLE: GATT table of the Valve service` 后面列出特征值，其中有 `100F6C7A` 或 `100F6C7C`（输入）
+  和 `100F6C34`（命令）。
+- `BLE: first state report (0x45 on …)` 或 `(0x47 on …)`。
+- `core: IMU is live (timestamp advancing)`。
+- `core: IMU timestamp unit confirmed …`（如果写的是 `NOT as documented`，也没关系，插件会自动
+  换算，但请把这一行发给我）。
+- 手柄静置几秒后出现 `core: gyro zero offset learned … |accel| at rest 1.0xx G`。静止时的
+  `|accel|` 应该接近 1.000。
+
+如果这一步就卡住，把 `SCTweak.log` 发回来即可，不用继续往下做。
+
+## 第 1 步：先确认 iPadOS 自己认不认这个手柄
+
+iOS 27 的 GameController 框架里已经有一个 Steam Controller 的内置配置（模拟器里能看到
+`_GCSteam2ControllerProfile` 这个类）。如果 iPadOS 已经原生支持，这个项目需要做的事情就会少
+很多（可能只剩陀螺仪），所以要先看清楚。
+
+1. 在 iPad 的"设置 > 蓝牙"里配对手柄。
+2. 看"设置 > 通用 > 游戏手柄"里是否出现它。
+3. 把 `SCTestApp.ipa` 装进 LiveContainer，**先不挂插件**直接运行：屏幕上的 `controllers:`
+   一行是否已经列出一个手柄？厂商名是什么？按键、摇杆有没有反应？有没有 `GCMotion rot` 这一行？
+
+把这三个观察结果记下来。然后不管结果如何，继续第 2 步。
+
+## 第 2 步：安装插件（对应文档第 1、2 步：连接 + 解析 + 开启 IMU）
+
+1. 把 `SCTweak.dylib` 传到 iPad（隔空投送或"文件"App）。每次都用新构建出来的文件，不要用
+   已经导入过 LiveContainer 的那一份。
+2. LiveContainer > Tweaks > "+" > 新建文件夹，例如 `SteamController`。
+3. 点进这个文件夹 > "+" > Import Tweak > 选 `SCTweak.dylib`。它必须直接放在这个文件夹里。
+4. Apps > 长按 SCTestApp > Settings > Tweak Folder > 选 `SteamController`。
+   确认 "Don't Inject TweakLoader" 是关闭的。
+5. 首次测试用普通的 Run 启动，不要用 Multitask。
+6. 系统询问"LiveContainer 想要使用蓝牙"时选允许。
+
+日志位置："文件"App > 我的 iPad > LiveContainer > Tweaks > SteamController > `SCTweak.log`。
+
+按顺序应当看到这些行：
+
+| 日志行 | 含义 |
+|---|---|
+| `==== SCTweak 0.1.0 …` | 插件被加载了。连这一行都没有，说明 dylib 没被注入（看 LiveContainer 的报错） |
+| `gc: hooks: …` 和 `cm: hooked 29 of 29 …` | 两组 hook 安装成功 |
+| `gc: selftest finished: N passed, 0 failed` | 假手柄机制在这台 iPad 上可用。有 FAIL 的话把那几行发给我 |
+| `gc: probe: the system lists N controller(s) at launch` | 第 1 步的问题在日志里的答案 |
+| `BLE: find pass …` / `BLE: connected to …` | 找到并连上手柄 |
+| `BLE: GATT table of the Valve service …` | 手柄的特征值表（第一次真机测试最有价值的信息之一） |
+| `BLE: first state report …` | 收到第一个 45 字节输入包 |
+| `BLE: write … with response …: ok` 和 `feature write length settled at N bytes` | 开启 IMU 的命令被手柄接受 |
+| `core: IMU is live (timestamp advancing)` | 陀螺仪数据开始流动 |
+| `BLE: report rate … Hz` | 实际回报率 |
+
+之后每隔几秒有一行 `status | …` 汇总。
+
+常见卡点：
+
+- **一直是 `BLE: still looking`**：手柄没有处于"已连接到 iPad"的状态。在"设置 > 蓝牙"里确认
+  它显示"已连接"；或者在配置里设 `bleRescan = 30` 让插件反复扫描。如果手柄的蓝牙名不是以
+  `Steam` 开头，日志里的 `candidate` 行会列出看到的名字，把它填到 `bleNamePrefix`。
+- **连上了但没有 `first state report`**：把 GATT 表那几行发给我。
+- **有输入包但 IMU 不动**（`the IMU timestamp is not advancing`）：先试 `linuxInit = 1`，
+  再试 `featureLen = short`。
+- **日志提示配对信息问题**（`forget the controller in Settings`）：照做，在蓝牙设置里忽略设备
+  后重新配对。
+
+## 第 3 步：假手柄（对应文档第 3 步）
+
+仍然用 SCTestApp，挂着插件运行。
+
+通过的标志：
+
+- 屏幕上 `controllers:` 多出一个 `Xbox Wireless Controller`，并且 `current:` 显示的是它。
+- 推左摇杆、按 A/B/X/Y、肩键、扳机、十字键、两个摇杆按下、Menu/View，屏幕上对应的值都跟着变。
+- `handlers:` 一行里的 `profile`、`rStick`、`A-press` 三个计数在对应操作时会涨
+  （说明"轮询"和"回调"两种读法都通）。
+- 关掉手柄约 2 秒后，屏幕上的手柄消失，`notes:` 一行的 `disconnect` 加一；重新打开后又出现。
+
+需要留意并告诉我的：
+
+- Menu 和 View 是不是和手感相反（可以用 `swapMenuView = 1` 对调）。
+- 背键 L4/L5/R4/R5 是否有反应（它们对应 Xbox Elite 的四个拨片）。
+- 如果第 1 步里系统已经原生列出了手柄：日志里会有一行 `native=…` 说明插件做了什么选择。
+  默认是 `preferNative`（让位给系统的手柄）。想强制用插件的假手柄就设 `native = preferFake`。
+
+## 第 4 步：陀螺仪（对应文档第 4 步）
+
+### 4a. 陀螺仪 → 右摇杆
+
+默认开启（`gyroStick = always`）。在 SCTestApp 里：
+
+- 把手柄像转方向一样**向左转**，右摇杆的 x 应该变**负**；向右转变正。
+- 把手柄**前端抬起**，右摇杆的 y 应该变**正**。
+- 手柄静止时右摇杆回到 0，不应该漂移。
+
+方向反了：`gyroStickInvertX = 1` 或 `gyroStickInvertY = 1`。太灵敏或太迟钝：调
+`gyroStickFullScale`（数值越小越灵敏，默认 200 度/秒打满）。静止时漂移：把手柄平放几秒
+让它学习零点，日志里会出现 `gyro zero offset learned`。
+
+### 4b. CMMotionManager（用 iPad 自身陀螺仪瞄准的游戏）
+
+SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
+
+- 手柄的 IMU 开始工作后，`gyro push` / `dm push` 两行的数值应该来自手柄：
+  转手柄时数值变化，**转 iPad 时不变**。
+- 手柄向左转，瞄准点向左；前端抬起，瞄准点向上。横屏、竖屏各试一次。
+
+方向不对时：
+
+1. 在配置里加 `calibrationLog = 1`，重启。
+2. 依次做三个动作，每个持续两三秒：平放静止；向左转；前端抬起。
+3. 把日志里的 `calib raw gyro …` 那些行发给我，我来给出正确的 `cmGyroMap` / `gcGyroMap`。
+   （想自己试的话：这四个 map 的写法见 `SCTweak.conf.example`。）
+
+## 把什么发回来
+
+最有用的是整份 `SCTweak.log`。如果某一步表现奇怪，再加一份原始数据：
+
+1. 配置里设 `rawDump = 1`，重启，重现问题（十几秒就够）。
+2. 把同一文件夹里的 `SCTweak.raw.log` 一起发回来。
+
+这份原始数据可以在模拟器里原样回放，所以我不需要手柄就能复现和修正问题。
+
+## 现阶段的已知限制
+
+- 只在普通 Run 模式下设计和测试；Multitask（LiveProcess）模式未验证。
+- 只读 `controller.input`（iOS 17 新接口）而不读 `extendedGamepad` 的游戏看不到假手柄的输入。
+- 触控板目前不映射到任何手柄元件（只有触摸和按下可以作为陀螺仪开关）。
+- 震动的字节格式已实现，但没有接到游戏的震动接口上。
+- 自带 SDL 蓝牙 Steam Controller 驱动的游戏里，两套蓝牙代码可能互相干扰；日志会提示，
+  必要时设 `standDownIfSDLBLE = 1`。

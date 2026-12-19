@@ -1,0 +1,98 @@
+# SCTweak settings.
+#
+# Copy this file as "SCTweak.conf" into the same folder as SCTweak.dylib
+# (Files > On My iPad > LiveContainer > Tweaks > <your folder>) and restart the game.
+# Every line is "key = value"; text after # is ignored; keys are not case sensitive.
+# A missing file or a missing key means the default shown here. The log (SCTweak.log,
+# same folder) lists every setting and where its value came from at each launch.
+
+# ---------------------------------------------------------------- General
+
+# enabled = 1               # 0: load but do nothing (to compare with / without the tweak)
+
+# ---------------------------------------------------------------- Gyro -> right stick
+# Turning the controller moves the game's right stick, so gyro aiming works in any game
+# that has a camera on the right stick.
+
+# gyroStick = always        # off | always | hold | release
+#                           #   hold:    only while gyroStickButton is held
+#                           #   release: always, except while gyroStickButton is held
+# gyroStickButton = rpadTouch
+#                           # rpadTouch lpadTouch rpadClick lpadClick rstickTouch lstickTouch
+#                           # rgrip lgrip lt rt lb rb l4 l5 r4 r5 l3 r3 a b x y qam
+#                           # (an unknown name is reported in the log)
+# gyroStickFullScale = 200  # turning speed in degrees/second that gives full stick deflection.
+#                           # Lower = more sensitive.
+# gyroStickDeadZone = 1.5   # degrees/second ignored around rest
+# gyroStickMinOutput = 0    # 0..1; raise (e.g. 0.15) if the game has a large stick dead zone
+#                           # and slow turns do nothing
+# gyroStickCurve = 1        # 1 = linear; above 1 = finer control at slow speeds
+# gyroStickSmoothing = 0.3  # 0 = none .. 0.9 = heavy
+# gyroStickInvertX = 0      # 1 if the camera turns the wrong way
+# gyroStickInvertY = 0      # 1 if up and down are swapped
+# gyroStickSteer = yaw      # yaw: turn the controller like a camera; roll: tilt it like a wheel
+
+# ---------------------------------------------------------------- The controller the game sees
+
+# identity = xbox           # xbox | dualsense | steam | mfi - the name and button glyphs the
+#                           # game is shown. Many games only accept the well-known ones.
+# swapMenuView = 0          # 1: exchange the Menu and View buttons
+# qamButton = none          # none | home | leftBumper | rightBumper - what the "..." button does
+# pauseHandler = 0          # 1: also call the game's old-style pause handler on Menu
+# native = preferNative     # what to do if iPadOS itself lists the Steam Controller as a game
+#                           # controller: preferNative (hide ours) | preferFake (hide the
+#                           # system's) | both
+# gcCurrent = fake          # fake | real - which controller is "current" when the system lists
+#                           # another one as well
+# gcMotion = 1              # 0: do not offer gyro through the controller's own motion profile
+# gcMinPress = 0.05         # seconds a very short press is held so that the game sees it
+# gcUnpublishDelay = 2      # seconds of lost connection before the game is told "disconnected"
+# gcPush = main             # main | ble - thread that updates the fake controller
+# gcSelfTest = 1            # 0: skip the start-up self-test lines in the log
+
+# ---------------------------------------------------------------- Gyro for games that read the
+# iPad's own motion sensors (CoreMotion): the controller's gyro replaces the tablet's.
+
+# cm = whenConnected        # whenConnected | always | off
+# cmAccel = device          # device | controller - where the raw accelerometer comes from
+# cmOrient = auto           # auto | portrait | landscapeLeft | landscapeRight | upsideDown
+
+# ---------------------------------------------------------------- Calibration
+# If a direction is wrong, set calibrationLog = 1, move the controller one way at a time and
+# read the "calib" lines in the log, then change the matching map. A map names, for each
+# output axis in order, which input axis feeds it and with which sign.
+
+# calibrationLog = 0
+# gcGyroMap  = +x+y+z       # controller gyro  -> controller motion profile
+# gcAccelMap = -x-z+y       # controller accel -> controller motion profile
+# cmGyroMap  = +x+z-y       # controller gyro  -> tablet axes (as the screen is held)
+# cmAccelMap = -x-z+y       # controller accel -> tablet axes
+# gyroScale = 1             # multiply all rotation rates
+# accelScale = 1            # multiply all accelerations
+# gyroAutoCalibrate = 1     # learn the gyro's zero offset while the controller lies still
+# fusionKp = 1              # how quickly gravity corrects the computed orientation
+# stickDeadZone = 0.08      # 0..0.9, radial dead zone of both sticks
+# triggerFloor = 0.02       # trigger values below this read 0
+
+# ---------------------------------------------------------------- Bluetooth
+
+# bleNamePrefix = Steam     # Bluetooth name the controller's name must start with
+# input = auto              # auto | 45 | 47 - which of the two input streams to use
+# maintenanceMs = 2000      # how often the "keep the gyro on" command is repeated (250..10000)
+# featureLen = auto         # auto | short | 2..64 - length of command writes
+# featureWriteType = auto   # auto | response | noresponse
+# linuxInit = 0             # 1: also send the two extra commands the Linux driver sends
+# restoreOnExit = 0         # 1: put the controller back into its default mode when the game quits
+# bleRescan = 0             # seconds between repeated scans while no controller is found (0 = scan once)
+# bleSubscribeAll = 0       # 1: log every other notifying characteristic too (diagnosis only)
+# standDownIfSDLBLE = 0     # 1: do nothing in games that bring their own Steam Controller driver
+
+# ---------------------------------------------------------------- Diagnosis
+
+# rawDump = 0               # 1: write every raw report to SCTweak.raw.log (large; for bug reports)
+# source = ble              # ble | synthetic | replay - where reports come from
+# synthPattern = demo       # idle | buttons | yaw | pitch | tap | noimu | demo  (source = synthetic)
+# synthLayout = 45          # 45 | 47
+# synthDelay = 1            # seconds before the synthetic controller "connects"
+# replayFile =              # a SCTweak.raw.log to play back (source = replay)
+# replayLoop = 1

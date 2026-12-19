@@ -1,27 +1,93 @@
 # Steam Controller iOS tweak
 
-A LiveContainer tweak (dylib) that lets apps running inside LiveContainer on a non-jailbroken
-iPad use the 2026 Steam Controller, including its gyro.
+A LiveContainer tweak (one dylib) that lets games running inside LiveContainer on a
+non-jailbroken iPad use the 2026 Steam Controller, including its gyro.
 
-It talks to the controller over Bluetooth LE with CoreBluetooth, parses the raw input reports,
-and hands the result to the game by hooking GameController (a fake `GCController`) and
-`CMMotionManager`.
+What it does inside the game's process:
 
-Status: work in progress. Build and install instructions will be added as the modules land.
+1. connects to the controller over Bluetooth LE with CoreBluetooth and keeps its gyro
+   switched on;
+2. parses the controller's raw 45-byte reports;
+3. shows the game a game controller (a fake `GCController`) with sticks, triggers, d-pad,
+   face, shoulder and back buttons;
+4. gives the game the gyro in two ways: added to the right stick (works in any game with a
+   right-stick camera) and as motion data, both on the controller's own motion profile and
+   in place of the iPad's sensors for games that read `CMMotionManager`.
+
+**Status.** Everything is tested without hardware: unit tests, an end-to-end test in the
+iOS Simulator with generated reports, and the same test inside a simulator build of
+LiveContainer. **It has not yet run against a real controller or a real iPad.** The
+protocol comes from reading SDL and the Linux driver, so the first sessions on hardware are
+expected to need adjustments; the tweak logs what is needed to make them.
+[docs/device-testing.zh.md](docs/device-testing.zh.md) is the checklist for that (Chinese).
+
+## Build
+
+Needs a Mac with Xcode (the iOS SDK). No other dependencies.
+
+```bash
+make ios        # build/ios/SCTweak.dylib   - the tweak, arm64, iOS 15+
+make testapp    # build/ios/SCTestApp.ipa   - the stand-in game (unsigned)
+make probe      # build/mac/scprobe         - try the real controller from the Mac
+make test       # unit tests
+make sim-test   # end-to-end test in the booted iOS Simulator
+```
+
+If `xcrun` cannot find the iOS SDK, point it at Xcode for this shell:
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+```
+
+## Install (LiveContainer)
+
+1. LiveContainer > Tweaks > "+" > New folder (for example `SteamController`).
+2. Open the folder > "+" > Import Tweak > pick `SCTweak.dylib`.
+3. Apps > long-press the game > Settings > Tweak Folder > choose that folder.
+   "Don't Inject TweakLoader" must be off.
+4. Pair the controller in iPadOS Settings > Bluetooth, start the game from LiveContainer,
+   and allow Bluetooth when asked.
+
+The log `SCTweak.log` is written next to the dylib (Files > On My iPad > LiveContainer >
+Tweaks > your folder). Settings go in `SCTweak.conf` in the same folder; see
+[SCTweak.conf.example](SCTweak.conf.example) for every key.
+
+## Try the controller from a Mac first
+
+`scprobe` uses the same Bluetooth and parsing code as the tweak and prints what it decodes,
+which answers most hardware questions in a minute:
+
+```bash
+make probe && ./build/mac/scprobe
+```
+
+Pair the controller with the Mac first. The full log goes to `./SCTweak.log`.
 
 ## Layout
 
-- `TestApp/` — a stand-in "game" that reads input only through public GameController and
-  CoreMotion APIs, used to verify the hooks.
-- `docs/spec/` — protocol and API notes derived from the reference sources.
+- `src/` — the tweak.
+  `SCProtocol` (bytes), `SCMath` (axis maps, sensor fusion, gyro-to-stick), `SCCore` (hub),
+  `SCBLE` (Bluetooth link), `SCGameController` (fake controller), `SCMotion`
+  (`CMMotionManager` redirection), `SCSynthetic` (generated or replayed reports),
+  `SCTweak` (entry point), `SCLog`, `SCConfig`.
+- `TestApp/` — a stand-in game that reads input only through public GameController and
+  CoreMotion API.
+- `tests/`, `scripts/` — unit tests and the simulator end-to-end test.
+- `tools/scprobe.m` — the macOS probe.
+- `docs/spec/` — protocol and API notes; `00-consolidated.md` is the one the code follows.
 
-## Reference sources
+## Sources and credits
 
-Not included in this repository. They are cloned into `refs/` for reading:
+No third-party code is included. The protocol and behaviour were worked out by reading:
 
-- https://github.com/SonicDX12/SteamController-Android
-- https://github.com/LennardKittner/OpenSteamController
-- https://github.com/ddeverill/SteamlessController
-- https://github.com/LiveContainer/LiveContainer
-- https://github.com/libsdl-org/SDL
-- https://github.com/torvalds/linux (`drivers/hid/hid-steam.c`)
+- [SDL](https://github.com/libsdl-org/SDL) (zlib licence) — the Steam Controller ("Triton")
+  HIDAPI driver and its iOS Bluetooth transport; the command sequence used here follows it.
+- [Linux `hid-steam.c`](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-steam.c)
+  — setting numbers and lizard-mode commands.
+- [SteamController-Android](https://github.com/SonicDX12/SteamController-Android) (MIT),
+  [OpenSteamController](https://github.com/LennardKittner/OpenSteamController) (MIT),
+  [SteamlessController](https://github.com/ddeverill/SteamlessController) (MIT).
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer) — how tweaks are loaded.
+
+Not affiliated with Valve or Apple. Steam and Steam Controller are trademarks of Valve
+Corporation.
