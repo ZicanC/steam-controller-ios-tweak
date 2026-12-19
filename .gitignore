@@ -1,0 +1,7 @@
+# Third-party reference sources, cloned for reading only (see README)
+refs/
+# Build products and throwaway experiments
+build/
+scratch/
+.DS_Store
+*.dSYM/
