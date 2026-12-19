@@ -245,10 +245,19 @@ static NSString *Btn(GCControllerButtonInput *b) {
     // Integrate the gyro the way a "gyro aiming" option does: yaw moves the dot
     // horizontally, pitch vertically.
     CMRotationRate rate = dmPull ? dmPull.rotationRate : (gyroPull ? gyroPull.rotationRate : (CMRotationRate){0, 0, 0});
+    // CoreMotion's axes are fixed to the hardware, so a game first turns them into "screen
+    // right" and "screen up" for the way its interface is rotated.
+    double aboutRight = rate.x, aboutUp = rate.y;
+    switch (self.view.window.windowScene.interfaceOrientation) {
+        case UIInterfaceOrientationLandscapeRight:     aboutRight = -rate.y; aboutUp =  rate.x; break;
+        case UIInterfaceOrientationLandscapeLeft:      aboutRight =  rate.y; aboutUp = -rate.x; break;
+        case UIInterfaceOrientationPortraitUpsideDown: aboutRight = -rate.x; aboutUp = -rate.y; break;
+        default: break;
+    }
     if (dt > 0 && dt < 0.2) {
         const double sens = 0.35;
-        _gyroAim.x = fmax(-1, fmin(1, _gyroAim.x - rate.y * dt * sens));
-        _gyroAim.y = fmax(-1, fmin(1, _gyroAim.y + rate.x * dt * sens));
+        _gyroAim.x = fmax(-1, fmin(1, _gyroAim.x - aboutUp * dt * sens));
+        _gyroAim.y = fmax(-1, fmin(1, _gyroAim.y + aboutRight * dt * sens));
     }
     _aim.gyroAim = _gyroAim;
     _aim.stick = pad ? CGPointMake(pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value) : CGPointZero;

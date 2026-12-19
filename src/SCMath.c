@@ -1,0 +1,245 @@
+// SCMath — see SCMath.h.
+
+#include "SCMath.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+static inline double clampd(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+double SCVec3Length(SCVec3 v) { return sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+
+static inline SCVec3 cross(SCVec3 a, SCVec3 b) {
+    return SCVec3Make(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+
+#pragma mark - Axis maps
+
+bool SCAxisMapParse(const char *text, SCAxisMap *out) {
+    if (!text || !out || strlen(text) != 6) return false;
+    SCAxisMap map;
+    bool used[3] = { false, false, false };
+    for (int i = 0; i < 3; i++) {
+        char sign = text[2 * i];
+        int axis = tolower((unsigned char)text[2 * i + 1]) - 'x';
+        if ((sign != '+' && sign != '-') || axis < 0 || axis > 2 || used[axis]) return false;
+        used[axis] = true;
+        map.index[i] = (int8_t)axis;
+        map.sign[i] = sign == '+' ? 1 : -1;
+    }
+    *out = map;
+    return true;
+}
+
+SCVec3 SCAxisMapApply(SCAxisMap map, SCVec3 v) {
+    const double in[3] = { v.x, v.y, v.z };
+    return SCVec3Make(map.sign[0] * in[map.index[0]],
+                      map.sign[1] * in[map.index[1]],
+                      map.sign[2] * in[map.index[2]]);
+}
+
+SCVec3 SCScreenToDevice(SCVec3 s, SCOrientation orientation) {
+    // The device frame is fixed to the hardware (x towards the portrait right edge, y towards
+    // the portrait top). Each case expresses the screen axes in that frame.
+    switch (orientation) {
+        case SCOrientationPortraitUpsideDown: return SCVec3Make(-s.x, -s.y, s.z);
+        case SCOrientationLandscapeRight:     return SCVec3Make( s.y, -s.x, s.z);
+        case SCOrientationLandscapeLeft:      return SCVec3Make(-s.y,  s.x, s.z);
+        case SCOrientationPortrait:
+        default:                              return s;
+    }
+}
+
+#pragma mark - Sticks and triggers
+
+void SCNormalizeStick(int16_t rawX, int16_t rawY, double deadZone, float *outX, float *outY) {
+    double x = clampd(rawX / 32767.0, -1.0, 1.0);
+    double y = clampd(rawY / 32767.0, -1.0, 1.0);
+    double magnitude = sqrt(x * x + y * y);
+    deadZone = clampd(deadZone, 0.0, 0.9);
+
+    if (magnitude <= deadZone || magnitude == 0.0) {
+        *outX = 0; *outY = 0;
+        return;
+    }
+    // Rescale so the output starts at zero at the edge of the dead zone instead of jumping.
+    double scale = (magnitude - deadZone) / (1.0 - deadZone) / magnitude;
+    *outX = (float)clampd(x * scale, -1.0, 1.0);
+    *outY = (float)clampd(y * scale, -1.0, 1.0);
+}
+
+float SCNormalizeTrigger(int16_t raw, bool fullyPulled, double floor) {
+    if (fullyPulled) return 1.0f;
+    double v = clampd(raw / 32767.0, 0.0, 1.0);
+    return v < floor ? 0.0f : (float)v;
+}
+
+#pragma mark - Fusion
+
+// q is (x, y, z, w). The third row of its rotation matrix is the reference "up" axis
+// expressed in the body frame.
+static SCVec3 upInBody(SCQuat q) {
+    return SCVec3Make(2.0 * (q.x * q.z - q.w * q.y),
+                      2.0 * (q.y * q.z + q.w * q.x),
+                      1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+}
+
+static SCQuat normalizeQuat(SCQuat q) {
+    double n = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (n < 1e-12) { SCQuat identity = { 0, 0, 0, 1 }; return identity; }
+    SCQuat r = { q.x / n, q.y / n, q.z / n, q.w / n };
+    return r;
+}
+
+// The rotation with the smallest angle whose "up in body" equals `up` (a unit vector).
+static SCQuat quatFromUp(SCVec3 up) {
+    if (up.z < -0.999999) { SCQuat flipped = { 1, 0, 0, 0 }; return flipped; }
+    SCQuat q = { up.y, -up.x, 0.0, 1.0 + up.z };
+    return normalizeQuat(q);
+}
+
+void SCFusionReset(SCFusion *fusion) {
+    SCQuat identity = { 0, 0, 0, 1 };
+    fusion->q = identity;
+    fusion->initialised = false;
+}
+
+SCVec3 SCFusionGravity(const SCFusion *fusion) {
+    SCVec3 up = upInBody(fusion->q);
+    return SCVec3Make(-up.x, -up.y, -up.z);
+}
+
+void SCFusionUpdate(SCFusion *fusion, SCVec3 rate, SCVec3 accel, double dt, double kp) {
+    double accelMagnitude = SCVec3Length(accel);
+    // Only trust the accelerometer as a gravity reference when it reads about 1 G, i.e. the
+    // controller is not being shaken.
+    bool accelUsable = accelMagnitude > 0.7 && accelMagnitude < 1.3;
+
+    if (!fusion->initialised) {
+        if (!accelUsable) return;
+        SCVec3 down = SCVec3Make(accel.x / accelMagnitude, accel.y / accelMagnitude, accel.z / accelMagnitude);
+        fusion->q = quatFromUp(SCVec3Make(-down.x, -down.y, -down.z));
+        fusion->initialised = true;
+        return;
+    }
+    if (dt <= 0.0) return;
+
+    SCVec3 w = rate;
+    if (accelUsable && kp > 0.0) {
+        SCVec3 measuredDown = SCVec3Make(accel.x / accelMagnitude, accel.y / accelMagnitude, accel.z / accelMagnitude);
+        SCVec3 error = cross(measuredDown, SCFusionGravity(fusion));
+        w.x += kp * error.x; w.y += kp * error.y; w.z += kp * error.z;
+    }
+
+    // q += 0.5 * dt * (q * (w, 0)), Hamilton product.
+    SCQuat q = fusion->q;
+    SCQuat dq = {
+        q.w * w.x + q.y * w.z - q.z * w.y,
+        q.w * w.y + q.z * w.x - q.x * w.z,
+        q.w * w.z + q.x * w.y - q.y * w.x,
+        -q.x * w.x - q.y * w.y - q.z * w.z,
+    };
+    q.x += 0.5 * dt * dq.x; q.y += 0.5 * dt * dq.y; q.z += 0.5 * dt * dq.z; q.w += 0.5 * dt * dq.w;
+    fusion->q = normalizeQuat(q);
+}
+
+#pragma mark - Gyro bias
+
+// A window counts as "still" while every sample stays within this many deg/s of the first
+// one and the accelerometer reads 1 G within the tolerance below.
+static const double kStillRateToleranceDps = 1.0;
+static const double kStillAccelToleranceG  = 0.06;
+static const double kStillWindowSeconds    = 1.5;
+// A real zero offset is a few deg/s at most; anything larger is a steady rotation.
+static const double kMaxPlausibleBiasDps   = 12.0;
+
+void SCGyroBiasReset(SCGyroBias *state) { memset(state, 0, sizeof(*state)); }
+
+SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, double accelMagnitudeG, double dt) {
+    bool still = fabs(accelMagnitudeG - 1.0) < kStillAccelToleranceG;
+    if (still && state->samples > 0) {
+        still = fabs(r.x - state->reference.x) < kStillRateToleranceDps &&
+                fabs(r.y - state->reference.y) < kStillRateToleranceDps &&
+                fabs(r.z - state->reference.z) < kStillRateToleranceDps;
+    }
+
+    if (!still) {
+        state->samples = 0;
+        state->stillSeconds = 0;
+    } else {
+        if (state->samples == 0) {
+            state->reference = r;
+            state->sum = SCVec3Make(0, 0, 0);
+        }
+        state->sum.x += r.x; state->sum.y += r.y; state->sum.z += r.z;
+        state->samples++;
+        state->stillSeconds += dt > 0 ? dt : 0;
+
+        if (state->stillSeconds >= kStillWindowSeconds) {
+            SCVec3 mean = SCVec3Make(state->sum.x / state->samples, state->sum.y / state->samples,
+                                     state->sum.z / state->samples);
+            if (SCVec3Length(mean) < kMaxPlausibleBiasDps) {
+                state->bias = mean;
+                state->hasBias = true;
+            }
+            state->samples = 0;     // start the next window so the estimate keeps tracking
+            state->stillSeconds = 0;
+        }
+    }
+    return SCVec3Make(r.x - state->bias.x, r.y - state->bias.y, r.z - state->bias.z);
+}
+
+#pragma mark - Gyro to right stick
+
+void SCGyroStickReset(SCGyroStick *state) { memset(state, 0, sizeof(*state)); }
+
+void SCGyroStickAccumulate(SCGyroStick *state, const SCGyroStickConfig *config,
+                           SCVec3 rateDps, double dt, bool active) {
+    if (dt <= 0.0) return;
+    state->seconds += dt;
+    if (!active) return;
+    double steer = config->useRollForYaw ? -rateDps.y : rateDps.z;
+    state->yawDegrees   += steer * dt;
+    state->pitchDegrees += rateDps.x * dt;
+}
+
+void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, float *outX, float *outY) {
+    if (state->seconds <= 0.0) {
+        *outX = (float)state->lastX;
+        *outY = (float)state->lastY;
+        return;
+    }
+
+    double yawRate   = state->yawDegrees / state->seconds;
+    double pitchRate = state->pitchDegrees / state->seconds;
+    state->yawDegrees = state->pitchDegrees = state->seconds = 0.0;
+
+    double x = 0.0, y = 0.0;
+    double magnitude = sqrt(yawRate * yawRate + pitchRate * pitchRate);
+    double deadZone = config->deadZoneDps > 0 ? config->deadZoneDps : 0.0;
+    double fullScale = config->fullScaleDps > 1.0 ? config->fullScaleDps : 1.0;
+
+    if (magnitude > deadZone) {
+        double n = clampd((magnitude - deadZone) / fullScale, 0.0, 1.0);
+        if (config->curve > 0.0 && config->curve != 1.0) n = pow(n, config->curve);
+        double minOutput = clampd(config->minOutput, 0.0, 0.95);
+        double deflection = minOutput + (1.0 - minOutput) * n;
+        // Turning left (positive yaw) pushes the stick left; raising the far edge pushes it up.
+        x = -yawRate / magnitude * deflection;
+        y =  pitchRate / magnitude * deflection;
+    }
+    if (config->invertX) x = -x;
+    if (config->invertY) y = -y;
+
+    double s = clampd(config->smoothing, 0.0, 0.95);
+    x = state->lastX * s + x * (1.0 - s);
+    y = state->lastY * s + y * (1.0 - s);
+    if (fabs(x) < 1e-4) x = 0.0;
+    if (fabs(y) < 1e-4) y = 0.0;
+    state->lastX = x;
+    state->lastY = y;
+    *outX = (float)clampd(x, -1.0, 1.0);
+    *outY = (float)clampd(y, -1.0, 1.0);
+}

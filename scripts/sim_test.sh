@@ -1,0 +1,64 @@
+#!/bin/bash
+# End-to-end test in the iOS Simulator, no controller needed.
+#
+# Loads the tweak into the test app with DYLD_INSERT_LIBRARIES, lets the synthetic source
+# play a known pattern of raw reports, and checks what the test app (which only uses public
+# GameController / CoreMotion API, like a game) reports seeing.
+#
+#   scripts/sim_test.sh                 all patterns
+#   scripts/sim_test.sh yaw pitch       just these
+#   SIM_DEVICE=<udid> scripts/sim_test.sh
+#
+# Settings can be overridden per run through the environment, e.g.
+#   SCTWEAK_IDENTITY=steam scripts/sim_test.sh buttons
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+DEVICE="${SIM_DEVICE:-booted}"
+BUNDLE=dev.sctweak.testapp
+DYLIB="$PWD/build/sim/SCTweak.dylib"
+SETTLE_SECONDS="${SETTLE_SECONDS:-6}"
+
+[ -f "$DYLIB" ] || { echo "build/sim/SCTweak.dylib is missing: run 'make sim' first"; exit 2; }
+xcrun simctl install "$DEVICE" build/sim/SCTestApp.app || exit 2
+STATUS="$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE" data)/Documents/sctest_status.json"
+
+# Pass every SCTWEAK_* variable of the caller on to the app.
+forward_settings() {
+    while IFS='=' read -r name value; do
+        export "SIMCTL_CHILD_$name=$value"
+    done < <(env | grep '^SCTWEAK_' || true)
+}
+
+run() {
+    local pattern="$1"
+    xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1
+    rm -f "$STATUS"
+    if [ "$pattern" = baseline ]; then
+        # No tweak at all: what the app sees on its own.
+        ( unset SIMCTL_CHILD_DYLD_INSERT_LIBRARIES; xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
+    else
+        ( forward_settings
+          export SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$DYLIB"
+          export SIMCTL_CHILD_SCTWEAK_SOURCE=synthetic
+          export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern"
+          xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
+    fi
+    sleep "$SETTLE_SECONDS"
+    python3 scripts/check_status.py "$pattern" "$STATUS"
+}
+
+PATTERNS=("$@")
+[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu)
+
+failed=0
+for pattern in "${PATTERNS[@]}"; do
+    run "$pattern" || failed=1
+done
+xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1
+
+echo
+if [ $failed -eq 0 ]; then echo "ALL PASSED"; else echo "SOME CHECKS FAILED (tweak log: build/sim/SCTweak.log)"; fi
+exit $failed

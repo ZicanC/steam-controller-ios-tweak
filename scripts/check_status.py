@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Checks the test app's status file against what a synthetic pattern must produce.
+
+usage: check_status.py <pattern> <path to sctest_status.json>
+
+The expectations are derived from the raw values the pattern sends (see SCSynthetic.m) and
+the default settings, not from the tweak's own output.
+"""
+import json
+import math
+import sys
+
+FAKE_VENDOR = "Xbox Wireless Controller"    # default identity profile
+HUNDRED_DPS = 1638 * 2000 / 32768           # what the pattern's raw gyro value means
+RATE_RAD = math.radians(HUNDRED_DPS)
+# Default gyro stick: 1.5 deg/s dead zone, 200 deg/s full scale.
+STICK_AT_100 = (HUNDRED_DPS - 1.5) / 200
+
+failures = []
+
+
+def check(ok, text):
+    print(("  ok    " if ok else "  FAIL  ") + text)
+    if not ok:
+        failures.append(text)
+
+
+def near(value, expected, tolerance):
+    return value is not None and abs(value - expected) <= tolerance
+
+
+def length(vector):
+    return math.sqrt(sum(c * c for c in vector)) if vector else None
+
+
+def fake_present(s):
+    check(s["controllerCount"] >= 1 and s.get("vendor") == FAKE_VENDOR,
+          f"the fake controller is the one the game uses (vendor {s.get('vendor')!r}, {s['controllerCount']} controllers)")
+    check(s.get("currentVendor") == FAKE_VENDOR, f"+current is the fake (got {s.get('currentVendor')!r})")
+    check(s.get("hasExtendedGamepad"), "it has an extended gamepad profile")
+    check(any(FAKE_VENDOR in e and "connect" in e for e in s["events"]),
+          f"a connect notification named it (events {s['events']})")
+
+
+def motion_overridden(s):
+    cm = s["cm"]
+    check(cm["gyroAvailable"] and cm["deviceMotionAvailable"], "CMMotionManager reports gyro and device motion available")
+    check(cm["gyroActive"] and cm["deviceMotionActive"], "and active after the game started updates")
+    check(cm["gyroPushCalls"] > 30, f"gyro push handler is being called ({cm['gyroPushCalls']} calls)")
+    check(cm["deviceMotionPushCalls"] > 30, f"device-motion push handler is being called ({cm['deviceMotionPushCalls']} calls)")
+    check(near(length(cm["gravity"]), 1.0, 0.02), f"gravity is a unit vector ({cm['gravity']})")
+
+
+def expect_baseline(s):
+    check(s.get("vendor") != FAKE_VENDOR, f"no fake controller without the tweak (vendor {s.get('vendor')!r})")
+    check(not s["cm"]["gyroAvailable"], "the simulator has no gyro of its own")
+    check(s["cm"]["gyroPull"] is None, "and returns no gyro data")
+
+
+def expect_idle(s):
+    fake_present(s)
+    check(s["buttons"] and not any(s["buttons"].values()), "no button is pressed")
+    check(near(s["leftStick"][0], 0, 0.001) and near(s["rightStick"][0], 0, 0.001), "sticks are centred")
+    check(s["triggers"] == [0, 0], "triggers are released")
+    motion_overridden(s)
+    check(near(length(s["cm"]["gyroPull"]), 0, 0.01), f"gyro reads zero at rest ({s['cm']['gyroPull']})")
+    check(s.get("hasGCMotion"), "the fake controller exposes GCMotion")
+
+
+def expect_buttons(s):
+    fake_present(s)
+    b = s["buttons"]
+    pressed = sorted(k for k, v in b.items() if v)
+    check(pressed == ["a", "lb", "menu"], f"exactly A, LB and Menu are pressed (got {pressed})")
+    check(s["dpad"] == [0, 1], f"d-pad up (got {s['dpad']})")
+    # Raw (16384, -16384): 0.7071 deflection, 8 % radial dead zone, rescaled.
+    expected = 0.5 * ((0.70713 - 0.08) / 0.92) / 0.70713
+    check(near(s["leftStick"][0], expected, 0.01) and near(s["leftStick"][1], -expected, 0.01),
+          f"left stick right and down by {expected:.3f} (got {s['leftStick']})")
+    check(near(s["triggers"][0], 0.25, 0.01), f"left trigger a quarter pulled (got {s['triggers'][0]})")
+    check(s["triggers"][1] == 1, f"right trigger fully pulled (got {s['triggers'][1]})")
+    check(near(s["rightStick"][0], 0, 0.001) and near(s["rightStick"][1], 0, 0.001), "right stick centred (no rotation)")
+    check(s["profileHandlerCalls"] > 0, f"the profile valueChangedHandler fired ({s['profileHandlerCalls']} calls)")
+    check(s["pressHandlerCalls"] >= 1, f"button A's pressedChangedHandler fired ({s['pressHandlerCalls']} calls)")
+
+
+def expect_yaw(s):
+    fake_present(s)
+    rx, ry = s["rightStick"]
+    check(near(rx, -STICK_AT_100, 0.03), f"turning left pushes the right stick left by {STICK_AT_100:.3f} (got {rx:.3f})")
+    check(near(ry, 0, 0.01), f"and not vertically (got {ry:.3f})")
+    check(s["elementHandlerCalls"] > 0, f"the right stick's valueChangedHandler fired ({s['elementHandlerCalls']} calls)")
+    motion_overridden(s)
+    cm = s["cm"]
+    for name in ("gyroPull", "gyroPush", "deviceMotionPull", "deviceMotionPush"):
+        check(near(length(cm[name]), RATE_RAD, 0.05), f"CoreMotion {name} is {RATE_RAD:.3f} rad/s in magnitude (got {cm[name]})")
+    check(s["gyroAim"][0] < -0.05, f"a game integrating the gyro aims left (dot at {s['gyroAim']})")
+    rate = s.get("gcMotionRotationRate")
+    check(near(length(rate), RATE_RAD, 0.05), f"GCMotion rotationRate is {RATE_RAD:.3f} rad/s in magnitude (got {rate})")
+
+
+def expect_pitch(s):
+    fake_present(s)
+    rx, ry = s["rightStick"]
+    check(near(ry, STICK_AT_100, 0.03), f"raising the far edge pushes the right stick up by {STICK_AT_100:.3f} (got {ry:.3f})")
+    check(near(rx, 0, 0.01), f"and not sideways (got {rx:.3f})")
+    motion_overridden(s)
+    check(near(length(s["cm"]["gyroPull"]), RATE_RAD, 0.05), f"CoreMotion gyro is {RATE_RAD:.3f} rad/s (got {s['cm']['gyroPull']})")
+    check(s["gyroAim"][1] > 0.05, f"a game integrating the gyro aims up (dot at {s['gyroAim']})")
+
+
+def expect_tap(s):
+    fake_present(s)
+    # A is down for one report (6.7 ms) twice a second; each tap is a press and a release.
+    check(s["pressHandlerCalls"] >= 6 and s["pressHandlerCalls"] % 2 == 0,
+          f"every one-report tap of A was seen as press + release ({s['pressHandlerCalls']} handler calls)")
+
+
+def expect_noimu(s):
+    fake_present(s)
+    check(near(s["rightStick"][0], 0, 0.001) and near(s["rightStick"][1], 0, 0.001), "right stick centred without IMU data")
+    check(s["cm"]["gyroPull"] is None, "CoreMotion is left to the device while the controller's IMU is silent")
+
+
+EXPECTATIONS = {
+    "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
+    "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu,
+}
+
+
+def main():
+    pattern, path = sys.argv[1], sys.argv[2]
+    print(f"[{pattern}]")
+    try:
+        with open(path) as handle:
+            status = json.load(handle)
+    except (OSError, ValueError) as error:
+        print(f"  FAIL  the test app wrote no status file ({error}); it probably did not start")
+        return 1
+    EXPECTATIONS[pattern](status)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

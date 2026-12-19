@@ -1,0 +1,176 @@
+// SCSynthetic — see SCSynthetic.h.
+
+#import "SCSynthetic.h"
+
+#import "SCConfig.h"
+#import "SCCore.h"
+#import "SCLog.h"
+
+// The controller sends roughly this many reports a second over BLE.
+static const double kReportHz = 150.0;
+static const int16_t kOneG = 16384;
+// 100 deg/s in raw gyro counts.
+static const int16_t kHundredDps = 1638;
+
+typedef NS_ENUM(NSInteger, SCPattern) {
+    SCPatternIdle,      // at rest, lying flat
+    SCPatternButtons,   // a fixed set of buttons, sticks and triggers held
+    SCPatternYaw,       // turning left at a steady 100 deg/s
+    SCPatternPitch,     // far edge rising at a steady 100 deg/s
+    SCPatternTap,       // A pressed for a single report twice a second
+    SCPatternNoImu,     // reports arrive but the IMU timestamp never moves
+    SCPatternDemo,      // cycles through everything, for looking at on screen
+};
+
+static dispatch_queue_t gQueue;
+static dispatch_source_t gTimer;
+static SCPattern gPattern;
+static SCReportKind gLayout;
+static uint64_t gTick;
+static BOOL gAnnounced;
+
+static SCPattern patternNamed(NSString *name) {
+    NSDictionary<NSString *, NSNumber *> *names = @{
+        @"idle": @(SCPatternIdle), @"buttons": @(SCPatternButtons), @"yaw": @(SCPatternYaw),
+        @"pitch": @(SCPatternPitch), @"tap": @(SCPatternTap), @"noimu": @(SCPatternNoImu),
+        @"demo": @(SCPatternDemo),
+    };
+    NSNumber *found = names[name.lowercaseString];
+    if (!found) SCLog(@"synthetic: unknown synthPattern '%@', using demo", name);
+    return found ? (SCPattern)found.integerValue : SCPatternDemo;
+}
+
+static void fillButtons(SCRawState *s) {
+    s->buttons = SC_BTN_A | SC_BTN_DPAD_UP | SC_BTN_LB | SC_BTN_MENU | SC_BTN_RT_FULL;
+    s->lx = 16384;  s->ly = -16384;
+    s->trigL = 8192; s->trigR = 32767;
+}
+
+static void fillDemo(SCRawState *s, double t) {
+    double phase = fmod(t, 12.0);
+    if (phase < 2.0) {
+        // rest
+    } else if (phase < 4.0) {                       // left stick circle
+        double a = (phase - 2.0) * M_PI;
+        s->lx = (int16_t)(30000 * cos(a)); s->ly = (int16_t)(30000 * sin(a));
+    } else if (phase < 6.0) {                       // face buttons one after another
+        const uint32_t order[] = { SC_BTN_A, SC_BTN_B, SC_BTN_X, SC_BTN_Y };
+        s->buttons = order[(int)((phase - 4.0) * 2.0) % 4];
+        s->trigL = (int16_t)(32767 * (phase - 4.0) / 2.0);
+    } else if (phase < 9.0) {                       // yaw left then right
+        s->gyro[2] = (int16_t)(kHundredDps * sin((phase - 6.0) * 2.0 * M_PI / 3.0));
+    } else {                                        // pitch up then down
+        s->gyro[0] = (int16_t)(kHundredDps * sin((phase - 9.0) * 2.0 * M_PI / 3.0));
+    }
+}
+
+static void emitReport(void) {
+    double t = gTick / kReportHz;
+    SCRawState s = { 0 };
+    s.kind = gLayout;
+    s.seq = (uint8_t)gTick;
+    s.accel[2] = kOneG;    // lying flat, face up
+
+    switch (gPattern) {
+        case SCPatternIdle:    break;
+        case SCPatternButtons: fillButtons(&s); break;
+        case SCPatternYaw:     s.gyro[2] = kHundredDps; break;
+        case SCPatternPitch:   s.gyro[0] = kHundredDps; break;
+        case SCPatternTap:     if (gTick % 75 == 10) s.buttons = SC_BTN_A; break;
+        case SCPatternNoImu:   break;
+        case SCPatternDemo:    fillDemo(&s, t); break;
+    }
+
+    if (gPattern != SCPatternNoImu) {
+        // Layout A counts microseconds in 32 bits, layout B counts 32 us ticks in 16 bits.
+        double micros = t * 1e6;
+        s.imuTimestamp = gLayout == SCReportStateB ? (uint16_t)(uint64_t)(micros / 32.0) : (uint32_t)(uint64_t)micros;
+    }
+
+    uint8_t bytes[SC_STATE_LEN];
+    SCEncodeState(&s, bytes);
+    SCCoreHandleNotification(gLayout, bytes, sizeof(bytes), SCUptime());
+    if (!gAnnounced) {
+        gAnnounced = YES;
+        SCCoreSetLinkReady(YES);
+    }
+    gTick++;
+}
+
+#pragma mark - Replay
+
+// One line of a raw dump: "<seconds> <kind hex> <payload hex>".
+static BOOL parseDumpLine(NSString *line, double *time, SCReportKind *kind, NSMutableData *payload) {
+    NSArray<NSString *> *parts = [line componentsSeparatedByString:@" "];
+    if (parts.count != 3) return NO;
+    *time = parts[0].doubleValue;
+    unsigned kindValue = 0;
+    if (![[NSScanner scannerWithString:parts[1]] scanHexInt:&kindValue]) return NO;
+    *kind = (SCReportKind)kindValue;
+    NSString *hex = parts[2];
+    if (hex.length % 2) return NO;
+    payload.length = 0;
+    for (NSUInteger i = 0; i < hex.length; i += 2) {
+        unsigned byte = 0;
+        if (![[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(i, 2)]] scanHexInt:&byte]) return NO;
+        uint8_t b = (uint8_t)byte;
+        [payload appendBytes:&b length:1];
+    }
+    return YES;
+}
+
+static void startReplay(NSString *path) {
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSASCIIStringEncoding error:nil];
+    if (!text) {
+        SCLog(@"synthetic: replayFile '%@' could not be read", path);
+        return;
+    }
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    BOOL loop = SCConfigBool(@"replayLoop", YES);
+    SCLog(@"synthetic: replaying %lu lines from %@%@", (unsigned long)lines.count, path, loop ? @" in a loop" : @"");
+
+    dispatch_async(gQueue, ^{
+        NSMutableData *payload = [NSMutableData data];
+        do {
+            double firstTime = -1, startHost = SCUptime();
+            for (NSString *line in lines) {
+                double time; SCReportKind kind;
+                if (!parseDumpLine(line, &time, &kind, payload)) continue;
+                if (firstTime < 0) firstTime = time;
+                double wait = (time - firstTime) - (SCUptime() - startHost);
+                if (wait > 0) [NSThread sleepForTimeInterval:wait];
+                SCCoreHandleNotification(kind, payload.bytes, payload.length, SCUptime());
+                if (!gAnnounced && (kind == SCReportStateA || kind == SCReportStateB)) {
+                    gAnnounced = YES;
+                    SCCoreSetLinkReady(YES);
+                }
+            }
+            if (firstTime < 0) { SCLog(@"synthetic: no usable lines in the replay file"); return; }
+        } while (loop);
+        SCCoreSetLinkReady(NO);
+    });
+}
+
+#pragma mark - Start
+
+void SCSyntheticStart(void) {
+    gQueue = dispatch_queue_create("dev.sctweak.synthetic", DISPATCH_QUEUE_SERIAL);
+
+    if ([SCConfigString(@"source", @"ble").lowercaseString isEqualToString:@"replay"]) {
+        startReplay(SCConfigString(@"replayFile", @""));
+        return;
+    }
+
+    gPattern = patternNamed(SCConfigString(@"synthPattern", @"demo"));
+    gLayout = SCConfigInteger(@"synthLayout", 45) == 47 ? SCReportStateB : SCReportStateA;
+    // A real controller connects some time after the game has started; keep that order.
+    double delay = SCConfigDouble(@"synthDelay", 1.0);
+    SCLog(@"synthetic: generating pattern %ld as report 0x%02x at %.0f Hz after %.1f s (no Bluetooth involved)",
+          (long)gPattern, (unsigned)gLayout, kReportHz, delay);
+
+    gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
+    dispatch_source_set_timer(gTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                              (uint64_t)(NSEC_PER_SEC / kReportHz), NSEC_PER_MSEC / 2);
+    dispatch_source_set_event_handler(gTimer, ^{ emitReport(); });
+    dispatch_resume(gTimer);
+}

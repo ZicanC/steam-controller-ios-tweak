@@ -1,0 +1,429 @@
+// Unit tests for the platform-independent parts: wire format and numerics.
+// Built and run on the Mac by `make test`.
+//
+// Report bytes are written out by hand from the offsets in docs/spec/00-consolidated.md
+// rather than produced with SCEncodeState, so a mistake shared by the encoder and the
+// parser cannot hide.
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "SCMath.h"
+#include "SCProtocol.h"
+
+static int gChecks, gFailures;
+
+#define CHECK(cond) do { \
+    gChecks++; \
+    if (!(cond)) { gFailures++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+#define CHECK_NEAR(a, b, tol) do { \
+    gChecks++; \
+    double _a = (a), _b = (b); \
+    if (fabs(_a - _b) > (tol)) { gFailures++; printf("FAIL %s:%d  %s = %g, expected %g\n", __FILE__, __LINE__, #a, _a, _b); } \
+} while (0)
+
+static void put16(uint8_t *p, int v) { p[0] = (uint8_t)(v & 0xff); p[1] = (uint8_t)((v >> 8) & 0xff); }
+static void put32(uint8_t *p, uint32_t v) { put16(p, (int)(v & 0xffff)); put16(p + 2, (int)(v >> 16)); }
+
+#pragma mark - Protocol
+
+static void testParseLayoutA(void) {
+    uint8_t r[SC_STATE_LEN] = { 0 };
+    r[0] = 0x7f;
+    put32(r + 1, SC_BTN_A | SC_BTN_LB | SC_BTN_MENU);
+    put16(r + 5, 1000);    put16(r + 7, 32767);
+    put16(r + 9, -32768);  put16(r + 11, 12345);
+    put16(r + 13, 300);    put16(r + 15, -400);
+    put16(r + 17, 11);     put16(r + 19, -12);  put16(r + 21, 1300);
+    put16(r + 23, 21);     put16(r + 25, -22);  put16(r + 27, 2300);
+    put32(r + 29, 0x12345678);
+    put16(r + 33, 1);      put16(r + 35, -2);   put16(r + 37, 16384);
+    put16(r + 39, 100);    put16(r + 41, -200); put16(r + 43, 300);
+
+    SCRawState s;
+    CHECK(SCParseState(SCReportStateA, r, sizeof(r), &s));
+    CHECK(s.kind == SCReportStateA);
+    CHECK(s.seq == 0x7f);
+    CHECK(s.buttons == 0x00080041);
+    CHECK(s.trigL == 1000 && s.trigR == 32767);
+    CHECK(s.lx == -32768 && s.ly == 12345 && s.rx == 300 && s.ry == -400);
+    CHECK(s.lpadX == 11 && s.lpadY == -12 && s.lpadPressure == 1300);
+    CHECK(s.rpadX == 21 && s.rpadY == -22 && s.rpadPressure == 2300);
+    CHECK(s.imuTimestamp == 0x12345678);
+    CHECK(s.accel[0] == 1 && s.accel[1] == -2 && s.accel[2] == 16384);
+    CHECK(s.gyro[0] == 100 && s.gyro[1] == -200 && s.gyro[2] == 300);
+}
+
+static void testParseLayoutB(void) {
+    uint8_t r[SC_STATE_LEN] = { 0 };
+    r[0] = 3;
+    put32(r + 1, SC_BTN_STEAM);
+    put16(r + 9, 5);  put16(r + 15, -6);
+    put16(r + 17, 0xbeef);                          // trackpad timestamp, ignored
+    put16(r + 19, 11); put16(r + 21, -12); put16(r + 23, 1300);
+    put16(r + 25, 21); put16(r + 27, -22); put16(r + 29, 2300);
+    put16(r + 31, 0xfff0);                          // 16-bit IMU timestamp
+    put16(r + 33, 7);  put16(r + 37, -16384);
+    put16(r + 39, -1); put16(r + 43, 32767);
+
+    SCRawState s;
+    CHECK(SCParseState(SCReportStateB, r, sizeof(r), &s));
+    CHECK(s.buttons == SC_BTN_STEAM);
+    CHECK(s.lx == 5 && s.ry == -6);
+    CHECK(s.lpadX == 11 && s.lpadY == -12 && s.lpadPressure == 1300);
+    CHECK(s.rpadX == 21 && s.rpadY == -22 && s.rpadPressure == 2300);
+    CHECK(s.imuTimestamp == 0xfff0);
+    CHECK(s.accel[0] == 7 && s.accel[2] == -16384);
+    CHECK(s.gyro[0] == -1 && s.gyro[2] == 32767);
+}
+
+static void testParseRejects(void) {
+    uint8_t r[64] = { 0 };
+    SCRawState s;
+    CHECK(!SCParseState(SCReportStateA, r, 44, &s));
+    CHECK(!SCParseState(SCReportStateA, r, 46, &s));
+    CHECK(!SCParseState(SCReportStateA, r, 20, &s));
+    CHECK(!SCParseState(SCReportBattery, r, SC_STATE_LEN, &s));
+    CHECK(!SCParseState(SCReportUnknown, r, SC_STATE_LEN, &s));
+    CHECK(!SCParseState(SCReportStateA, NULL, SC_STATE_LEN, &s));
+}
+
+static void testEncodeRoundTrip(void) {
+    for (int layout = 0; layout < 2; layout++) {
+        SCRawState in = { 0 };
+        in.kind = layout ? SCReportStateB : SCReportStateA;
+        in.seq = 200; in.buttons = 0x2ABCDEF1;
+        in.trigL = 123; in.trigR = 32000;
+        in.lx = -1; in.ly = 2; in.rx = -32768; in.ry = 32767;
+        in.lpadX = -5; in.lpadY = 6; in.lpadPressure = 65535;
+        in.rpadX = 7; in.rpadY = -8; in.rpadPressure = 1;
+        in.imuTimestamp = layout ? 0xABCD : 0xDEADBEEF;
+        in.accel[0] = -3; in.accel[1] = 4; in.accel[2] = -5;
+        in.gyro[0] = 6; in.gyro[1] = -7; in.gyro[2] = 8;
+
+        uint8_t bytes[SC_STATE_LEN];
+        SCEncodeState(&in, bytes);
+        SCRawState out;
+        CHECK(SCParseState(in.kind, bytes, sizeof(bytes), &out));
+        CHECK(memcmp(&in, &out, sizeof(in)) == 0);
+    }
+}
+
+static void testTimestampDelta(void) {
+    CHECK(SCImuTimestampDeltaMicros(SCReportStateA, 1000, 5032) == 4032);
+    CHECK(SCImuTimestampDeltaMicros(SCReportStateA, 0xFFFFFF00u, 0x00000100u) == 0x200);
+    CHECK(SCImuTimestampDeltaMicros(SCReportStateB, 100, 226) == 126 * 32);
+    CHECK(SCImuTimestampDeltaMicros(SCReportStateB, 0xFFF0, 0x0010) == 0x20 * 32);
+}
+
+static void checkFeature(SCFeatureMessage message, const uint8_t *expected, size_t expectedLength) {
+    uint8_t out[SC_FEATURE_LEN];
+    memset(out, 0xAA, sizeof(out));
+    size_t length = SCBuildFeature(message, out);
+    CHECK(length == expectedLength);
+    CHECK(memcmp(out, expected, expectedLength) == 0);
+    for (size_t i = expectedLength; i < SC_FEATURE_LEN; i++) CHECK(out[i] == 0);
+}
+
+static void testFeatures(void) {
+    const uint8_t maintenance[] = { 0x87, 0x06, 0x09, 0x00, 0x00, 0x30, 0x18, 0x00 };
+    const uint8_t lizardOff[]   = { 0x87, 0x03, 0x09, 0x00, 0x00 };
+    const uint8_t imuOff[]      = { 0x87, 0x03, 0x30, 0x00, 0x00 };
+    const uint8_t watchdogOff[] = { 0x87, 0x06, 0x09, 0x00, 0x00, 0x47, 0x00, 0x00 };
+    const uint8_t clear[]       = { 0x81, 0x00 };
+    const uint8_t defaults[]    = { 0x85, 0x00 };
+    const uint8_t loadDefault[] = { 0x8E, 0x00 };
+    checkFeature(SCFeatureMaintenance, maintenance, sizeof(maintenance));
+    checkFeature(SCFeatureLizardOff, lizardOff, sizeof(lizardOff));
+    checkFeature(SCFeatureImuOff, imuOff, sizeof(imuOff));
+    checkFeature(SCFeatureLizardOffWatchdogOff, watchdogOff, sizeof(watchdogOff));
+    checkFeature(SCFeatureClearDigitalMappings, clear, sizeof(clear));
+    checkFeature(SCFeatureSetDefaultMappings, defaults, sizeof(defaults));
+    checkFeature(SCFeatureLoadDefaultSettings, loadDefault, sizeof(loadDefault));
+
+    uint8_t out[SC_FEATURE_LEN];
+    CHECK(SCBuildFeature(SCFeatureCount, out) == 0);
+}
+
+static void testRumbleAndBattery(void) {
+    uint8_t rumble[SC_RUMBLE_LEN];
+    SCBuildRumble(0x1234, 0xABCD, rumble);
+    const uint8_t expected[] = { 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0xCD, 0xAB, 0x00 };
+    CHECK(memcmp(rumble, expected, sizeof(expected)) == 0);
+
+    uint8_t b[SC_BATTERY_LEN] = { 2, 87, 0x10, 0x0F };
+    SCBattery battery;
+    CHECK(SCParseBattery(b, sizeof(b), &battery));
+    CHECK(battery.chargeState == 2 && battery.percent == 87 && battery.batteryMillivolts == 0x0F10);
+    CHECK(!SCParseBattery(b, 13, &battery));
+}
+
+static void testScale(void) {
+    CHECK_NEAR(32768 * SC_GYRO_DPS_PER_LSB, 2000.0, 1e-9);
+    CHECK_NEAR(32768 * SC_GYRO_RAD_PER_LSB, 2000.0 * M_PI / 180.0, 1e-9);
+    CHECK_NEAR(16384 * SC_ACCEL_G_PER_LSB, 1.0, 1e-12);
+}
+
+#pragma mark - Axis maps
+
+static void testAxisMaps(void) {
+    SCAxisMap map;
+    CHECK(SCAxisMapParse("+x+z-y", &map));
+    SCVec3 v = SCAxisMapApply(map, SCVec3Make(1, 2, 3));
+    CHECK_NEAR(v.x, 1, 0); CHECK_NEAR(v.y, 3, 0); CHECK_NEAR(v.z, -2, 0);
+
+    CHECK(SCAxisMapParse("-X-Z+Y", &map));
+    v = SCAxisMapApply(map, SCVec3Make(1, 2, 3));
+    CHECK_NEAR(v.x, -1, 0); CHECK_NEAR(v.y, -3, 0); CHECK_NEAR(v.z, 2, 0);
+
+    CHECK(!SCAxisMapParse("+x+x+y", &map));     // not a permutation
+    CHECK(!SCAxisMapParse("xyz", &map));
+    CHECK(!SCAxisMapParse("+x+y", &map));
+    CHECK(!SCAxisMapParse("+x+y+w", &map));
+    CHECK(!SCAxisMapParse("*x+y+z", &map));
+    CHECK(!SCAxisMapParse(NULL, &map));
+
+    // The controller lying flat reads +1 G on its raw z axis; through the default
+    // CoreMotion map that must look like a tablet standing upright: gravity along -y.
+    CHECK(SCAxisMapParse("-x-z+y", &map));
+    v = SCAxisMapApply(map, SCVec3Make(0, 0, 1));
+    CHECK_NEAR(v.x, 0, 0); CHECK_NEAR(v.y, -1, 0); CHECK_NEAR(v.z, 0, 0);
+}
+
+static void testScreenToDevice(void) {
+    SCVec3 s = SCVec3Make(1, 2, 3), d;
+    d = SCScreenToDevice(s, SCOrientationPortrait);
+    CHECK(d.x == 1 && d.y == 2 && d.z == 3);
+    d = SCScreenToDevice(s, SCOrientationPortraitUpsideDown);
+    CHECK(d.x == -1 && d.y == -2 && d.z == 3);
+    d = SCScreenToDevice(s, SCOrientationLandscapeRight);
+    CHECK(d.x == 2 && d.y == -1 && d.z == 3);
+    d = SCScreenToDevice(s, SCOrientationLandscapeLeft);
+    CHECK(d.x == -2 && d.y == 1 && d.z == 3);
+
+    // Screen "down" in LandscapeRight (device top pointing left) is the device's -x.
+    d = SCScreenToDevice(SCVec3Make(0, -1, 0), SCOrientationLandscapeRight);
+    CHECK(d.x == -1 && d.y == 0);
+    // UIKit numbering.
+    CHECK(SCOrientationLandscapeRight == 3 && SCOrientationLandscapeLeft == 4);
+}
+
+#pragma mark - Sticks and triggers
+
+static void testSticks(void) {
+    float x, y;
+    SCNormalizeStick(0, 0, 0.08, &x, &y);
+    CHECK(x == 0 && y == 0);
+    SCNormalizeStick(1500, -1500, 0.08, &x, &y);        // 6.5 % deflection: inside the dead zone
+    CHECK(x == 0 && y == 0);
+    SCNormalizeStick(32767, 0, 0.08, &x, &y);
+    CHECK_NEAR(x, 1.0, 1e-6); CHECK(y == 0);
+    SCNormalizeStick(-32768, 0, 0.08, &x, &y);
+    CHECK_NEAR(x, -1.0, 1e-6);
+    SCNormalizeStick(0, 32767, 0.08, &x, &y);            // up stays positive
+    CHECK_NEAR(y, 1.0, 1e-6);
+    SCNormalizeStick(32767, 32767, 0.08, &x, &y);        // corners clamp per axis
+    CHECK(x <= 1.0f && y <= 1.0f && x > 0.99f && y > 0.99f);
+
+    // Just outside the dead zone the output is small, not a jump.
+    SCNormalizeStick((int16_t)(32767 * 0.09), 0, 0.08, &x, &y);
+    CHECK(x > 0 && x < 0.02);
+    // Half deflection, rescaled: (0.5 - 0.08) / 0.92.
+    SCNormalizeStick(16384, 0, 0.08, &x, &y);
+    CHECK_NEAR(x, (16384 / 32767.0 - 0.08) / 0.92, 1e-5);
+}
+
+static void testTriggers(void) {
+    CHECK(SCNormalizeTrigger(0, false, 0.02) == 0);
+    CHECK(SCNormalizeTrigger(300, false, 0.02) == 0);            // below the floor
+    CHECK_NEAR(SCNormalizeTrigger(16384, false, 0.02), 0.5, 1e-4);
+    CHECK_NEAR(SCNormalizeTrigger(32767, false, 0.02), 1.0, 1e-6);
+    CHECK(SCNormalizeTrigger(-5, false, 0.02) == 0);
+    CHECK(SCNormalizeTrigger(20000, true, 0.02) == 1.0f);        // the "fully pulled" switch wins
+}
+
+#pragma mark - Fusion
+
+static void testFusion(void) {
+    SCFusion f;
+    SCFusionReset(&f);
+    SCVec3 g = SCFusionGravity(&f);
+    CHECK_NEAR(g.z, -1, 1e-12);
+
+    // First usable sample sets the attitude outright.
+    SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, -1, 0), 0.004, 1.0);
+    CHECK(f.initialised);
+    g = SCFusionGravity(&f);
+    CHECK_NEAR(g.x, 0, 1e-9); CHECK_NEAR(g.y, -1, 1e-9); CHECK_NEAR(g.z, 0, 1e-9);
+
+    // Pure gyro integration: +1 rad/s about x for a quarter turn takes gravity from -z to -y.
+    SCFusionReset(&f);
+    SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, -1), 0.001, 0.0);
+    for (int i = 0; i < 1571; i++) SCFusionUpdate(&f, SCVec3Make(1, 0, 0), SCVec3Make(0, 0, 0), 0.001, 0.0);
+    g = SCFusionGravity(&f);
+    CHECK_NEAR(g.x, 0, 1e-3); CHECK_NEAR(g.y, -1, 1e-3); CHECK_NEAR(g.z, 0, 2e-3);
+    CHECK_NEAR(f.q.x, 0.7071, 1e-3); CHECK_NEAR(f.q.w, 0.7071, 1e-3);
+
+    // The accelerometer pulls a wrong estimate back to the measured direction.
+    SCFusionReset(&f);
+    SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, -1), 0.004, 1.0);
+    SCVec3 tilted = SCVec3Make(0.6, 0, -0.8);
+    for (int i = 0; i < 5000; i++) SCFusionUpdate(&f, SCVec3Make(0, 0, 0), tilted, 0.004, 1.0);
+    g = SCFusionGravity(&f);
+    CHECK_NEAR(g.x, 0.6, 1e-3); CHECK_NEAR(g.z, -0.8, 1e-3);
+
+    // A shaken controller (not ~1 G) is ignored as a gravity reference.
+    SCFusionReset(&f);
+    SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, -3), 0.004, 1.0);
+    CHECK(!f.initialised);
+
+    // The quaternion stays normalised under long integration.
+    SCFusionReset(&f);
+    SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, -1), 0.004, 1.0);
+    for (int i = 0; i < 100000; i++) SCFusionUpdate(&f, SCVec3Make(3, -2, 5), SCVec3Make(0, 0, -1), 0.004, 1.0);
+    CHECK_NEAR(f.q.x * f.q.x + f.q.y * f.q.y + f.q.z * f.q.z + f.q.w * f.q.w, 1.0, 1e-9);
+}
+
+#pragma mark - Gyro bias
+
+static void testGyroBias(void) {
+    SCGyroBias b;
+    SCGyroBiasReset(&b);
+    SCVec3 offset = SCVec3Make(0.5, -0.3, 0.2), out = offset;
+    for (int i = 0; i < 500; i++) out = SCGyroBiasUpdate(&b, offset, 1.0, 0.004);   // 2 s still
+    CHECK(b.hasBias);
+    CHECK_NEAR(out.x, 0, 1e-9); CHECK_NEAR(out.y, 0, 1e-9); CHECK_NEAR(out.z, 0, 1e-9);
+
+    // Real motion is passed through with only the offset removed.
+    out = SCGyroBiasUpdate(&b, SCVec3Make(100.5, -0.3, 0.2), 1.0, 0.004);
+    CHECK_NEAR(out.x, 100, 1e-9);
+
+    // Steady rotation is not mistaken for an offset.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, SCVec3Make(50, 0, 0), 1.0, 0.004);
+    CHECK(!b.hasBias);
+
+    // Nor is a still gyro while the accelerometer says the controller is being moved.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, offset, 1.4, 0.004);
+    CHECK(!b.hasBias);
+
+    // Jitter larger than the tolerance keeps restarting the window.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, SCVec3Make(i % 2 ? 3.0 : 0.0, 0, 0), 1.0, 0.004);
+    CHECK(!b.hasBias);
+}
+
+#pragma mark - Gyro stick
+
+static SCGyroStickConfig plainStick(void) {
+    SCGyroStickConfig c = { 0 };
+    c.fullScaleDps = 200; c.deadZoneDps = 0; c.minOutput = 0; c.curve = 1; c.smoothing = 0;
+    return c;
+}
+
+static void runStick(SCGyroStick *s, const SCGyroStickConfig *c, SCVec3 rate, int samples, bool active) {
+    for (int i = 0; i < samples; i++) SCGyroStickAccumulate(s, c, rate, 0.004, active);
+}
+
+static void testGyroStick(void) {
+    SCGyroStickConfig c = plainStick();
+    SCGyroStick s;
+    float x, y;
+
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(0, 0, 100), 4, true);       // turning left at 100 deg/s
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, -0.5, 1e-6); CHECK_NEAR(y, 0, 1e-6);
+
+    runStick(&s, &c, SCVec3Make(100, 0, 0), 4, true);       // far edge rising
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, 0, 1e-6); CHECK_NEAR(y, 0.5, 1e-6);
+
+    runStick(&s, &c, SCVec3Make(0, 0, -1000), 4, true);     // saturates
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, 1.0, 1e-6);
+
+    // Nothing new since the last output: repeat it, do not drop to zero.
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, 1.0, 1e-6);
+
+    // Inactive samples count as no rotation.
+    runStick(&s, &c, SCVec3Make(0, 0, 100), 4, false);
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, 0, 1e-6); CHECK_NEAR(y, 0, 1e-6);
+
+    // The poll rate must not change how far the camera turns: the same 0.4 s of motion read
+    // in one go or in ten pieces integrates to the same total.
+    SCGyroStick a, b;
+    SCGyroStickReset(&a); SCGyroStickReset(&b);
+    runStick(&a, &c, SCVec3Make(0, 0, 60), 100, true);
+    SCGyroStickOutput(&a, &c, &x, &y);
+    double totalOnce = x * 0.4, totalPieces = 0;
+    for (int i = 0; i < 10; i++) {
+        runStick(&b, &c, SCVec3Make(0, 0, 60), 10, true);
+        SCGyroStickOutput(&b, &c, &x, &y);
+        totalPieces += x * 0.04;
+    }
+    CHECK_NEAR(totalOnce, totalPieces, 1e-6);
+
+    // Dead zone, minimum output, inversion, roll steering.
+    c = plainStick(); c.deadZoneDps = 5;
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(0, 0, 4), 4, true);
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK(x == 0 && y == 0);
+
+    c = plainStick(); c.minOutput = 0.2;
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(0, 0, 20), 4, true);        // n = 0.1 -> 0.2 + 0.8 * 0.1
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, -0.28, 1e-6);
+
+    c = plainStick(); c.invertX = true; c.invertY = true;
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(100, 0, 100), 4, true);
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK(x > 0 && y < 0);
+
+    c = plainStick(); c.useRollForYaw = true;
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(0, 100, 50), 4, true);      // yaw ignored, roll steers
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, 0.5, 1e-6);
+
+    // Smoothing approaches the target without overshoot.
+    c = plainStick(); c.smoothing = 0.5;
+    SCGyroStickReset(&s);
+    double previous = 0;
+    for (int i = 0; i < 20; i++) {
+        runStick(&s, &c, SCVec3Make(0, 0, -100), 2, true);
+        SCGyroStickOutput(&s, &c, &x, &y);
+        CHECK(x >= previous - 1e-9 && x <= 0.5 + 1e-6);
+        previous = x;
+    }
+    CHECK_NEAR(x, 0.5, 1e-3);
+}
+
+int main(void) {
+    testParseLayoutA();
+    testParseLayoutB();
+    testParseRejects();
+    testEncodeRoundTrip();
+    testTimestampDelta();
+    testFeatures();
+    testRumbleAndBattery();
+    testScale();
+    testAxisMaps();
+    testScreenToDevice();
+    testSticks();
+    testTriggers();
+    testFusion();
+    testGyroBias();
+    testGyroStick();
+    printf("%d checks, %d failed\n", gChecks, gFailures);
+    return gFailures ? 1 : 0;
+}

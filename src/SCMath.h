@@ -1,0 +1,134 @@
+// SCMath — the numeric part of the tweak: axis maps, stick/trigger normalisation,
+// gravity/attitude fusion, gyro bias tracking and the gyro-to-right-stick mapper.
+//
+// Plain C and free of global state, so every piece is unit-tested on the Mac.
+
+#ifndef SC_MATH_H
+#define SC_MATH_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct { double x, y, z; } SCVec3;
+typedef struct { double x, y, z, w; } SCQuat;
+
+static inline SCVec3 SCVec3Make(double x, double y, double z) { SCVec3 v = { x, y, z }; return v; }
+double SCVec3Length(SCVec3 v);
+
+#pragma mark - Axis maps
+
+// A signed permutation of the axes, written like "+x+z-y": output x = +input x,
+// output y = +input z, output z = -input y.
+typedef struct {
+    int8_t index[3];    // which input axis feeds output axis i (0, 1, 2)
+    int8_t sign[3];     // +1 or -1
+} SCAxisMap;
+
+// Parses "+x-z+y" (case-insensitive, signs required). Returns false and leaves `out`
+// untouched if the text is not a signed permutation of x, y, z.
+bool SCAxisMapParse(const char *text, SCAxisMap *out);
+SCVec3 SCAxisMapApply(SCAxisMap map, SCVec3 v);
+
+// Interface orientation of the host screen, in UIInterfaceOrientation numbering.
+// (Note the UIKit quirk: LandscapeRight is 3 and LandscapeLeft is 4.)
+typedef enum {
+    SCOrientationPortrait           = 1,
+    SCOrientationPortraitUpsideDown = 2,
+    SCOrientationLandscapeRight     = 3,    // home indicator on the right, device top points left
+    SCOrientationLandscapeLeft      = 4,    // home indicator on the left, device top points right
+} SCOrientation;
+
+// Rotates a vector from the "virtual screen" frame (x right, y up, z towards the player,
+// as the player sees the screen) into the portrait device frame that CoreMotion reports in.
+SCVec3 SCScreenToDevice(SCVec3 screen, SCOrientation orientation);
+
+#pragma mark - Sticks and triggers
+
+// Radial dead zone with rescale. Inputs are raw s16; outputs are -1..1.
+void SCNormalizeStick(int16_t rawX, int16_t rawY, double deadZone, float *outX, float *outY);
+
+// 0..1, snapped to 0 below `floor`, forced to 1 when `fullyPulled`.
+float SCNormalizeTrigger(int16_t raw, bool fullyPulled, double floor);
+
+#pragma mark - Fusion
+
+// Complementary filter that tracks gravity and attitude from gyro + accelerometer.
+// Yaw is free (it drifts), which is what CMAttitudeReferenceFrameXArbitraryZVertical means.
+typedef struct {
+    SCQuat q;           // body-to-reference rotation
+    bool   initialised;
+} SCFusion;
+
+void SCFusionReset(SCFusion *fusion);
+
+// `rate` in rad/s and `accel` in G, both in the body frame the caller wants results in.
+// `accel` follows the CoreMotion sign convention: a device at rest reads -gravity direction
+// times 1 G, i.e. the vector points DOWN. `kp` is the accelerometer correction gain.
+void SCFusionUpdate(SCFusion *fusion, SCVec3 rate, SCVec3 accel, double dt, double kp);
+
+// Unit vector pointing down, in the body frame. (0, 0, -1) before the first update.
+SCVec3 SCFusionGravity(const SCFusion *fusion);
+
+#pragma mark - Gyro bias
+
+// Learns the gyro's zero offset while the controller is lying still.
+typedef struct {
+    SCVec3 bias;            // deg/s, subtract from readings
+    bool   hasBias;
+    // Window of consecutive "still" samples being averaged.
+    SCVec3 reference;       // first sample of the window
+    SCVec3 sum;
+    double stillSeconds;
+    int    samples;
+} SCGyroBias;
+
+void SCGyroBiasReset(SCGyroBias *state);
+
+// Feed every sample (deg/s, |accel| in G). Returns the bias-corrected rate.
+SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 rateDps, double accelMagnitudeG, double dt);
+
+#pragma mark - Gyro to right stick
+
+// Turns angular velocity into a stick deflection: games treat the right stick as a turn
+// rate, so deflection proportional to gyro rate makes the camera follow the controller.
+typedef struct {
+    double fullScaleDps;    // rate that produces full deflection
+    double deadZoneDps;     // rates below this produce nothing
+    double minOutput;       // deflection added as soon as the rate leaves the dead zone,
+                            // to get past the game's own stick dead zone (0..1)
+    double curve;           // exponent applied to the normalised rate (1 = linear)
+    double smoothing;       // 0 = none .. <1, exponential smoothing factor per output
+    bool   invertX, invertY;
+    bool   useRollForYaw;   // steer with roll (tilt) instead of yaw (turn)
+} SCGyroStickConfig;
+
+typedef struct {
+    double yawDegrees, pitchDegrees;    // rotation accumulated since the last output
+    double seconds;                     // time accumulated since the last output
+    double lastX, lastY;                // previous output, for smoothing
+} SCGyroStick;
+
+void SCGyroStickReset(SCGyroStick *state);
+
+// Accumulates one IMU sample. `rateDps` is in the raw controller frame:
+// x = pitch (far edge rising is positive), y = roll, z = yaw (turning left is positive).
+// When `active` is false the sample counts as no rotation, so the output falls to zero.
+void SCGyroStickAccumulate(SCGyroStick *state, const SCGyroStickConfig *config,
+                           SCVec3 rateDps, double dt, bool active);
+
+// Produces the deflection for everything accumulated since the previous call and clears the
+// accumulator; if nothing was accumulated it repeats the previous output. Averaging over the
+// interval keeps the total rotation the same whatever rate the caller polls at.
+// Outputs are -1..1, +x right, +y up. Turning the controller left gives -x, raising its far
+// edge gives +y.
+void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, float *outX, float *outY);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
