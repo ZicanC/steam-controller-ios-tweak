@@ -43,7 +43,12 @@ run() {
         ( forward_settings
           export SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$DYLIB"
           export SIMCTL_CHILD_SCTWEAK_SOURCE=synthetic
-          export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern"
+          case "$pattern" in
+            # The opt-in gyro-to-stick mapping, played with the same movement.
+            gyrostick-*) export SIMCTL_CHILD_SCTWEAK_GYROSTICK=always
+                         export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="${pattern#gyrostick-}" ;;
+            *)           export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern" ;;
+          esac
           xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
     fi
     if [ "$pattern" = stall ]; then
@@ -62,7 +67,7 @@ run() {
 }
 
 PATTERNS=("$@")
-[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall)
+[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall gyrostick-yaw gyrostick-pitch)
 
 failed=0
 for pattern in "${PATTERNS[@]}"; do

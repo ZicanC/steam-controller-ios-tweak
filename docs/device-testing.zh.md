@@ -154,22 +154,21 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
 ## 第 4 步：陀螺仪（对应文档第 4 步）
 
-### 4a. 陀螺仪 → 右摇杆
+陀螺仪作为**独立的体感输入**交给游戏，不占用摇杆，有两条路：
 
-默认开启（`gyroStick = always`）。在 SCTestApp 里：
+- **手柄自己的体感（`GCMotion`）**：支持手柄陀螺仪的游戏和模拟器读这里。
+- **iPad 的体感（`CMMotionManager`）**：用 iPad 自身陀螺仪瞄准的游戏读这里。手柄的陀螺仪
+  工作时，插件把它替换成手柄的数据。
 
-- 把手柄像转方向一样**向左转**，右摇杆的 x 应该变**负**；向右转变正。
-- 把手柄**前端抬起**，右摇杆的 y 应该变**正**。
-- 手柄静止时右摇杆回到 0，不应该漂移。
+### 4a. 手柄体感（GCMotion）
 
-在真实游戏里如果**慢慢转动时镜头完全不动**，只有转快了才动，是因为游戏自己给右摇杆设了死区：
-把 `gyroStickMinOutput` 调到 0.1–0.2 之间，直到慢转也有反应。
+在 SCTestApp 里看 `GCMotion rot` 一行：
 
-方向反了：`gyroStickInvertX = 1` 或 `gyroStickInvertY = 1`。太灵敏或太迟钝：调
-`gyroStickFullScale`（数值越小越灵敏，默认 200 度/秒打满）。静止时漂移：把手柄平放几秒
-让它学习零点，日志里会出现 `gyro zero offset learned`。
+- 手柄**向左转**，第三个数（z）变**正**；**前端抬起**，第一个数（x）变**正**。
+- 手柄静止时三个数都接近 0。
+- 转动手柄时右摇杆**不应该**动。
 
-### 4b. CMMotionManager（用 iPad 自身陀螺仪瞄准的游戏）
+### 4b. iPad 体感（CMMotionManager）
 
 SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
 
@@ -177,12 +176,22 @@ SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
   转手柄时数值变化，**转 iPad 时不变**。
 - 手柄向左转，瞄准点向左；前端抬起，瞄准点向上。横屏、竖屏各试一次。
 
-方向不对时：
+静止时有漂移：把手柄平放几秒让它学习零点，日志里会出现 `gyro zero offset learned`。
+
+### 方向不对时
 
 1. 在配置里加 `calibrationLog = 1`，重启。
 2. 依次做三个动作，每个持续两三秒：平放静止；向左转；前端抬起。
 3. 把日志里的 `calib raw gyro …` 那些行发给我，我来给出正确的 `cmGyroMap` / `gcGyroMap`。
    （想自己试的话：这四个 map 的写法见 `SCTweak.conf.example`。）
+
+### 可选：陀螺仪 → 右摇杆
+
+只给**完全不支持陀螺仪**的游戏用，默认关闭。原因是自带陀螺仪瞄准的游戏一看到右摇杆在动，
+就会认为玩家接管了镜头，反而压制陀螺仪瞄准。需要时在配置里设 `gyroStick = always`
+（或 `hold` / `release` 配合 `gyroStickButton`，只在按住或松开某个键时生效）。
+慢转没反应就调高 `gyroStickMinOutput`（0.1–0.2），方向反了用 `gyroStickInvertX` /
+`gyroStickInvertY`，灵敏度用 `gyroStickFullScale`（越小越灵敏）。
 
 ## 把什么发回来
 

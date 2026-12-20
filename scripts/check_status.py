@@ -13,7 +13,8 @@ import sys
 FAKE_VENDOR = "Xbox Wireless Controller"    # default identity profile
 HUNDRED_DPS = 1638 * 2000 / 32768           # what the pattern's raw gyro value means
 RATE_RAD = math.radians(HUNDRED_DPS)
-# Default gyro stick: 1.5 deg/s dead zone, 200 deg/s full scale.
+# The gyro-to-stick mapping is off by default. When a run turns it on (the gyrostick-*
+# patterns): 1.5 deg/s dead zone, 200 deg/s full scale.
 STICK_AT_100 = (HUNDRED_DPS - 1.5) / 200
 
 failures = []
@@ -86,27 +87,47 @@ def expect_buttons(s):
 
 def expect_yaw(s):
     fake_present(s)
+    # The gyro is motion of its own: the right stick stays where the thumb left it.
     rx, ry = s["rightStick"]
-    check(near(rx, -STICK_AT_100, 0.03), f"turning left pushes the right stick left by {STICK_AT_100:.3f} (got {rx:.3f})")
-    check(near(ry, 0, 0.01), f"and not vertically (got {ry:.3f})")
-    check(s["elementHandlerCalls"] > 0, f"the right stick's valueChangedHandler fired ({s['elementHandlerCalls']} calls)")
+    check(near(rx, 0, 0.001) and near(ry, 0, 0.001), f"turning does not move the right stick (got {rx:.3f} {ry:.3f})")
+    rate = s.get("gcMotionRotationRate")
+    check(rate is not None and near(rate[2], RATE_RAD, 0.05) and near(rate[0], 0, 0.01) and near(rate[1], 0, 0.01),
+          f"GCMotion rotationRate: turning left is +{RATE_RAD:.3f} rad/s about z (got {rate})")
     motion_overridden(s)
     cm = s["cm"]
     for name in ("gyroPull", "gyroPush", "deviceMotionPull", "deviceMotionPush"):
         check(near(length(cm[name]), RATE_RAD, 0.05), f"CoreMotion {name} is {RATE_RAD:.3f} rad/s in magnitude (got {cm[name]})")
     check(s["gyroAim"][0] < -0.05, f"a game integrating the gyro aims left (dot at {s['gyroAim']})")
-    rate = s.get("gcMotionRotationRate")
-    check(near(length(rate), RATE_RAD, 0.05), f"GCMotion rotationRate is {RATE_RAD:.3f} rad/s in magnitude (got {rate})")
 
 
 def expect_pitch(s):
     fake_present(s)
     rx, ry = s["rightStick"]
-    check(near(ry, STICK_AT_100, 0.03), f"raising the far edge pushes the right stick up by {STICK_AT_100:.3f} (got {ry:.3f})")
-    check(near(rx, 0, 0.01), f"and not sideways (got {rx:.3f})")
+    check(near(rx, 0, 0.001) and near(ry, 0, 0.001), f"tilting does not move the right stick (got {rx:.3f} {ry:.3f})")
+    rate = s.get("gcMotionRotationRate")
+    check(rate is not None and near(rate[0], RATE_RAD, 0.05) and near(rate[1], 0, 0.01) and near(rate[2], 0, 0.01),
+          f"GCMotion rotationRate: raising the far edge is +{RATE_RAD:.3f} rad/s about x (got {rate})")
     motion_overridden(s)
     check(near(length(s["cm"]["gyroPull"]), RATE_RAD, 0.05), f"CoreMotion gyro is {RATE_RAD:.3f} rad/s (got {s['cm']['gyroPull']})")
     check(s["gyroAim"][1] > 0.05, f"a game integrating the gyro aims up (dot at {s['gyroAim']})")
+
+
+# With gyroStick = always (the opt-in mapping for games without any gyro support).
+def expect_gyrostick_yaw(s):
+    fake_present(s)
+    rx, ry = s["rightStick"]
+    check(near(rx, -STICK_AT_100, 0.03), f"turning left pushes the right stick left by {STICK_AT_100:.3f} (got {rx:.3f})")
+    check(near(ry, 0, 0.01), f"and not vertically (got {ry:.3f})")
+    check(s["elementHandlerCalls"] > 0, f"the right stick's valueChangedHandler fired ({s['elementHandlerCalls']} calls)")
+    rate = s.get("gcMotionRotationRate")
+    check(near(length(rate), RATE_RAD, 0.05), f"and GCMotion still carries the turn (got {rate})")
+
+
+def expect_gyrostick_pitch(s):
+    fake_present(s)
+    rx, ry = s["rightStick"]
+    check(near(ry, STICK_AT_100, 0.03), f"raising the far edge pushes the right stick up by {STICK_AT_100:.3f} (got {ry:.3f})")
+    check(near(rx, 0, 0.01), f"and not sideways (got {rx:.3f})")
 
 
 def expect_stall(s):
@@ -114,7 +135,7 @@ def expect_stall(s):
     # rotation must not go on acting on the game.
     fake_present(s)
     rx, ry = s["rightStick"]
-    check(near(rx, 0, 0.01) and near(ry, 0, 0.01), f"the gyro is off the right stick while reports are missing (got {rx:.3f} {ry:.3f})")
+    check(near(rx, 0, 0.01) and near(ry, 0, 0.01), f"the right stick is centred while reports are missing (got {rx:.3f} {ry:.3f})")
     rate = s.get("gcMotionRotationRate")
     check(rate is not None and length(rate) < 0.01, f"GCMotion reads 'not rotating' (got {rate})")
     check(length(s["cm"]["gyroPush"]) < 0.01, f"the last CoreMotion gyro sample pushed says 'not rotating' (got {s['cm']['gyroPush']})")
@@ -139,6 +160,7 @@ def expect_noimu(s):
 EXPECTATIONS = {
     "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
     "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu, "stall": expect_stall,
+    "gyrostick-yaw": expect_gyrostick_yaw, "gyrostick-pitch": expect_gyrostick_pitch,
 }
 
 

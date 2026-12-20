@@ -496,7 +496,7 @@ static void testSparseDeliveries(void) {
 }
 
 static void testImuStops(void) {
-    begin("imu-stops", @{ @"gyroAutoCalibrate": @"0" });
+    begin("imu-stops", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"always" });
     Sim s = simMake(SCReportStateA);
     simRun(&s, 1.0, 250);
     SCGamepadFrame frame; BOOL followUp;
@@ -540,7 +540,7 @@ static void testImuStops(void) {
 }
 
 static void testSilence(void) {
-    begin("silence", @{ @"gyroAutoCalibrate": @"0" });
+    begin("silence", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"always" });
     Sim s = simMake(SCReportStateA);
     simRun(&s, 1.0, 250);
     SCGamepadFrame frame; BOOL followUp;
@@ -604,7 +604,7 @@ static void testWorldSteer(void) {
     double theta = 60.0 * M_PI / 180.0;
     float local = 0, world = 0;
     for (int pass = 0; pass < 2; pass++) {
-        begin(pass ? "steer-world" : "steer-yaw", @{ @"gyroAutoCalibrate": @"0", @"gyroStickSteer": pass ? @"world" : @"yaw",
+        begin(pass ? "steer-world" : "steer-yaw", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"always", @"gyroStickSteer": pass ? @"world" : @"yaw",
                                                       @"gyroStickSmoothing": @"0" });
         Sim s = simMake(SCReportStateA);
         s.accelG = SCVec3Make(0, sin(theta), cos(theta));
@@ -618,6 +618,30 @@ static void testWorldSteer(void) {
     }
     check(near(local, -(50 - 1.5) / 200.0, 0.02), @"own-axis steering sees half the turn at 60 degrees of tilt (got %.3f)", local);
     check(near(world, -(100 - 1.5) / 200.0, 0.02), @"steering by the vertical sees all of it (got %.3f)", world);
+}
+
+// By default the gyro is motion only: turning the controller leaves the right stick alone
+// (a game with gyro aiming of its own takes a moving stick for the player taking over),
+// while the motion data carries the turn.
+static void testGyroStickOffByDefault(void) {
+    begin("gyro-stick-default", @{ @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 250);
+    SCGamepadFrame frame; BOOL followUp;
+    s.rateDps = SCVec3Make(60, 0, 100);
+    for (int poll = 0; poll < 30; poll++) {
+        simRun(&s, 1.0 / 60, 250);
+        SCCoreTakeGamepadFrame(&frame, &followUp);
+        if (frame.rx != 0.0f || frame.ry != 0.0f) break;
+    }
+    check(frame.rx == 0.0f && frame.ry == 0.0f, @"turning moves the right stick not at all (got %.3f %.3f)", frame.rx, frame.ry);
+    SCMotionSample m = motion();
+    check(near(m.gcRotationRate.z, 100 * M_PI / 180, 0.01) && near(m.gcRotationRate.x, 60 * M_PI / 180, 0.01),
+          @"the controller's motion profile carries the turn (%.3f %.3f %.3f rad/s)", m.gcRotationRate.x, m.gcRotationRate.y, m.gcRotationRate.z);
+    check(SCVec3Length(m.cmRotationRate) > 2.0, @"and so does CoreMotion (|rate| %.3f rad/s)", SCVec3Length(m.cmRotationRate));
+
+    begin("gyro-stick-unknown", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"banana" });
+    check(logHas(@"using off"), @"an unknown gyroStick value means off, and says so");
 }
 
 // An accelerometer whose scale is off: nothing reads 1 G.
@@ -705,6 +729,7 @@ int main(void) {
         testSilence();
         testLayoutChange();
         testWorldSteer();
+        testGyroStickOffByDefault();
         testAccelScaleHint();
         testBiasLogging();
         testDpadTap();

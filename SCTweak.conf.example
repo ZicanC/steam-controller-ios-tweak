@@ -10,11 +10,13 @@
 
 # enabled = 1               # 0: load but do nothing (to compare with / without the tweak)
 
-# ---------------------------------------------------------------- Gyro -> right stick
-# Turning the controller moves the game's right stick, so gyro aiming works in any game
-# that has a camera on the right stick.
+# ---------------------------------------------------------------- Gyro -> right stick (optional)
+# The gyro always reaches games as motion of its own (the controller's motion profile and
+# CMMotionManager, below). This optional mapping also turns the controller's rotation into
+# right-stick movement, for games that have no gyro support at all. Leave it off for games
+# that do: they take a moving right stick for the player taking over and stop gyro aiming.
 
-# gyroStick = always        # off | always | hold | release
+# gyroStick = off           # off | always | hold | release
 #                           #   hold:    only while gyroStickButton is held
 #                           #   release: always, except while gyroStickButton is held
 # gyroStickButton = rpadTouch

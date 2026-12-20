@@ -251,13 +251,17 @@ void SCCoreInit(void) {
     gSettings.fusionKp      = SCConfigDouble(@"fusionKp", 1.0);
     gSettings.gyroAutoCalibrate = SCConfigBool(@"gyroAutoCalibrate", YES);
 
-    NSString *mode = SCConfigString(@"gyroStick", @"always").lowercaseString;
-    if ([mode isEqualToString:@"off"]) gSettings.gyroStickMode = SCGyroStickOff;
+    // Off unless asked for. The gyro reaches games as motion of its own (the controller's
+    // motion profile and CMMotionManager), and a game with gyro aiming of its own treats
+    // any right-stick movement as the player taking over: a stick that moves with the gyro
+    // works against it. The mapping is for games that have no gyro support at all.
+    NSString *mode = SCConfigString(@"gyroStick", @"off").lowercaseString;
+    if ([mode isEqualToString:@"always"]) gSettings.gyroStickMode = SCGyroStickAlways;
     else if ([mode isEqualToString:@"hold"]) gSettings.gyroStickMode = SCGyroStickWhileHeld;
     else if ([mode isEqualToString:@"release"]) gSettings.gyroStickMode = SCGyroStickUnlessHeld;
     else {
-        if (![mode isEqualToString:@"always"]) SCLog(@"core: config gyroStick = '%@' unknown (off|always|hold|release); using always", mode);
-        gSettings.gyroStickMode = SCGyroStickAlways;
+        if (![mode isEqualToString:@"off"]) SCLog(@"core: config gyroStick = '%@' unknown (off|always|hold|release); using off", mode);
+        gSettings.gyroStickMode = SCGyroStickOff;
     }
     gSettings.gyroStickGate = gateSetting(SCConfigString(@"gyroStickButton", @"rpadTouch"));
     gSettings.gyroStick.fullScaleDps  = SCConfigDouble(@"gyroStickFullScale", 200.0);

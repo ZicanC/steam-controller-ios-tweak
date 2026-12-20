@@ -10,15 +10,18 @@ What it does inside the game's process:
 2. parses the controller's raw 45-byte reports;
 3. shows the game a game controller (a fake `GCController`) with sticks, triggers, d-pad,
    face, shoulder and back buttons;
-4. gives the game the gyro in two ways: added to the right stick (works in any game with a
-   right-stick camera) and as motion data, both on the controller's own motion profile and
-   in place of the iPad's sensors for games that read `CMMotionManager`.
+4. gives the game the gyro as motion of its own, separate from the sticks: on the fake
+   controller's motion profile (`GCMotion`, what games and emulators with controller gyro
+   read) and in place of the iPad's own sensors for games that aim with `CMMotionManager`.
+   Mapping the gyro onto the right stick is available as an option (`gyroStick`) for
+   games that have no gyro support at all; it is off by default, because a game with gyro
+   aiming of its own treats a moving right stick as the player taking over.
 
-**Status.** Everything is tested without hardware: unit tests, an end-to-end test in the
-iOS Simulator with generated reports, and the same test inside a simulator build of
-LiveContainer. **It has not yet run against a real controller or a real iPad.** The
-protocol comes from reading SDL and the Linux driver, so the first sessions on hardware are
-expected to need adjustments; the tweak logs what is needed to make them.
+**Status.** Tested with unit tests, an end-to-end test in the iOS Simulator with
+generated reports, the same test inside a simulator build of LiveContainer, and a first
+session on a real iPad with the controller, where connection, buttons, sticks and gyro
+worked. The protocol comes from reading SDL and the Linux driver; the tweak logs what is
+needed to adjust it if another firmware behaves differently.
 [docs/device-testing.zh.md](docs/device-testing.zh.md) is the checklist for that (Chinese).
 
 ## Build
