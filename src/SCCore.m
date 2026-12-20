@@ -31,6 +31,8 @@ static struct {
     double triggerFloor;
     double gyroScale, accelScale;
     SCAxisMap gcGyroMap, gcAccelMap, cmGyroMap, cmAccelMap;
+    BOOL hasGCFusionGyroMap;        // gcFusionGyroMap given explicitly
+    SCAxisMap gcFusionGyroMap;      // raw gyro -> the profile's acceleration frame
     double fusionKp;
     BOOL gyroAutoCalibrate;
     SCGyroStickMode gyroStickMode;
@@ -49,7 +51,8 @@ static const double kMinStepSeconds        = 0.0002; // floor for device-clock s
 static const double kMaxStepSeconds        = 0.05;
 static const double kUnitCheckSeconds      = 2.0;   // how much clock time to compare
 static const int    kUnitCheckMinSamples   = 50;
-static const double kUnitCheckStepLimit    = 0.25;  // steps longer than this are gaps, not ticks
+static const double kUnitCheckStepLimit    = 0.25;  // device steps longer than this are jumps, not ticks
+static const double kUnitCheckHostStepLimit = 0.1;  // arrival gaps longer than this are stalls
 static const double kUnitCheckPatience     = 10.0;  // say so if no verdict after this long
 static const double kIdleAfterSeconds      = 0.05;  // IMU samples this late count as missing
 static const double kAccelScaleHintSeconds = 2.0;
@@ -208,6 +211,16 @@ void SCCoreInit(void) {
     gSettings.gcAccelMap    = axisMapSetting(@"gcAccelMap", @"-x-z+y");
     gSettings.cmGyroMap     = axisMapSetting(@"cmGyroMap", @"+x+z-y");
     gSettings.cmAccelMap    = axisMapSetting(@"cmAccelMap", @"-x-z+y");
+    // Normally derived (see processImu); an explicit map is the way out if the two profile
+    // maps had to be changed for reasons that do not go together.
+    NSString *fusionMap = SCConfigString(@"gcFusionGyroMap", @"auto");
+    gSettings.hasGCFusionGyroMap = NO;
+    if (![fusionMap.lowercaseString isEqualToString:@"auto"]) {
+        gSettings.hasGCFusionGyroMap = SCAxisMapParse(fusionMap.UTF8String, &gSettings.gcFusionGyroMap);
+        if (!gSettings.hasGCFusionGyroMap) {
+            SCLog(@"core: config gcFusionGyroMap = '%@' is neither auto nor a signed axis permutation like '+x+z-y'; using auto", fusionMap);
+        }
+    }
     gSettings.fusionKp      = SCConfigDouble(@"fusionKp", 1.0);
     gSettings.gyroAutoCalibrate = SCConfigBool(@"gyroAutoCalibrate", YES);
 
@@ -323,8 +336,11 @@ static double stepSeconds(const SCRawState *state, double hostTime, BOOL wasLive
 
     if (!gUnitChecked) {
         if (gUnitCheckStartHostTime == 0) gUnitCheckStartHostTime = hostTime;
-        // Only ordinary consecutive ticks are compared; a long step is a gap in delivery.
-        if (hostStep < kUnitCheckStepLimit && deviceStep > 0 && deviceStep < kUnitCheckStepLimit) {
+        // Only ordinary consecutive ticks are compared: a long step on either clock is a
+        // gap in delivery or a jump of the counter, and is left out of both sums. (No test
+        // of one step against the other: reports arrive several at a time, so single
+        // arrival steps are zero or several ticks long and only the sums agree.)
+        if (hostStep < kUnitCheckHostStepLimit && deviceStep > 0 && deviceStep < kUnitCheckStepLimit) {
             gUnitCheckDeviceSeconds += deviceStep;
             gUnitCheckHostSeconds += hostStep;
             gUnitCheckSamples++;
@@ -407,11 +423,14 @@ static void processImu(const SCRawState *state, double hostTime, BOOL wasLive) {
     // GCMotion: controller frame. Apple reports a controller's rotation rate and its
     // acceleration in two different frames (the rate frame has z up for a controller lying
     // flat, the acceleration frame has y up; SDL's GameController backend undoes exactly
-    // this). Gravity and attitude belong to the acceleration frame, so the filter gets the
-    // rate turned into that frame: x stays, y is the rate frame's z, z is minus its y.
+    // this). Gravity and attitude belong to the acceleration frame, so the filter needs
+    // the rate in that frame. It is the published rate taken through the acceleration map
+    // as a rotation: with the default maps x stays, y is the rate's z and z is minus its y.
     SCVec3 gcRate = SCAxisMapApply(gSettings.gcGyroMap, gyroRad);
     SCVec3 gcAccel = SCAxisMapApply(gSettings.gcAccelMap, rawAccelG);
-    SCVec3 gcRateInAccelFrame = SCVec3Make(gcRate.x, gcRate.z, -gcRate.y);
+    SCVec3 gcRateInAccelFrame = gSettings.hasGCFusionGyroMap
+        ? SCAxisMapApply(gSettings.gcFusionGyroMap, gyroRad)
+        : SCAxisMapApplyToRate(gSettings.gcAccelMap, gcRate);
     SCFusionUpdate(&gGCFusion, gcRateInAccelFrame, gcAccel, dt, gSettings.fusionKp);
     SCVec3 gcGravity = SCFusionGravity(&gGCFusion);
 

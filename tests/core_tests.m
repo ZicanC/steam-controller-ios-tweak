@@ -308,6 +308,51 @@ static void testGravityWhileYawing(void) {
           m.cmRotationRate.x, m.cmRotationRate.y, m.cmRotationRate.z);
 }
 
+// The same with the other acceleration map the spec keeps in reserve (the profile's
+// acceleration frame equal to its rate frame), and with an explicit fusion map.
+static void testGravityWithOtherMaps(void) {
+    NSArray<NSDictionary *> *configs = @[
+        @{ @"gyroAutoCalibrate": @"0", @"gcAccelMap": @"-x-y-z" },
+        @{ @"gyroAutoCalibrate": @"0", @"gcAccelMap": @"-x-y-z", @"gcFusionGyroMap": @"+x+y+z" },
+        @{ @"gyroAutoCalibrate": @"0", @"gcFusionGyroMap": @"+x+z-y" },
+    ];
+    for (NSDictionary *config in configs) {
+        begin("gc-yaw-maps", config);
+        Sim s = simMake(SCReportStateA);
+        simRun(&s, 1.0, 250);
+        SCVec3 rest = motion().gcGravity;
+        check(near(SCVec3Length(rest), 1, 0.01), @"gravity found at rest (%.2f %.2f %.2f)", rest.x, rest.y, rest.z);
+        double worst = 0;
+        s.rateDps = SCVec3Make(0, 0, 120);
+        for (int i = 0; i < 500; i++) {
+            simStep(&s, 0.004);
+            worst = fmax(worst, angleDegrees(motion().gcGravity, rest));
+        }
+        check(worst < 1.0, @"yawing leaves it alone with %@ (worst %.2f degrees off)", config, worst);
+    }
+}
+
+// The timestamp stops for a moment and carries on from where it was (the controller's IMU
+// clock paused), several times while the unit is being measured.
+static void testShortFreezes(void) {
+    begin("short-freezes", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    for (int round = 0; round < 8; round++) {
+        simRun(&s, 0.3, 250);
+        uint64_t held = s.clockMicros;
+        s.imuOn = NO;
+        s.frozenTimestamp = (uint32_t)held;
+        simRun(&s, 0.2, 250);
+        s.imuOn = YES;
+        s.clockMicros = held;
+    }
+    simRun(&s, 2.5, 250);
+    check(logHas(@"timestamp unit confirmed"), @"pauses of the IMU clock do not disturb the unit check");
+    check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"and raise no false alarm");
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
+    check(near(pitched, 90, 2.5), @"90 degrees read as 90 afterwards (got %.1f)", pitched);
+}
+
 static void testImuStops(void) {
     begin("imu-stops", @{ @"gyroAutoCalibrate": @"0" });
     Sim s = simMake(SCReportStateA);
@@ -502,6 +547,8 @@ int main(void) {
         testBursts();
         testBurstsBeforeVerdict();
         testGravityWhileYawing();
+        testGravityWithOtherMaps();
+        testShortFreezes();
         testImuStops();
         testSilence();
         testLayoutChange();

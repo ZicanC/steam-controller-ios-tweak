@@ -52,6 +52,18 @@ SCVec3 SCScreenToDevice(SCVec3 s, SCOrientation orientation) {
     }
 }
 
+int SCAxisMapDeterminant(SCAxisMap map) {
+    // The three cyclic orders are the even permutations.
+    bool even = (map.index[0] + 1) % 3 == map.index[1];
+    return (even ? 1 : -1) * map.sign[0] * map.sign[1] * map.sign[2];
+}
+
+SCVec3 SCAxisMapApplyToRate(SCAxisMap map, SCVec3 rate) {
+    SCVec3 v = SCAxisMapApply(map, rate);
+    double d = SCAxisMapDeterminant(map);
+    return SCVec3Make(d * v.x, d * v.y, d * v.z);
+}
+
 #pragma mark - Sticks and triggers
 
 void SCNormalizeStick(int16_t rawX, int16_t rawY, double deadZone, float *outX, float *outY) {

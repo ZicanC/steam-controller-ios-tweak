@@ -33,6 +33,15 @@ typedef struct {
 bool SCAxisMapParse(const char *text, SCAxisMap *out);
 SCVec3 SCAxisMapApply(SCAxisMap map, SCVec3 v);
 
+// +1 if the map is a rotation, -1 if it also mirrors (an odd number of sign flips on top
+// of a rotation). An acceleration map mirrors when it also changes the sign convention
+// ("points down at rest" against "points up at rest").
+int SCAxisMapDeterminant(SCAxisMap map);
+
+// How a rotation rate transforms under a map that was written for ordinary vectors: the
+// same axes, with the mirroring taken out.
+SCVec3 SCAxisMapApplyToRate(SCAxisMap map, SCVec3 rate);
+
 // Interface orientation of the host screen, in UIInterfaceOrientation numbering.
 // (Note the UIKit quirk: LandscapeRight is 3 and LandscapeLeft is 4.)
 typedef enum {

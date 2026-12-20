@@ -308,6 +308,34 @@ static void testFusion(void) {
     CHECK_NEAR(f.q.x * f.q.x + f.q.y * f.q.y + f.q.z * f.q.z + f.q.w * f.q.w, 1.0, 1e-9);
 }
 
+#pragma mark - Axis maps applied to rotation rates
+
+static void testAxisMapRates(void) {
+    SCAxisMap m;
+    SCVec3 v;
+    CHECK(SCAxisMapParse("+x+y+z", &m) && SCAxisMapDeterminant(m) == 1);
+    CHECK(SCAxisMapParse("+y+z+x", &m) && SCAxisMapDeterminant(m) == 1);
+    CHECK(SCAxisMapParse("+z+x+y", &m) && SCAxisMapDeterminant(m) == 1);
+    CHECK(SCAxisMapParse("+x+z-y", &m) && SCAxisMapDeterminant(m) == 1);     // a quarter turn about x
+    CHECK(SCAxisMapParse("-x-y+z", &m) && SCAxisMapDeterminant(m) == 1);     // a half turn about z
+    CHECK(SCAxisMapParse("-x-y-z", &m) && SCAxisMapDeterminant(m) == -1);    // point mirror
+    CHECK(SCAxisMapParse("+x+z+y", &m) && SCAxisMapDeterminant(m) == -1);    // swap
+    CHECK(SCAxisMapParse("-x-z+y", &m) && SCAxisMapDeterminant(m) == -1);    // the acceleration default
+
+    // The acceleration default is "a quarter turn about x, and the sign convention
+    // flipped". A rotation rate goes through the quarter turn only.
+    v = SCAxisMapApplyToRate(m, SCVec3Make(1, 2, 3));
+    CHECK_NEAR(v.x, 1, 1e-12); CHECK_NEAR(v.y, 3, 1e-12); CHECK_NEAR(v.z, -2, 1e-12);
+    // A pure rotation treats rates like any vector.
+    CHECK(SCAxisMapParse("+x+z-y", &m));
+    v = SCAxisMapApplyToRate(m, SCVec3Make(1, 2, 3));
+    CHECK_NEAR(v.x, 1, 1e-12); CHECK_NEAR(v.y, 3, 1e-12); CHECK_NEAR(v.z, -2, 1e-12);
+    // The point mirror leaves rates alone.
+    CHECK(SCAxisMapParse("-x-y-z", &m));
+    v = SCAxisMapApplyToRate(m, SCVec3Make(1, 2, 3));
+    CHECK_NEAR(v.x, 1, 1e-12); CHECK_NEAR(v.y, 2, 1e-12); CHECK_NEAR(v.z, 3, 1e-12);
+}
+
 #pragma mark - Gyro bias
 
 // What a hand cannot be told apart from: a slow, perfectly steady turn.
@@ -503,6 +531,7 @@ int main(void) {
     testRumbleAndBattery();
     testScale();
     testAxisMaps();
+    testAxisMapRates();
     testScreenToDevice();
     testSticks();
     testTriggers();
