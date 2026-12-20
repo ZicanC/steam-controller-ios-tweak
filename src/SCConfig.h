@@ -5,13 +5,34 @@
 //   2. SCTweak.conf next to the dylib, "key = value" lines, '#' starts a comment
 //   3. the default passed by the caller
 // Keys are case-insensitive. Safe to call from any thread after SCConfigLoad.
+//
+// A setting that is silently not applied costs a whole test session on the iPad, so this
+// module accounts for everything it was given: where it looked for the file and what it
+// found (SCConfigLoadReport), every value that could not be understood (a warning in the
+// log and a note in SCConfigDescription), and every key nobody asked for
+// (SCConfigUnusedReport).
 
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Reads SCTweak.conf from `directory`. Logs nothing itself; see SCConfigLoadReport.
 void SCConfigLoad(NSString *_Nullable directory);
 
+// The same, looking in several folders in turn and using the first SCTweak.conf found.
+void SCConfigLoadFromDirectories(NSArray<NSString *> *directories);
+
+// For the log, one or more lines that each start with "config:". Says, for each folder,
+// the path looked for and whether the file was found, missing or unreadable (with the
+// error); the text encoding it was read with; when it is missing, the files in that folder
+// whose names start with "sctweak" (a config saved as SCTweak.conf.txt, with other
+// capitals, or switched off as SCTweak.conf.disabled); and every line of the file that is
+// neither empty, a comment, nor "key = value", with its line number.
+NSString *SCConfigLoadReport(void);
+
+// A numeric or boolean value that cannot be understood (1,5 / 300 dps / ja), or a whole
+// number too large to hold, gives the default, one warning in the log that names the key,
+// the text and the default, and a note in SCConfigDescription.
 NSString *SCConfigString(NSString *key, NSString *defaultValue);
 double    SCConfigDouble(NSString *key, double defaultValue);
 NSInteger SCConfigInteger(NSString *key, NSInteger defaultValue);
@@ -19,5 +40,16 @@ BOOL      SCConfigBool(NSString *key, BOOL defaultValue);
 
 // Every key that was read, with the value in effect and where it came from. For the log.
 NSString *SCConfigDescription(void);
+
+// Keys that are in the file but that no module has asked for so far, as written in the
+// file. Call after every module has read its settings.
+NSArray<NSString *> *SCConfigUnusedKeys(void);
+
+// One line for the log about those keys and about SCTWEAK_* environment variables nobody
+// asked for: "not used in this run (misspelt, or not applicable to this mode)", with the
+// line numbers and the nearest key that was asked for. A variable whose name is not in
+// capitals throughout (SCTWEAK_gyroScale) is listed too, because it is never read. nil
+// when there is nothing to say (no config file and no stray variable).
+NSString *_Nullable SCConfigUnusedReport(void);
 
 NS_ASSUME_NONNULL_END

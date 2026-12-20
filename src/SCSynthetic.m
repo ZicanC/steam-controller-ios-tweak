@@ -11,6 +11,9 @@ static const double kReportHz = 150.0;
 static const int16_t kOneG = 16384;
 // 100 deg/s in raw gyro counts.
 static const int16_t kHundredDps = 1638;
+// How often SCCore is told the time while the "link" is ready (SCCoreNoteSilence), so that a
+// gap in the stream is handled as it would be on the real link.
+static const double kSilenceTick = 0.2;
 
 typedef NS_ENUM(NSInteger, SCPattern) {
     SCPatternIdle,      // at rest, lying flat
@@ -19,11 +22,16 @@ typedef NS_ENUM(NSInteger, SCPattern) {
     SCPatternPitch,     // far edge rising at a steady 100 deg/s
     SCPatternTap,       // A pressed for a single report twice a second
     SCPatternNoImu,     // reports arrive but the IMU timestamp never moves
+    SCPatternStall,     // turns left for 3 s, then sends nothing for 3 s, without "disconnecting"
     SCPatternDemo,      // cycles through everything, for looking at on screen
 };
 
+// Reports, link changes and silence ticks all come from this one serial queue, as SCCore
+// requires of a transport.
 static dispatch_queue_t gQueue;
 static dispatch_source_t gTimer;
+static dispatch_source_t gSilenceTimer;
+static double gLastSilenceNote;     // gQueue only
 static SCPattern gPattern;
 static SCReportKind gLayout;
 static uint64_t gTick;
@@ -33,7 +41,7 @@ static SCPattern patternNamed(NSString *name) {
     NSDictionary<NSString *, NSNumber *> *names = @{
         @"idle": @(SCPatternIdle), @"buttons": @(SCPatternButtons), @"yaw": @(SCPatternYaw),
         @"pitch": @(SCPatternPitch), @"tap": @(SCPatternTap), @"noimu": @(SCPatternNoImu),
-        @"demo": @(SCPatternDemo),
+        @"stall": @(SCPatternStall), @"demo": @(SCPatternDemo),
     };
     NSNumber *found = names[name.lowercaseString];
     if (!found) SCLog(@"synthetic: unknown synthPattern '%@', using demo", name);
@@ -66,6 +74,9 @@ static void fillDemo(SCRawState *s, double t) {
 
 static void emitReport(void) {
     double t = gTick / kReportHz;
+    // The stall: the stream stops in mid-turn and the link stays "ready", which is what a
+    // radio shadow looks like. Only the silence tick tells the core that time passes.
+    if (gPattern == SCPatternStall && fmod(t, 6.0) >= 3.0) { gTick++; return; }
     SCRawState s = { 0 };
     s.kind = gLayout;
     s.seq = (uint8_t)gTick;
@@ -78,6 +89,7 @@ static void emitReport(void) {
         case SCPatternPitch:   s.gyro[0] = kHundredDps; break;
         case SCPatternTap:     if (gTick % 75 == 10) s.buttons = SC_BTN_A; break;
         case SCPatternNoImu:   break;
+        case SCPatternStall:   s.gyro[2] = kHundredDps; break;
         case SCPatternDemo:    fillDemo(&s, t); break;
     }
 
@@ -95,6 +107,34 @@ static void emitReport(void) {
         SCCoreSetLinkReady(YES);
     }
     gTick++;
+}
+
+#pragma mark - Silence tick
+
+// gQueue only. Tells the core the time, once the first report has announced the link.
+static void noteSilence(void) {
+    if (!gAnnounced) return;
+    gLastSilenceNote = SCUptime();
+    SCCoreNoteSilence(gLastSilenceNote);
+}
+
+// gQueue only. The same for the replay, which has no timer: only if a tick is due.
+static void noteSilenceIfDue(void) {
+    if (SCUptime() - gLastSilenceNote >= kSilenceTick * 0.9) noteSilence();
+}
+
+// gQueue only. The replay occupies the queue for as long as it runs, so a timer on the
+// queue would never fire during a gap in the recording; the gap is slept through in
+// slices instead, each ending when the next tick is due.
+static void waitNotingSilence(double seconds) {
+    double end = SCUptime() + seconds;
+    for (;;) {
+        double now = SCUptime(), left = end - now;
+        if (left <= 0) return;
+        double untilTick = gAnnounced ? gLastSilenceNote + kSilenceTick - now : kSilenceTick;
+        [NSThread sleepForTimeInterval:MIN(left, MAX(untilTick, 0.001))];
+        noteSilenceIfDue();
+    }
 }
 
 #pragma mark - Replay
@@ -134,21 +174,70 @@ static void startReplay(NSString *path) {
         do {
             double firstTime = -1, startHost = SCUptime();
             for (NSString *line in lines) {
-                double time; SCReportKind kind;
-                if (!parseDumpLine(line, &time, &kind, payload)) continue;
-                if (firstTime < 0) firstTime = time;
-                double wait = (time - firstTime) - (SCUptime() - startHost);
-                if (wait > 0) [NSThread sleepForTimeInterval:wait];
-                SCCoreHandleNotification(kind, payload.bytes, payload.length, SCUptime());
-                if (!gAnnounced && (kind == SCReportStateA || kind == SCReportStateB)) {
-                    gAnnounced = YES;
-                    SCCoreSetLinkReady(YES);
+                // This block runs for as long as the replay does, so without a pool of
+                // its own every temporary object of every line would pile up.
+                @autoreleasepool {
+                    double time; SCReportKind kind;
+                    if (!parseDumpLine(line, &time, &kind, payload)) continue;
+                    if (firstTime < 0) firstTime = time;
+                    double wait = (time - firstTime) - (SCUptime() - startHost);
+                    if (wait > 0) waitNotingSilence(wait);
+                    SCCoreHandleNotification(kind, payload.bytes, payload.length, SCUptime());
+                    if (!gAnnounced && (kind == SCReportStateA || kind == SCReportStateB)) {
+                        gAnnounced = YES;
+                        gLastSilenceNote = SCUptime();
+                        SCCoreSetLinkReady(YES);
+                    }
+                    noteSilenceIfDue();
                 }
             }
             if (firstTime < 0) { SCLog(@"synthetic: no usable lines in the replay file"); return; }
+            // A recording that spans no time (a single usable line, or every line with the
+            // same time stamp) would otherwise loop without a pause and feed the core the
+            // same reports as fast as a CPU core can. One pass takes at least one report
+            // period, so such a file repeats at the controller's own rate.
+            double took = SCUptime() - startHost;
+            if (loop && took < 1.0 / kReportHz) waitNotingSilence(1.0 / kReportHz - took);
         } while (loop);
+        gAnnounced = NO;    // no silence tick once the link is reported lost
         SCCoreSetLinkReady(NO);
     });
+}
+
+// A replayFile without a folder is looked up where the dump was written: the log folder,
+// next to SCTweak.raw.log. (Taken as given it would be resolved against the process's
+// working directory, which inside an app is nowhere useful.) Returns nil if there is no
+// such file; the log says where it looked.
+static NSString *resolveReplayPath(NSString *configured) {
+    if (!configured.length) {
+        SCLog(@"synthetic: source=replay but replayFile is not set, so there is nothing to replay. Set replayFile to the "
+              @"dump's file name (for example SCTweak.raw.log); a name without a folder is looked up in the log folder %@",
+              SCLogDirectory() ?: @"(none)");
+        return nil;
+    }
+    NSString *path = configured, *how = @"an absolute path, used as it is";
+    if ([configured hasPrefix:@"~"]) {
+        path = configured.stringByExpandingTildeInPath;
+        how = @"relative to the home folder";
+    } else if (!configured.isAbsolutePath) {
+        NSString *directory = SCLogDirectory();
+        if (directory) {
+            path = [directory stringByAppendingPathComponent:configured];
+            how = @"not an absolute path, so it is looked up in the log folder";
+        } else {
+            how = @"not an absolute path and there is no log folder, so it is looked up in the working directory";
+        }
+    }
+    BOOL isDirectory = NO;
+    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDirectory];
+    if (exists && !isDirectory) {
+        NSNumber *size = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize];
+        SCLog(@"synthetic: replayFile '%@' is %@: %@ - found, %@ bytes", configured, how, path, size ?: @"?");
+        return path;
+    }
+    SCLog(@"synthetic: replayFile '%@' is %@: %@ - %@. Nothing is replayed; copy the dump there or correct replayFile.",
+          configured, how, path, exists ? @"that is a folder, not a file" : @"NOT FOUND");
+    return nil;
 }
 
 #pragma mark - Start
@@ -157,7 +246,8 @@ void SCSyntheticStart(void) {
     gQueue = dispatch_queue_create("dev.sctweak.synthetic", DISPATCH_QUEUE_SERIAL);
 
     if ([SCConfigString(@"source", @"ble").lowercaseString isEqualToString:@"replay"]) {
-        startReplay(SCConfigString(@"replayFile", @""));
+        NSString *path = resolveReplayPath(SCConfigString(@"replayFile", @""));
+        if (path) startReplay(path);
         return;
     }
 
@@ -173,4 +263,12 @@ void SCSyntheticStart(void) {
                               (uint64_t)(NSEC_PER_SEC / kReportHz), NSEC_PER_MSEC / 2);
     dispatch_source_set_event_handler(gTimer, ^{ emitReport(); });
     dispatch_resume(gTimer);
+
+    // Only the stall pattern ever pauses, but the real link ticks all the time while ready,
+    // so this one does too. It does nothing until the first report has announced the link.
+    gSilenceTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
+    dispatch_source_set_timer(gSilenceTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSilenceTick * NSEC_PER_SEC)),
+                              (uint64_t)(kSilenceTick * NSEC_PER_SEC), 20 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gSilenceTimer, ^{ noteSilence(); });
+    dispatch_resume(gSilenceTimer);
 }

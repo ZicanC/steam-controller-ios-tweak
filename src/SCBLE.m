@@ -13,9 +13,14 @@
 //   S3 discovering  services, then the characteristics of the Valve service (5 s watchdog
 //                   per step)
 //   S4 subscribing  setNotifyValue:YES, re-issued every second until the first state
-//                   report. Nothing is written to the controller in this state.
+//                   report. Nothing is written to the controller for the first
+//                   `writeBeforeReady` seconds (3). If no report has come by then, the
+//                   maintenance message is written anyway and repeated every 2 s: a
+//                   controller that iPadOS holds as a keyboard ("lizard mode") may send no
+//                   reports until that mode is switched off.
 //   S5 ready        first 45-byte state report. From here on the maintenance message
-//                   (lizard mode off + IMU on) is written now and every 2 s.
+//                   (lizard mode off + IMU on) is written now and every 2 s, and SCCore is
+//                   told the time five times a second so it notices reports stopping.
 //
 // Input reports are handed to SCCore unparsed, tagged by the characteristic they arrived on.
 //
@@ -54,6 +59,11 @@ static const NSTimeInterval kRumbleAckTimeout      = 1.0;    // give up waiting 
 static const NSTimeInterval kShortLivedLink        = 2.0;    // a link shorter than this is not re-armed at once
 static const NSTimeInterval kReportStallWarning    = 3.0;    // READY but no reports for this long
 static const NSTimeInterval kWriteResultTimeout    = 32.0;   // ATT closes a request after 30 s; no result comes later
+static const NSTimeInterval kSilenceTickInterval   = 0.2;    // SCCoreNoteSilence period while READY
+static const NSTimeInterval kWriteBeforeReadyDefault = 3.0;  // config writeBeforeReady
+static const NSTimeInterval kWriteBeforeReadyMin   = 1.0;    // shorter would beat the first report of a healthy link
+static const NSTimeInterval kWriteBeforeReadyMax   = 3600.0; // longer is "never" in practice; also keeps the timer arithmetic in range
+static const NSTimeInterval kUnsubscribedWriteGrace = 30.0;  // S4 fallback wait while no subscription is acknowledged
 
 static const NSUInteger kVerboseWriteResults       = 10;     // write results logged one by one per link
 static const NSUInteger kMaxPendingFeatureWrites   = 4;      // unacknowledged writes before skipping
@@ -100,6 +110,24 @@ static NSString *SCCentralStateName(CBManagerState state)
         case CBManagerStatePoweredOn:    return @"poweredOn";
     }
     return [NSString stringWithFormat:@"state%ld", (long)state];
+}
+
+// What a CBManagerAuthorization value means, for the log. Nothing here says which app the
+// system's prompt names: under LiveContainer that is an open question the owner answers by
+// looking at the prompt.
+static NSString *SCAuthorizationMeaning(CBManagerAuthorization authorization)
+{
+    switch (authorization) {
+        case CBManagerAuthorizationNotDetermined:
+            return @"not determined: nobody has answered the Bluetooth permission prompt yet; the system may show it now";
+        case CBManagerAuthorizationRestricted:
+            return @"restricted: Bluetooth use is blocked by Screen Time or a management profile";
+        case CBManagerAuthorizationDenied:
+            return @"denied: Bluetooth permission was refused; it can be allowed in Settings > Privacy & Security > Bluetooth";
+        case CBManagerAuthorizationAllowedAlways:
+            return @"allowed";
+    }
+    return @"a value this build does not know";
 }
 
 static NSString *SCPeripheralStateName(CBPeripheralState state)
@@ -301,6 +329,7 @@ static const char *SCFeatureName(SCFeatureMessage message)
 @property (nonatomic) NSUInteger length;
 @property (nonatomic) NSInteger ladderStep;
 @property (nonatomic) double sentAt;
+@property (nonatomic) BOOL beforeReady;     // written in S4 by the writeBeforeReady fallback
 @property (nonatomic, copy) NSString *reason;
 @end
 
@@ -338,6 +367,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     BOOL _restoreOnExit;
     BOOL _subscribeAll;
     NSTimeInterval _maintenanceInterval;
+    NSTimeInterval _writeBeforeReady;       // 0 = never write before the first report
     NSTimeInterval _rescanInterval;
     NSString *_namePrefix;
     SCFeatureLengthMode _featureLengthMode;
@@ -361,11 +391,15 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     double _connectedAt;
     double _readyAt;
     BOOL _coreReady;                        // SCCoreSetLinkReady(YES) is in effect
-    BOOL _shuttingDown;                     // the goodbye writes went out; write nothing more
+    BOOL _shuttingDown;                     // the app is terminating; write nothing more
+    dispatch_source_t _silenceTimer;        // SCCoreNoteSilence while _coreReady
+    double _backgroundedAt;                 // 0 while the app is in the foreground
+    double _backgroundLongestWritePause;    // longest time between two maintenance writes since _backgroundedAt
 
     // S1.
     dispatch_source_t _findTimer;
     uint64_t _findPasses;
+    NSMutableSet<NSUUID *> *_perServiceProbed;  // acceptable peripherals the one-service-at-a-time query has covered
     BOOL _scanCredit;                       // one scan is owed (power-on, app became active)
     BOOL _scanning;
     double _nextRescanAt;
@@ -377,6 +411,13 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     dispatch_source_t _notifyTimer;
     NSUInteger _notifyAttempts;
     NSArray<CBCharacteristic *> *_subscriptions;
+    double _subscribingSince;
+
+    // S4 fallback: the maintenance message written before the first report (writeBeforeReady).
+    dispatch_source_t _earlyWriteTimer;
+    BOOL _earlyWritesStarted;               // feature writes are allowed in S4 on this link
+    uint64_t _earlyWritesSent, _earlyWritesAcked, _earlyWritesFailed;
+    double _firstEarlyWriteAt, _lastEarlyWriteAt;
 
     // Characteristics of the current link.
     CBCharacteristic *_inputA, *_inputB, *_feature, *_battery, *_rumble;
@@ -457,6 +498,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
                                 [CBUUID UUIDWithString:@"1812"], [CBUUID UUIDWithString:@"180F"] ];
 
     _rejected = [NSMutableSet set];
+    _perServiceProbed = [NSMutableSet set];
     _pendingFeatureWrites = [NSMutableArray array];
     _otherNotifyCounts = [NSCountedSet set];
     _statusLock = OS_UNFAIR_LOCK_INIT;
@@ -488,6 +530,25 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 
     NSInteger maintenanceMs = SCConfigInteger(@"maintenanceMs", 2000);
     _maintenanceInterval = (double)MIN(MAX(maintenanceMs, (NSInteger)250), (NSInteger)10000) / 1000.0;
+
+    // Seconds without a state report in S4 before the maintenance message is written
+    // anyway; 0 = never. (Text that is not a number is reported by SCConfig itself.)
+    double beforeReady = SCConfigDouble(@"writeBeforeReady", kWriteBeforeReadyDefault);
+    if (beforeReady < 0.0) {
+        _writeBeforeReady = kWriteBeforeReadyDefault;
+        SCLog(@"BLE: config writeBeforeReady=%g is negative; it is a number of seconds (0 = never write before the first "
+              @"state report). Using the default, %g.", beforeReady, kWriteBeforeReadyDefault);
+    } else if (beforeReady > 0.0 && beforeReady < kWriteBeforeReadyMin) {
+        _writeBeforeReady = kWriteBeforeReadyMin;
+        SCLog(@"BLE: config writeBeforeReady=%g is shorter than a healthy link needs for its first report; using %g s",
+              beforeReady, kWriteBeforeReadyMin);
+    } else if (beforeReady > kWriteBeforeReadyMax) {
+        _writeBeforeReady = kWriteBeforeReadyMax;
+        SCLog(@"BLE: config writeBeforeReady=%g is longer than an hour; using %g s. To never write before the first state "
+              @"report, set writeBeforeReady=0.", beforeReady, kWriteBeforeReadyMax);
+    } else {
+        _writeBeforeReady = beforeReady;
+    }
 
     double rescan = SCConfigDouble(@"bleRescan", 0.0);
     _rescanInterval = rescan > 0.0 ? MAX(rescan, 5.0) : 0.0;
@@ -522,10 +583,15 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 {
     // UIKit posts these on iOS; they are named by string so the file also builds for the
     // macOS probe, where nobody posts them. The link is kept across resign-active (the
-    // pairing alert itself makes the app inactive); only rumble pauses.
+    // pairing alert itself makes the app inactive); only rumble pauses. It is also kept in
+    // the background, keep-alive included: a game that comes back must work at once, and
+    // LiveContainer's Bluetooth background mode means the process may well keep running.
+    // The two background notifications only write a log line saying so.
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(appDidBecomeActive:) name:@"UIApplicationDidBecomeActiveNotification" object:nil];
     [center addObserver:self selector:@selector(appWillResignActive:) name:@"UIApplicationWillResignActiveNotification" object:nil];
+    [center addObserver:self selector:@selector(appDidEnterBackground:) name:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+    [center addObserver:self selector:@selector(appWillEnterForeground:) name:@"UIApplicationWillEnterForegroundNotification" object:nil];
     [center addObserver:self selector:@selector(appWillTerminate:) name:@"UIApplicationWillTerminateNotification" object:nil];
 
     // Everything else happens on the queue, so no state is shared with the caller's thread.
@@ -537,14 +603,24 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 - (void)startOnQueue
 {
     _savedIdentifier = [self loadSavedIdentifier];
-    SCLog(@"BLE: starting. remembered controller: %@; input=%@ maintenance every %.0f ms, linuxInit=%d, name prefix \"%@\"",
+    SCLog(@"BLE: starting. remembered controller: %@; input=%@ maintenance every %.0f ms, %@, linuxInit=%d, name prefix \"%@\"",
           _savedIdentifier ? _savedIdentifier.UUIDString : @"none",
           _inputPreference == SCInputOnlyA ? @"45" : _inputPreference == SCInputOnlyB ? @"47" : @"auto",
-          _maintenanceInterval * 1000.0, _linuxInit, _namePrefix);
+          _maintenanceInterval * 1000.0,
+          _writeBeforeReady > 0.0 ? [NSString stringWithFormat:@"also written if no state report comes within %g s of subscribing", _writeBeforeReady]
+                                  : @"never written before the first state report (writeBeforeReady=0)",
+          _linuxInit, _namePrefix);
+
+    // Reading the authorization shows no prompt. Logged before the manager exists, so the
+    // log tells a session that ran before the permission prompt was answered from one
+    // that ran after, and from one where no prompt was needed.
+    CBManagerAuthorization authorization = [CBCentralManager authorization];
+    SCLog(@"BLE: Bluetooth authorization before creating the central manager: %ld (%@)", (long)authorization,
+          SCAuthorizationMeaning(authorization));
 
     // No options: no state restoration (it would relaunch the LiveContainer host, not the
     // guest) and no power alert. Creating the manager is what triggers the Bluetooth
-    // permission prompt, which is shown for the host app. The manager reports its state
+    // permission prompt if nobody has answered it yet. The manager reports its state
     // through centralManagerDidUpdateState: shortly after; it is never powered on yet here.
     _central = [[CBCentralManager alloc] initWithDelegate:self queue:_queue options:nil];
     [self publishStatus];
@@ -638,6 +714,10 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     }
     if (_state == SCLinkSubscribing) {
         [line appendFormat:@" notifyAttempts=%lu", (unsigned long)_notifyAttempts];
+        if (_earlyWritesStarted) {
+            [line appendFormat:@" writesBeforeReady sent/ok/err=%llu/%llu/%llu", (unsigned long long)_earlyWritesSent,
+             (unsigned long long)_earlyWritesAcked, (unsigned long long)_earlyWritesFailed];
+        }
     }
     if (_state == SCLinkReady) {
         [line appendFormat:@" input=0x%02X up=%.0fs rate=%.1fHz gapMs=%.1f/%.1f/%.1f", (unsigned)_activeKind,
@@ -676,10 +756,12 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     _linkGeneration++;
     SCTimerCancel(&_watchdogTimer);
     SCTimerCancel(&_notifyTimer);
+    SCTimerCancel(&_earlyWriteTimer);
     SCTimerCancel(&_inputChoiceTimer);
     SCTimerCancel(&_maintenanceTimer);
     SCTimerCancel(&_maintenanceRequestTimer);
     SCTimerCancel(&_rumbleTimer);
+    SCTimerCancel(&_silenceTimer);
 
     // Service and characteristic objects are invalid after a disconnect.
     _inputA = _inputB = _feature = _battery = _rumble = nil;
@@ -687,6 +769,10 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     _activeKind = SCReportUnknown;
     _subscriptions = nil;
     _notifyAttempts = 0;
+    _subscribingSince = 0.0;
+    _earlyWritesStarted = NO;
+    _earlyWritesSent = _earlyWritesAcked = _earlyWritesFailed = 0;
+    _firstEarlyWriteAt = _lastEarlyWriteAt = 0.0;
 
     if (_pendingFeatureWrites.count > 0) {
         SCLog(@"BLE: %lu feature write(s) were still unanswered when the link went away", (unsigned long)_pendingFeatureWrites.count);
@@ -727,6 +813,20 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 {
     dispatch_async(_queue, ^{
         [self handleAppWillResignActive];
+    });
+}
+
+- (void)appDidEnterBackground:(NSNotification *)note
+{
+    dispatch_async(_queue, ^{
+        [self handleAppDidEnterBackground];
+    });
+}
+
+- (void)appWillEnterForeground:(NSNotification *)note
+{
+    dispatch_async(_queue, ^{
+        [self handleAppWillEnterForeground];
     });
 }
 
@@ -777,14 +877,73 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     }
 }
 
-// Zero rumble, IMU off, then nothing: the firmware watchdog turns lizard mode back on by
-// itself once the keep-alive stops. Default mappings / settings only with restoreOnExit.
-- (void)teardownForExit
+// The link, the keep-alive and (in S4) the writes before the first report all continue in
+// the background on purpose. Whether iPadOS lets the process run there is not known; the
+// foreground line says what happened.
+- (BOOL)keepAliveIsRunning
 {
-    if (_state != SCLinkReady) {
+    return _state == SCLinkReady && _feature != nil && !_shuttingDown;
+}
+
+- (void)handleAppDidEnterBackground
+{
+    _backgroundedAt = SCUptime();
+    _backgroundLongestWritePause = 0.0;
+    if ([self keepAliveIsRunning]) {
+        SCLog(@"BLE: the app went to the background (link %@). The link is kept and the maintenance message keeps going out "
+              @"every %.0f ms for as long as iPadOS lets the game run, so the controller stays out of keyboard mode while the "
+              @"game is merely in the background, and it works at once when the game comes back. To give the controller back to "
+              @"iPadOS, quit the game: the controller returns to keyboard mode by itself a few seconds after the last message.",
+              SCLinkStateName(_state), _maintenanceInterval * 1000.0);
+    } else {
+        SCLog(@"BLE: the app went to the background (link %@). Nothing changes: looking for, connecting to and subscribing to "
+              @"the controller all continue for as long as iPadOS lets the game run.", SCLinkStateName(_state));
+    }
+}
+
+- (void)handleAppWillEnterForeground
+{
+    double now = SCUptime();
+    double away = _backgroundedAt > 0.0 ? now - _backgroundedAt : 0.0;
+    double longestPause = _backgroundLongestWritePause;
+    _backgroundedAt = 0.0;
+    _backgroundLongestWritePause = 0.0;
+    if (![self keepAliveIsRunning]) {
+        SCLog(@"BLE: the app is coming back to the foreground after %.0f s (link %@); nothing was stopped in the background.",
+              away, SCLinkStateName(_state));
         return;
     }
-    SCLog(@"BLE: app is terminating; sending goodbye writes (best effort)");
+    // A pause much longer than the keep-alive period means the process did not run. The
+    // time since the last write cannot show that by itself: when iPadOS resumes a paused
+    // process the overdue keep-alive timer fires at once, usually before this notification
+    // arrives, so the last write then looks fresh. Hence the longest pause between two
+    // writes is measured as they go out (writeMaintenanceBecause).
+    double sinceWrite = _lastMaintenanceWriteAt > 0.0 ? now - _lastMaintenanceWriteAt : 0.0;
+    longestPause = MAX(longestPause, sinceWrite);
+    BOOL starved = longestPause > 2.0 * _maintenanceInterval + 1.0;
+    SCLog(@"BLE: the app is coming back to the foreground after %.0f s (link %@). The keep-alive was not stopped in the "
+          @"background; the last maintenance message went out %.1f s ago and the longest pause between two of them was %.1f s, "
+          @"so %@", away, SCLinkStateName(_state), sinceWrite, longestPause,
+          starved ? @"iPadOS paused the game for a while and the controller may have gone back to keyboard mode in that time. "
+                    @"The message is going out again now that the game runs."
+                  : @"it kept running and the controller should still be out of keyboard mode.");
+}
+
+// Zero rumble, IMU off, then nothing: the firmware watchdog turns lizard mode back on by
+// itself once the keep-alive stops. Default mappings / settings only with restoreOnExit.
+// The same goes for a link that is still waiting for its first report but has already
+// been written to (writeBeforeReady). A link that was never written to gets no goodbye.
+- (void)teardownForExit
+{
+    BOOL writtenBeforeReady = (_state == SCLinkSubscribing && _earlyWritesStarted && _earlyWritesSent > 0);
+    SCTimerCancel(&_earlyWriteTimer);
+    if (_state != SCLinkReady && !writtenBeforeReady) {
+        // Whatever state the link reaches in the moments that are left, stay silent.
+        _shuttingDown = YES;
+        return;
+    }
+    SCLog(@"BLE: app is terminating%@; sending goodbye writes (best effort)",
+          writtenBeforeReady ? @" while still waiting for the first state report" : @"");
     SCTimerCancel(&_maintenanceTimer);
     SCTimerCancel(&_maintenanceRequestTimer);
     SCTimerCancel(&_rumbleTimer);
@@ -907,6 +1066,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     CBPeripheral *best = nil;
     NSInteger bestRank = 0, currentRank = 0;
     NSUInteger presentCount = 0;
+    BOOL newlyPresent = NO;
     for (CBPeripheral *candidate in connected) {
         NSString *verdict;
         NSInteger rank = 0;
@@ -933,6 +1093,10 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
             continue;
         }
         presentCount++;
+        if (![_perServiceProbed containsObject:candidate.identifier]) {
+            [_perServiceProbed addObject:candidate.identifier];
+            newlyPresent = YES;
+        }
         if (SCSamePeripheral(candidate, _peripheral)) {
             currentRank = rank;
         }
@@ -940,6 +1104,15 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
             best = candidate;
             bestRank = rank;
         }
+    }
+
+    // Which of the four services makes the system list the controller is not known, and
+    // the query above cannot tell: it returns the union. So the first pass also asks for
+    // each service alone and logs the answers. It is repeated only on a pass that sees an
+    // acceptable peripheral for the first time (the controller may be switched on after
+    // the game was started); every other pass is the one query above.
+    if (_findPasses == 1 || newlyPresent) {
+        [self logSystemConnectedPerService];
     }
 
     if (currentRank > 0 && currentRank >= bestRank) {
@@ -985,6 +1158,27 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
                    SCPeripheralDescription(_peripheral), _peripheral ? now - _connectIssuedAt : 0.0);
     }
     [self publishStatus];
+}
+
+// One retrieveConnectedPeripheralsWithServices: call per service of the find filter, each
+// answer in the log. Diagnostic only: nothing is decided from it.
+- (void)logSystemConnectedPerService
+{
+    SCLog(@"BLE: asking the system for its connected peripherals one service at a time, to show which service finds the "
+          @"controller (find pass %llu; the find loop itself asks for all of them together):", (unsigned long long)_findPasses);
+    for (CBUUID *uuid in _systemConnectedFilter) {
+        NSString *what = [uuid isEqual:_uuidService] ? @"Valve controller service"
+                       : [uuid.UUIDString isEqualToString:@"180A"] ? @"Device Information"
+                       : [uuid.UUIDString isEqualToString:@"1812"] ? @"HID"
+                       : [uuid.UUIDString isEqualToString:@"180F"] ? @"Battery" : @"?";
+        NSArray<CBPeripheral *> *found = [_central retrieveConnectedPeripheralsWithServices:@[ uuid ]];
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (CBPeripheral *peripheral in found) {
+            [names addObject:SCPeripheralDescription(peripheral)];
+        }
+        SCLog(@"BLE:   service %@ (%@) alone returns %lu peripheral(s)%@%@", uuid.UUIDString, what, (unsigned long)found.count,
+              names.count ? @": " : @"", [names componentsJoinedByString:@", "]);
+    }
 }
 
 - (void)startScan
@@ -1413,9 +1607,11 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 
     [self setState:SCLinkSubscribing reason:@"characteristics found"];
     _notifyAttempts = 0;
+    _subscribingSince = SCUptime();
     _notifyTimer = [self timerAfter:kNotifyRetryInterval repeating:kNotifyRetryInterval handler:^{
         [self subscribePass];
     }];
+    [self armEarlyWrites];
     [self subscribePass];
 }
 
@@ -1477,8 +1673,9 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 
 // Until the user has accepted the pairing request, setNotifyValue: fails silently, and
 // CoreBluetooth never says when pairing completed. So the request is repeated until a
-// state report proves it worked. Nothing is written to the controller meanwhile: Valve
+// state report proves it worked. Nothing is written to the controller at first: Valve
 // found that talking to a half-paired controller can upset the system's Bluetooth stack.
+// See earlyWriteTick for what happens when no report comes at all.
 - (void)subscribePass
 {
     if (_state != SCLinkSubscribing || !_peripheral) {
@@ -1495,12 +1692,115 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     if (_notifyAttempts <= 3) {
         SCLog(@"BLE: setNotifyValue:YES, attempt %lu (%@)", (unsigned long)_notifyAttempts, [summary componentsJoinedByString:@", "]);
     } else {
-        SCLogEvery(@"ble.subscribe", 10.0, @"BLE: still no state report after %lu subscribe attempts (%@). If the iPad shows a "
-                   @"pairing request, accept it. If notifying=1 already, press a button on the controller. If neither helps, "
-                   @"forget the controller in Settings > Bluetooth and pair it again.", (unsigned long)_notifyAttempts,
-                   [summary componentsJoinedByString:@", "]);
+        SCLogEvery(@"ble.subscribe", 10.0, @"BLE: still no state report after %lu subscribe attempts (%@). Maintenance message "
+                   @"before the first report: %@. If the iPad shows a pairing request, accept it. If notifying=1 already, press a "
+                   @"button on the controller. If neither helps, forget the controller in Settings > Bluetooth and pair it again.",
+                   (unsigned long)_notifyAttempts, [summary componentsJoinedByString:@", "], [self earlyWriteDescription]);
     }
     [self publishStatus];
+}
+
+#pragma mark S4 fallback: writing before the first report
+
+// On the owner's iPad the controller pairs as a keyboard: its firmware starts in "lizard
+// mode" and iPadOS holds the connection through HID-over-GATT. Whether such a controller
+// sends state reports on the Valve service before lizard mode is switched off is not
+// known. If it does not, waiting for the first report before the first write would wait
+// for ever, so after `writeBeforeReady` seconds without a report the maintenance message
+// (lizard off + IMU on) goes out anyway, and again every maintenance period, until the
+// first report arrives or the link goes away. The link still becomes READY only on the
+// first state report.
+- (void)armEarlyWrites
+{
+    SCTimerCancel(&_earlyWriteTimer);
+    if (!_feature || _shuttingDown) {
+        return;     // the missing feature characteristic already has its own log line
+    }
+    if (_writeBeforeReady <= 0.0) {
+        SCLog(@"BLE: writeBeforeReady=0: nothing is written to the controller until its first state report arrives");
+        return;
+    }
+    SCLog(@"BLE: waiting for the first state report; if none has come after %g s the maintenance message is sent anyway "
+          @"(writeBeforeReady)", _writeBeforeReady);
+    _earlyWriteTimer = [self timerAfter:_writeBeforeReady repeating:_maintenanceInterval handler:^{
+        [self earlyWriteTick];
+    }];
+}
+
+// Whether the controller acknowledged the subscription to a state report. The battery
+// characteristic does not count: it can be open to read while the input ones still wait
+// for pairing.
+- (BOOL)anySubscriptionNotifying
+{
+    return _inputA.isNotifying || _inputB.isNotifying;
+}
+
+- (void)earlyWriteTick
+{
+    if (_state != SCLinkSubscribing || !_feature || !_peripheral || _shuttingDown) {
+        SCTimerCancel(&_earlyWriteTimer);
+        return;
+    }
+    double waited = SCUptime() - _subscribingSince;
+    if (!_earlyWritesStarted) {
+        // "No report although the controller accepted the subscription" is the lizard
+        // mode case. While no subscription has been acknowledged at all, the likelier
+        // reason is a pairing request that is still open, the one moment Valve warns
+        // against writing in; then the write waits, but not for ever.
+        BOOL notifying = [self anySubscriptionNotifying];
+        if (!notifying && waited < kUnsubscribedWriteGrace) {
+            SCLogEvery(@"ble.early.held", 10.0, @"BLE: no state report %.0f s after subscribing, but the controller has not "
+                       @"acknowledged any subscription either, so a pairing request may still be open: accept it if the iPad "
+                       @"shows one. The maintenance message is held back until a subscription is acknowledged, at the latest "
+                       @"until %.0f s after subscribing.", waited, kUnsubscribedWriteGrace);
+            return;
+        }
+        _earlyWritesStarted = YES;
+        SCLog(@"BLE: no state report %.0f s after subscribing (%@); the controller may be waiting for lizard mode to be "
+              @"switched off, sending the maintenance message now and every %.0f ms until the first report arrives. "
+              @"Set writeBeforeReady=0 to never write before the first report.", waited,
+              notifying ? @"the subscription was acknowledged" : @"no subscription was acknowledged either",
+              _maintenanceInterval * 1000.0);
+    }
+    [self writeMaintenanceBecause:@"no state report yet"];
+    [self publishStatus];
+}
+
+// For the "still no state report" line: are writes going out, and does the controller
+// acknowledge them?
+- (NSString *)earlyWriteDescription
+{
+    if (!_feature) {
+        return @"not possible, the controller has no feature characteristic";
+    }
+    if (_writeBeforeReady <= 0.0) {
+        return @"not sent, writeBeforeReady=0";
+    }
+    if (!_earlyWritesStarted) {
+        // (This line and the first fallback write are due at the same moment when
+        // writeBeforeReady is a whole number of seconds, in either order.)
+        if (SCUptime() - _subscribingSince < _writeBeforeReady || [self anySubscriptionNotifying]) {
+            return [NSString stringWithFormat:@"not sent yet, it starts %g s after subscribing", _writeBeforeReady];
+        }
+        return [NSString stringWithFormat:@"held back until a subscription is acknowledged (notifying=1), at the latest "
+                @"until %.0f s after subscribing", kUnsubscribedWriteGrace];
+    }
+    if (_featureWriteType == CBCharacteristicWriteWithoutResponse) {
+        return [NSString stringWithFormat:@"sent %llu time(s) without response, a write type the controller never "
+                @"acknowledges", (unsigned long long)_earlyWritesSent];
+    }
+    NSString *verdict;
+    if (_earlyWritesAcked > 0) {
+        verdict = @"the controller accepts the writes but still sends no report";
+    } else if (_earlyWritesFailed > 0) {
+        verdict = @"the controller rejects the writes, see the FAILED lines above";
+    } else {
+        verdict = @"the controller has not answered any of them";
+    }
+    return [NSString stringWithFormat:@"sent %llu time(s), %llu acknowledged, %llu rejected, %lu unanswered%@ (%@)",
+            (unsigned long long)_earlyWritesSent, (unsigned long long)_earlyWritesAcked, (unsigned long long)_earlyWritesFailed,
+            (unsigned long)_pendingFeatureWrites.count,
+            _featureResultsMissing ? @", write results are not reported on this link" : @"", verdict];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral
@@ -1624,6 +1924,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 - (void)becomeReadyWithInput:(CBCharacteristic *)characteristic kind:(SCReportKind)kind at:(double)now
 {
     SCTimerCancel(&_notifyTimer);
+    SCTimerCancel(&_earlyWriteTimer);   // from here on the keep-alive below is the only periodic writer
     _activeInput = characteristic;
     _activeKind = kind;
     _readyAt = now;
@@ -1650,14 +1951,53 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 
     _coreReady = YES;
     SCCoreSetLinkReady(YES);
+    // Reports that stop without a disconnect must not leave the last rotation acting on
+    // the game. SCCore can only notice if it is told the time while nothing arrives, and
+    // it wants that from this queue, the one that delivers the reports and link changes.
+    _silenceTimer = [self timerAfter:kSilenceTickInterval repeating:kSilenceTickInterval handler:^{
+        [self silenceTick];
+    }];
 
     // The first write to the controller, then the keep-alive. Without a feature
     // characteristic the timer still runs for the stall check and the status line.
-    [self writeMaintenanceBecause:@"ready"];
-    _maintenanceTimer = [self timerAfter:_maintenanceInterval repeating:_maintenanceInterval handler:^{
+    NSTimeInterval firstKeepAlive = _maintenanceInterval;
+    if (_earlyWritesSent == 0) {
+        [self writeMaintenanceBecause:@"ready"];
+    } else {
+        // The maintenance message already went out while waiting for this report.
+        double sinceLast = now - _lastEarlyWriteAt;
+        BOOL justWritten = sinceLast < kMaintenanceMinGap;
+        BOOL noResponse = (_featureWriteType == CBCharacteristicWriteWithoutResponse);
+        SCLog(@"BLE: this first report came %.1f s after the maintenance message was first written without one (%llu written, "
+              @"%llu acknowledged, %llu rejected%@); the last one went out %.0f ms ago, so %@", now - _firstEarlyWriteAt,
+              (unsigned long long)_earlyWritesSent, (unsigned long long)_earlyWritesAcked, (unsigned long long)_earlyWritesFailed,
+              noResponse ? @", written without response" : @"", sinceLast * 1000.0,
+              justWritten ? @"it is not repeated now; the keep-alive carries on from it" : @"it is written again now");
+        if (justWritten) {
+            firstKeepAlive = MAX(_maintenanceInterval - sinceLast, 0.05);
+        } else {
+            [self writeMaintenanceBecause:@"ready"];
+        }
+        if (!_maintenanceConfirmedThisLink && (_earlyWritesAcked > 0 || noResponse)) {
+            _maintenanceConfirmedThisLink = YES;
+            [self afterFirstMaintenance];
+        }
+    }
+    _maintenanceTimer = [self timerAfter:firstKeepAlive repeating:_maintenanceInterval handler:^{
         [self maintenanceTick];
     }];
     [self applyRumble];
+}
+
+// Five times a second while READY (see SCCoreNoteSilence). Cancelled in
+// resetLinkWithReason before SCCore is told that the link is gone.
+- (void)silenceTick
+{
+    if (!_coreReady) {
+        SCTimerCancel(&_silenceTimer);
+        return;
+    }
+    SCCoreNoteSilence(SCUptime());
 }
 
 - (BOOL)isSubscribedTo:(CBUUID *)uuid
@@ -1797,10 +2137,12 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     return MAX(length, (NSUInteger)meaningful);
 }
 
-// Writes one feature message. Only in S5: nothing may be written before the first report.
+// Writes one feature message. Only in S5, or in S4 once the writeBeforeReady fallback has
+// started on this link: otherwise nothing may be written before the first report.
 - (BOOL)writeFeature:(SCFeatureMessage)message reason:(NSString *)reason
 {
-    if (_state != SCLinkReady || !_feature || !_peripheral || _shuttingDown) {
+    BOOL beforeReady = (_state == SCLinkSubscribing && _earlyWritesStarted);
+    if ((_state != SCLinkReady && !beforeReady) || !_feature || !_peripheral || _shuttingDown) {
         return NO;
     }
     uint8_t body[SC_FEATURE_LEN] = { 0 };
@@ -1825,13 +2167,16 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
         length = MIN(length, limit);
         [_peripheral writeValue:[NSData dataWithBytes:body length:length] forCharacteristic:_feature type:CBCharacteristicWriteWithoutResponse];
         _featureWritesUnconfirmed++;
+        [self noteWriteBeforeReady:beforeReady message:message at:now];
         if (_featureResultsLogged < kVerboseWriteResults) {
             _featureResultsLogged++;
             SCLog(@"BLE: write %@ <- %s, %lu bytes, without response (%@): no result is reported for this write type; "
                   @"success shows as the IMU going live", SCShortUUID(_feature.UUID), SCFeatureName(message),
                   (unsigned long)length, reason);
         }
-        if (message == SCFeatureMaintenance && !_maintenanceConfirmedThisLink) {
+        // The follow-up to the first maintenance write belongs to READY (becomeReady
+        // catches up on it if the message already went out in S4).
+        if (message == SCFeatureMaintenance && !_maintenanceConfirmedThisLink && _state == SCLinkReady) {
             _maintenanceConfirmedThisLink = YES;
             [self afterFirstMaintenance];
         }
@@ -1861,6 +2206,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     if (_featureResultsMissing) {
         [_peripheral writeValue:[NSData dataWithBytes:body length:length] forCharacteristic:_feature type:CBCharacteristicWriteWithResponse];
         _featureWritesUnconfirmed++;
+        [self noteWriteBeforeReady:beforeReady message:message at:now];
         return YES;
     }
     SCBLEPendingWrite *pending = [[SCBLEPendingWrite alloc] init];
@@ -1868,17 +2214,36 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     pending.length = length;
     pending.ladderStep = _ladderStep;
     pending.sentAt = now;
+    pending.beforeReady = beforeReady;
     pending.reason = reason;
     [_pendingFeatureWrites addObject:pending];
     [_peripheral writeValue:[NSData dataWithBytes:body length:length] forCharacteristic:_feature type:CBCharacteristicWriteWithResponse];
+    [self noteWriteBeforeReady:beforeReady message:message at:now];
     return YES;
+}
+
+// Counts the maintenance messages that really went out in S4, for the log and for READY.
+- (void)noteWriteBeforeReady:(BOOL)beforeReady message:(SCFeatureMessage)message at:(double)now
+{
+    if (!beforeReady || message != SCFeatureMaintenance) {
+        return;
+    }
+    if (_earlyWritesSent++ == 0) {
+        _firstEarlyWriteAt = now;
+    }
+    _lastEarlyWriteAt = now;
 }
 
 - (void)writeMaintenanceBecause:(NSString *)reason
 {
     // Stamped even if the write was skipped (unanswered writes piling up), so that
     // requests are not retried faster than their rate limit.
-    _lastMaintenanceWriteAt = SCUptime();
+    double now = SCUptime();
+    if (_backgroundedAt > 0.0 && _lastMaintenanceWriteAt > 0.0) {
+        // For the line written when the app returns to the foreground.
+        _backgroundLongestWritePause = MAX(_backgroundLongestWritePause, now - _lastMaintenanceWriteAt);
+    }
+    _lastMaintenanceWriteAt = now;
     [self writeFeature:SCFeatureMaintenance reason:reason];
 }
 
@@ -1984,7 +2349,9 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
         return;
     }
     BOOL live = SCCoreImuIsLive();
-    SCLog(@"BLE: %.0f ms after the first maintenance write the IMU is %@", kImuCheckDelay * 1000.0,
+    SCLog(@"BLE: %.0f ms after %@ the IMU is %@", kImuCheckDelay * 1000.0,
+          _earlyWritesSent > 0 ? @"the maintenance message was known to be accepted on the ready link (it was first written before the first report)"
+                               : @"the first maintenance write",
           live ? @"live: the feature channel works" : @"NOT live yet (it is requested again with every keep-alive)");
 }
 
@@ -1999,6 +2366,13 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     [_pendingFeatureWrites removeObjectAtIndex:0];
     double took = (SCUptime() - write.sentAt) * 1000.0;
     NSString *target = SCShortUUID(_uuidFeature);
+    if (write.beforeReady && write.message == SCFeatureMaintenance) {
+        if (error) {
+            _earlyWritesFailed++;
+        } else {
+            _earlyWritesAcked++;
+        }
+    }
 
     if (!error) {
         _featureWritesOK++;
@@ -2020,7 +2394,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
                 SCLog(@"BLE: feature write length settled at %lu bytes; used for every feature write from now on",
                       (unsigned long)write.length);
             }
-            if (!_maintenanceConfirmedThisLink) {
+            if (!_maintenanceConfirmedThisLink && _state == SCLinkReady) {
                 _maintenanceConfirmedThisLink = YES;
                 [self afterFirstMaintenance];
             }

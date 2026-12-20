@@ -61,9 +61,22 @@ static BOOL gSelfTestEnabled = YES;
 static double gUnpublishDelay = 2.0;
 static double gMinimumPress = 0.05; // gcMinPress: seconds a button stays down on the fake once it went down
 
-// What a natively supported Steam Controller calls itself (Apple's profile, and the test
-// SDL applies). The simulator's built-in pad ("Gamepad", category MFi) must not match.
-static NSString *const kNativeSteamPrefix = @"Steam Controller";
+// How a controller in the system's list is recognised as the OS's own support for this
+// controller. The product category is the one string that is fixed by Apple's profile class.
+// The name is the device's own: SDL tests for "Steam Controller", Valve's Android code says
+// the Bluetooth name begins "Steam Ctrl", and what iPadOS reports is not known - hence a
+// setting (nativeNamePrefix, comma-separated beginnings of the name, letter case ignored).
+// "Steam" alone would be too wide: a "Steam Deck Controller" is a different pad, and the
+// simulator's built-in one ("Gamepad", category MFi) must not match either.
+static NSString *const kNativeSteamCategory = @"Steam Controller";
+static NSString *const kNativeNamePrefixDefault = @"Steam Controller,Steam Ctrl";
+enum { kNativeNamePrefixMinLength = 3 };    // anything shorter would take nearly every controller for it
+static NSArray<NSString *> *gNativeNamePrefixes;
+
+// How long after a system controller appeared its rotation rate is read for the log.
+static const double kSystemMotionSampleDelay = 2.0;
+// How long after launch the keyboard / mouse lists are read a second time.
+static const double kKeyboardMouseSecondLook = 2.0;
 
 #pragma mark - State
 
@@ -85,6 +98,7 @@ static _Atomic(bool) gFakeIsCurrent;
 static _Atomic(bool) gHideNatives;              // native = preferFake, while the fake is (being) published
 static _Atomic(bool) gPushPending;
 static _Atomic(bool) gDelayedPushPending;
+static _Atomic(bool) gLinkLossPending;          // the link dropped and the fake has not been written neutral since
 static _Atomic(int)  gNativeState;              // 0 none seen, 1 fake withheld, 2 native hidden, 3 both listed
 
 // Main thread only.
@@ -92,6 +106,7 @@ static BOOL gDebouncePending;
 static uint64_t gDebounceGeneration;
 static BOOL gPostingSynthetic;
 static NSHashTable<GCController *> *gDismissedNatives;
+static NSHashTable<GCController *> *gMotionSampled;     // system controllers whose rotation rate was logged
 
 // Guarded by gPushLock: everything a frame write touches.
 static os_unfair_lock gPushLock = OS_UNFAIR_LOCK_INIT;
@@ -113,7 +128,7 @@ static struct {
     _Atomic(uint64_t) controllers, current, capture, input, motionFlags, frameworkCalls;
     _Atomic(uint64_t) connectObservers, currentObservers, lateDelivered, lateSkipped;
     _Atomic(uint64_t) frames, pushes, followUps, motionPushes, foreignMotionWrites;
-    _Atomic(uint64_t) publishes, unpublishes;
+    _Atomic(uint64_t) publishes, unpublishes, linkLossReleases;
 } gCount;
 
 static _Atomic(int) gSelfTestState;     // 0 not run, 1 running, 2 finished, 3 switched off
@@ -264,18 +279,88 @@ static NSString *systemProductCategory(GCController *controller) {
     return gOrigProductCategory ? gOrigProductCategory(controller, @selector(productCategory)) : controller.productCategory;
 }
 
+// One of GCMotion's public has... getters as the system answers it. Where the hook could
+// not be installed there is no original to call, and the plain getter is the system's.
 static BOOL systemFlag(BOOL (*original)(id, SEL), GCMotion *motion, const char *selectorName) {
-    return original ? original(motion, sel_registerName(selectorName)) : NO;
+    SEL selector = sel_registerName(selectorName);
+    if (original) return original(motion, selector);
+    return [motion respondsToSelector:selector] ? ((BOOL (*)(id, SEL))objc_msgSend)(motion, selector) : NO;
+}
+
+typedef NS_ENUM(int, SCGCNativeMatch) {
+    SCGCNativeNoMatch = 0,
+    SCGCNativeMatchCategory,        // productCategory is "Steam Controller"
+    SCGCNativeMatchName,            // vendorName begins with an entry of nativeNamePrefix
+    SCGCNativeMatchBoth,
+};
+
+static NSString *matchingNamePrefix(NSString *name) {
+    for (NSString *prefix in gNativeNamePrefixes) {
+        if ([name rangeOfString:prefix options:NSCaseInsensitiveSearch | NSAnchoredSearch].location != NSNotFound) return prefix;
+    }
+    return nil;
+}
+
+// Whether a controller is the OS's own Steam Controller, and by which of the two tests.
+// Both read the system's answers, not the identity the hooks give out; the fake and its
+// captures are never it, whatever identity they were given (identity = steam).
+static SCGCNativeMatch nativeMatch(GCController *controller, NSString *__autoreleasing *matchedPrefix) {
+    if (matchedPrefix) *matchedPrefix = nil;
+    if (!controller || ownershipOf(controller) != SCGCNotOurs) return SCGCNativeNoMatch;
+    BOOL byCategory = [systemProductCategory(controller) isEqualToString:kNativeSteamCategory];
+    // The hooks ask on every +controllers call while a native pad is hidden, and one hit is enough for them.
+    if (byCategory && !matchedPrefix) return SCGCNativeMatchCategory;
+    NSString *name = systemVendorName(controller);
+    NSString *prefix = [name isKindOfClass:[NSString class]] ? matchingNamePrefix(name) : nil;
+    if (matchedPrefix) *matchedPrefix = prefix;
+    if (byCategory) return prefix ? SCGCNativeMatchBoth : SCGCNativeMatchCategory;
+    return prefix ? SCGCNativeMatchName : SCGCNativeNoMatch;
 }
 
 static BOOL isNativeSteamController(GCController *controller) {
-    if (ownershipOf(controller) != SCGCNotOurs) return NO;
-    return [systemVendorName(controller) hasPrefix:kNativeSteamPrefix];
+    return nativeMatch(controller, NULL) != SCGCNativeNoMatch;
+}
+
+static NSString *nativeNamePrefixList(void) {
+    return [NSString stringWithFormat:@"'%@'", [gNativeNamePrefixes componentsJoinedByString:@"', '"]];
+}
+
+// For the log, about every system controller: which test made it the OS's own Steam
+// Controller, or that none did - with the setting to change if that verdict is wrong.
+static NSString *describeNativeMatch(GCController *controller) {
+    NSString *prefix = nil;
+    switch (nativeMatch(controller, &prefix)) {
+        case SCGCNativeMatchBoth:
+            return [NSString stringWithFormat:@"<- the OS's own Steam Controller: productCategory is '%@', and vendorName begins with '%@' (nativeNamePrefix)",
+                    kNativeSteamCategory, prefix];
+        case SCGCNativeMatchCategory:
+            return [NSString stringWithFormat:@"<- the OS's own Steam Controller: productCategory is '%@' (vendorName begins with none of %@)",
+                    kNativeSteamCategory, nativeNamePrefixList()];
+        case SCGCNativeMatchName:
+            return [NSString stringWithFormat:@"<- the OS's own Steam Controller: vendorName begins with '%@' (nativeNamePrefix; productCategory is not '%@')",
+                    prefix, kNativeSteamCategory];
+        case SCGCNativeNoMatch:
+            break;
+    }
+    return [NSString stringWithFormat:@"- not taken for the OS's own Steam Controller: productCategory is not '%@' and vendorName begins with none of %@ "
+            @"(if this IS the Steam Controller, put the beginning of its name into nativeNamePrefix)", kNativeSteamCategory, nativeNamePrefixList()];
 }
 
 static NSString *describe(GCController *controller) {
     if (!controller) return @"(none)";
     return [NSString stringWithFormat:@"'%@' / '%@' (%p)", systemVendorName(controller), systemProductCategory(controller), controller];
+}
+
+// What a system controller's GCMotion says about itself, through the unhooked getters.
+// Strictly reading: sensorsActive belongs to the game, and is never set here on a
+// controller that is not ours.
+static NSString *describeSystemMotion(GCController *controller) {
+    GCMotion *motion = controller.motion;
+    if (!motion) return @"motion=0";
+    return [NSString stringWithFormat:@"motion=1 hasRotationRate=%d hasAttitude=%d hasGravityAndUserAcceleration=%d sensorsRequireManualActivation=%d sensorsActive=%d",
+            systemFlag(gOrigHasRotationRate, motion, "hasRotationRate"), systemFlag(gOrigHasAttitude, motion, "hasAttitude"),
+            systemFlag(gOrigHasGravityAndUserAcceleration, motion, "hasGravityAndUserAcceleration"),
+            motion.sensorsRequireManualActivation, motion.sensorsActive];
 }
 
 #pragma mark - Hooks G1, G2: +controllers, +current
@@ -581,6 +666,32 @@ static NSString *configToken(NSString *key, NSString *defaultValue) {
     return value;
 }
 
+// nativeNamePrefix: beginnings of a name, separated by commas. Quotes and blanks around an
+// entry are dropped and empty entries skipped; an entry with fewer than three letters or
+// digits cannot mean one particular controller and goes into `rejected`.
+//
+// The file is typed on the iPad, whose keyboard turns a typed quote into a curly one and, in
+// a Chinese or Japanese layout, types a full-width or ideographic comma. A list written that
+// way would otherwise be one entry that begins with a quote and matches no controller, with
+// nothing in the log calling it wrong - so those characters count as what was meant, and a
+// semicolon separates too.
+static NSArray<NSString *> *parseNamePrefixes(NSString *text, NSMutableArray<NSString *> *rejected) {
+    NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+    NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@",;\uFF0C\u3001\uFF1B"];
+    NSMutableCharacterSet *padding = [[NSCharacterSet whitespaceAndNewlineCharacterSet] mutableCopy];
+    [padding addCharactersInString:@"\"'\u201C\u201D\u2018\u2019\uFF02\uFF07"];
+    NSCharacterSet *alphanumerics = [NSCharacterSet alphanumericCharacterSet];
+    for (NSString *part in [text componentsSeparatedByCharactersInSet:separators]) {
+        NSString *prefix = [part stringByTrimmingCharactersInSet:padding];
+        if (!prefix.length) continue;
+        NSUInteger meaningful = 0;
+        for (NSUInteger i = 0; i < prefix.length; i++) meaningful += [alphanumerics characterIsMember:[prefix characterAtIndex:i]];
+        if (meaningful < kNativeNamePrefixMinLength) [rejected addObject:prefix];
+        else if (![prefixes containsObject:prefix]) [prefixes addObject:prefix];
+    }
+    return prefixes;
+}
+
 static void readSettings(void) {
     NSString *identity = configToken(@"identity", @"xbox");
     if ([identity isEqualToString:@"steam"]) {
@@ -606,6 +717,20 @@ static void readSettings(void) {
     else if (![native isEqualToString:@"prefernative"]) {
         SCLog(@"gc: config native = '%@' unknown (preferFake|preferNative|both); using preferNative", native);
     }
+
+    NSString *prefixText = SCConfigString(@"nativeNamePrefix", kNativeNamePrefixDefault);
+    NSMutableArray<NSString *> *rejected = [NSMutableArray array];
+    NSArray<NSString *> *prefixes = parseNamePrefixes(prefixText, rejected);
+    if (prefixes.count == 0) {
+        SCLog(@"gc: config nativeNamePrefix = '%@' holds no usable beginning of a controller name (a comma-separated list, each entry "
+              @"with at least %d letters or digits); using %@", prefixText, (int)kNativeNamePrefixMinLength, kNativeNamePrefixDefault);
+        prefixes = parseNamePrefixes(kNativeNamePrefixDefault, [NSMutableArray array]);
+    } else if (rejected.count) {
+        SCLog(@"gc: config nativeNamePrefix: ignoring '%@' (an entry with fewer than %d letters or digits would take nearly every "
+              @"controller for the OS's own Steam Controller); using '%@'", [rejected componentsJoinedByString:@"', '"],
+              (int)kNativeNamePrefixMinLength, [prefixes componentsJoinedByString:@"', '"]);
+    }
+    gNativeNamePrefixes = [prefixes copy];
 
     NSString *current = configToken(@"gcCurrent", @"fake");
     gPreferReal = [current isEqualToString:@"real"];
@@ -660,10 +785,13 @@ void SCGCInstallHooks(void) {
     installHook(center, NO, "addObserverForName:object:queue:usingBlock:", (IMP)hookAddObserverBlock, &gOrigAddObserverBlock, "@", report);
 
     SCLog(@"gc: hooks: %@ (observer hooks on class %s)", [report componentsJoinedByString:@", "], class_getName(center));
-    SCLog(@"gc: identity %@ = vendorName '%@', productCategory '%@'; native=%@ gcCurrent=%@ gcPush=%@ swapMenuView=%d qamButton=%@ "
+    SCLog(@"gc: identity %@ = vendorName '%@', productCategory '%@'; native=%@ (a system controller counts as the OS's own Steam "
+          @"Controller if its productCategory is '%@' or its vendorName begins with one of nativeNamePrefix: %@) "
+          @"gcCurrent=%@ gcPush=%@ swapMenuView=%d qamButton=%@ "
           @"gcMotion=%d pauseHandler=%d gcUnpublishDelay=%.1f s gcMinPress=%.3f s",
           gIdentityName, gVendorName, gProductCategory,
           gNativePolicy == SCGCNativePreferFake ? @"preferFake" : gNativePolicy == SCGCNativeBoth ? @"both" : @"preferNative",
+          kNativeSteamCategory, nativeNamePrefixList(),
           gPreferReal ? @"real" : @"fake", gPushOnCallerThread ? @"ble" : @"main", gSwapMenuView,
           gQamElementKey ?: @"none", gMotionEnabled, gPauseHandlerEnabled, gUnpublishDelay, gMinimumPress);
     if (!gOrigControllers) {
@@ -750,6 +878,10 @@ static void writeNeutralLocked(void) {
 // GCMotion's has... flags and handler behave like the gamepad's: only the commit from a
 // second snapshot fires valueChangedHandler. `acceleration` is stored separately from
 // gravity and userAcceleration, and it is the one SDL reads, so all of them are written.
+//
+// A sample is written because its index is new, whatever its `live` says: when the IMU goes
+// silent SCCore publishes one more sample, "not rotating" and not live, under a new index,
+// and that is exactly what the game has to be shown then.
 static void writeMotionLocked(void) {
     GCMotion *fakeMotion = gFake.motion;
     SCMotionSample sample;
@@ -787,6 +919,19 @@ static void writeMotionLocked(void) {
     atomic_fetch_add(&gCount.motionPushes, 1);
 }
 
+// Whatever the fake shows from before a link loss is released by the first writer that comes
+// along after it - a push, or evaluate() - also if the link is ready again by then: the
+// loss and the recovery may both be over before the main queue gets a turn, and without a
+// report after them nothing else would ever let go of what was held when the link dropped.
+// Returns whether there was such a loss; the neutral state is on the fake then.
+static BOOL releaseAfterLinkLossLocked(void) {
+    // Cleared before the write: a loss that arrives during it is released once more.
+    if (!atomic_exchange(&gLinkLossPending, false)) return NO;
+    writeNeutralLocked();
+    atomic_fetch_add(&gCount.linkLossReleases, 1);
+    return YES;
+}
+
 // Shows the newest state on the fake controller. Main thread, or the transport queue with
 // gcPush = ble.
 static void pushFrame(void) {
@@ -795,6 +940,9 @@ static void pushFrame(void) {
     double holdRemaining = 0.0;
 
     os_unfair_lock_lock(&gPushLock);
+    // Before the frame: with gcPush = ble the first report of a new link may get here ahead
+    // of evaluate(), and the release must not land on top of it.
+    if (gPushEnabled) (void)releaseAfterLinkLossLocked();
     if (gPushEnabled && atomic_load(&gLinkReady)) {
         SCGamepadFrame frame;
         if (SCCoreTakeGamepadFrame(&frame, &followUp)) {
@@ -860,6 +1008,95 @@ void SCGCFrameAvailable(void) {
     else schedulePush();
 }
 
+#pragma mark - Diagnostics: a system controller's gyro, keyboards and mice
+
+// Whether the OS's own controller support brings a gyro decides between leaving the game to
+// it and native = preferFake, and the flags alone do not tell: a rotation rate is only
+// delivered while sensorsActive is YES, which is the game's to set. So some time after a
+// system controller appeared, its rate is read once and logged with the two sensor flags.
+// Any thread; the reading and the "once" are done on the main thread.
+static void scheduleMotionSample(GCController *controller) {
+    if (!controller || ownershipOf(controller) != SCGCNotOurs) return;
+    if (!controller.motion && !isNativeSteamController(controller)) return;    // nothing to learn from it
+    __weak GCController *weakController = controller;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSystemMotionSampleDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        GCController *target = weakController;
+        if (!target || [gMotionSampled containsObject:target]) return;
+        // Gone again already: if it comes back, its connect notification asks anew.
+        if (![systemControllers() containsObject:target]) return;
+        if (!gMotionSampled) gMotionSampled = [NSHashTable weakObjectsHashTable];
+        [gMotionSampled addObject:target];
+
+        NSString *who = isNativeSteamController(target) ? @"the OS's own Steam Controller" : @"system controller";
+        GCMotion *motion = target.motion;
+        if (!motion) {
+            SCLog(@"gc: motion sample: %@ %@ still has no GCMotion %.0f s after it appeared: the OS offers no gyro for it through "
+                  @"GameController. Controller gyro then needs the tweak's own controller (native = preferFake).",
+                  who, describe(target), kSystemMotionSampleDelay);
+            return;
+        }
+        GCRotationRate rate = motion.rotationRate;
+        BOOL manual = motion.sensorsRequireManualActivation, active = motion.sensorsActive;
+        BOOL moving = fabs(rate.x) + fabs(rate.y) + fabs(rate.z) > 1e-6;
+        SCLog(@"gc: motion sample: %@ %@ %.0f s after it appeared: rotationRate (%.4f %.4f %.4f) rad/s, hasRotationRate=%d "
+              @"sensorsRequireManualActivation=%d sensorsActive=%d. %@", who, describe(target), kSystemMotionSampleDelay,
+              rate.x, rate.y, rate.z, systemFlag(gOrigHasRotationRate, motion, "hasRotationRate"), manual, active,
+              moving ? @"The OS delivers a rotation rate for this controller: a game that reads GCMotion gets its gyro without the tweak."
+              : manual && !active ? @"Its sensors are switched off until a game sets sensorsActive = YES (this tweak never does that on a "
+                                    @"controller it does not own), so the zeros say nothing about whether the OS has a gyro for it."
+              : @"All zero although nothing has the sensors switched off: either the controller lay perfectly still, or the OS "
+                @"delivers no gyro for it. Move the controller while the game starts and compare this line.");
+    });
+}
+
+// One GCKeyboard / GCMouse for the log, by the names every GCDevice has.
+static NSString *describeDevice(id device) {
+    SEL vendorName = sel_registerName("vendorName"), productCategory = sel_registerName("productCategory");
+    id name = [device respondsToSelector:vendorName] ? ((id (*)(id, SEL))objc_msgSend)(device, vendorName) : nil;
+    id category = [device respondsToSelector:productCategory] ? ((id (*)(id, SEL))objc_msgSend)(device, productCategory) : nil;
+    return [NSString stringWithFormat:@"'%@' / '%@'", name, category];
+}
+
+// While the controller is in the keyboard mode its firmware starts in, the OS takes it for a
+// keyboard and a mouse, and GameController offers those to the game like any other. Whether
+// that is the case is only written down here - nothing about keyboards or mice is hooked
+// or hidden. Main thread. `explain` adds what the line means; it is left out when the fake
+// is published again, where only a change is of interest. `early` marks the reading taken
+// during launch: the system may fill in its device lists only some time after it is first
+// asked (as apps are told to expect of +controllers, which is why they listen for the
+// connect notification), so an empty answer then is no finding, and the line says so.
+static void logKeyboardAndMouse(NSString *when, BOOL explain, BOOL early) {
+    Class keyboardClass = NSClassFromString(@"GCKeyboard"), mouseClass = NSClassFromString(@"GCMouse");
+    SEL coalescedKeyboard = sel_registerName("coalescedKeyboard"), mice = sel_registerName("mice");
+    BOOL canAskKeyboard = [keyboardClass respondsToSelector:coalescedKeyboard], canAskMice = [mouseClass respondsToSelector:mice];
+    if (!canAskKeyboard && !canAskMice) {
+        SCLog(@"gc: keyboard / mouse %@: this OS has neither GCKeyboard.coalescedKeyboard nor GCMouse.mice (iOS 14 brought them), nothing to report", when);
+        return;
+    }
+    id keyboard = canAskKeyboard ? ((id (*)(id, SEL))objc_msgSend)(keyboardClass, coalescedKeyboard) : nil;
+    id listed = canAskMice ? ((id (*)(id, SEL))objc_msgSend)(mouseClass, mice) : nil;
+    NSArray *mouseList = [listed isKindOfClass:[NSArray class]] ? listed : @[];
+
+    NSMutableString *mouseNames = [NSMutableString string];
+    NSUInteger named = 0;
+    for (id mouse in mouseList) {
+        if (named++ == 4) {
+            [mouseNames appendString:@", ..."];
+            break;
+        }
+        [mouseNames appendFormat:@"%@%@", mouseNames.length ? @", " : @": ", describeDevice(mouse)];
+    }
+    SCLog(@"gc: keyboard / mouse %@: GCKeyboard.coalescedKeyboard is %@, GCMouse.mice lists %lu%@.%@%@",
+          when, !canAskKeyboard ? @"not available on this OS" : keyboard ? [@"PRESENT " stringByAppendingString:describeDevice(keyboard)] : @"nil (no keyboard)",
+          (unsigned long)mouseList.count, canAskMice ? mouseNames : @" (GCMouse is not available on this OS)",
+          !explain ? @"" :
+          @" A keyboard or mouse listed here may be the controller itself in keyboard mode (it types keys and moves the pointer, and a "
+          @"game that reads GCKeyboard or GCMouse sees that) and should disappear from the player's point of view once the "
+          @"maintenance message is accepted; this is only reported, nothing about keyboards or mice is hooked or hidden.",
+          !early ? @"" : [NSString stringWithFormat:@" This early the system may not have filled in its lists yet: go by the line "
+                          @"\"%.0f s after launch\" and the one at publish.", kKeyboardMouseSecondLook]);
+}
+
 #pragma mark - Publish / unpublish
 
 static void post(NSNotificationName name, GCController *controller) {
@@ -895,6 +1132,7 @@ static void publish(void) {
     SCGamepadFrame stale;
     BOOL ignored = NO;
     (void)SCCoreTakeGamepadFrame(&stale, &ignored);
+    atomic_store(&gLinkLossPending, false);     // whatever was lost before, the fake starts out neutral
     writeNeutralLocked();
     gPushEnabled = YES;
     os_unfair_lock_unlock(&gPushLock);
@@ -913,12 +1151,14 @@ static void publish(void) {
     updateCurrent();
     SCLog(@"gc: published; current=%d, +controllers enumerated during the announcement=%d",
           atomic_load(&gFakeIsCurrent), atomic_load(&gEnumeratedSincePublish));
+    logKeyboardAndMouse([NSString stringWithFormat:@"at publish #%llu", (unsigned long long)count], count == 1, NO);
     schedulePush();
 }
 
 static void unpublish(NSString *reason) {
     os_unfair_lock_lock(&gPushLock);
     gPushEnabled = NO;
+    atomic_store(&gLinkLossPending, false);
     writeNeutralLocked();   // releases every held button through the game's handlers
     os_unfair_lock_unlock(&gPushLock);
 
@@ -984,14 +1224,25 @@ static void evaluate(void) {
         if (nativeState == 0) {
             SCLog(@"gc: no native Steam Controller in the system's list any more");
         } else if (nativeState == 1) {
-            SCLog(@"gc: *** NATIVE STEAM CONTROLLER PRESENT: %@. The OS supports this controller itself, so the fake controller is NOT "
+            SCLog(@"gc: *** NATIVE STEAM CONTROLLER PRESENT: %@ %@. The OS supports this controller itself, so the fake controller is NOT "
                   @"published (native = preferNative): buttons and sticks come from the OS, this tweak only redirects CoreMotion. "
-                  @"Set native = preferFake or native = both to change that. ***", describe(native));
+                  @"The gyro-to-stick mapping (gyroStick) is NOT applied in this mode, because it only exists on the fake controller's "
+                  @"right stick. \"native = preferFake\" in SCTweak.conf switches to the tweak's own controller (and hides the OS's one "
+                  @"from the game); native = both lists the two side by side. ***", describe(native), describeNativeMatch(native));
         } else {
-            SCLog(@"gc: *** NATIVE STEAM CONTROLLER PRESENT: %@; native = %@, so the fake controller is published %@. ***",
-                  describe(native), nativeState == 2 ? @"preferFake" : @"both",
+            SCLog(@"gc: *** NATIVE STEAM CONTROLLER PRESENT: %@ %@; native = %@, so the fake controller is published %@. ***",
+                  describe(native), describeNativeMatch(native), nativeState == 2 ? @"preferFake" : @"both",
                   nativeState == 2 ? @"and the native one is hidden from the game" : @"next to it (expect doubled input in games that read every controller)");
         }
+    }
+
+    // A link loss since the fake was last written: let go of everything now, wherever the
+    // link stands by this time. (Unpublished, the fake is written neutral when it is listed.)
+    BOOL released = NO;
+    if (atomic_load(&gPublished)) {
+        os_unfair_lock_lock(&gPushLock);
+        released = releaseAfterLinkLossLocked();
+        os_unfair_lock_unlock(&gPushLock);
     }
 
     if (ready && !withheld) {
@@ -999,6 +1250,12 @@ static void evaluate(void) {
             gDebouncePending = NO;
             gDebounceGeneration++;
             SCLog(@"gc: link is back before the unpublish delay ran out; the fake controller stays published");
+            schedulePush();
+        } else if (released) {
+            // Down and up again before the main thread saw either. The fake is neutral now
+            // and stays so until the new link's first report; nothing is unpublished.
+            SCLogEvery(@"gc.droppedAndBack", 5.0, @"gc: the link dropped and was back before the main thread got to it; inputs "
+                       @"released, the fake controller stays published and shows the controller again with its next report");
             schedulePush();
         }
         if (!atomic_load(&gPublished)) {
@@ -1021,9 +1278,12 @@ static void evaluate(void) {
             // should not look like unplugging it.
             gDebouncePending = YES;
             uint64_t generation = ++gDebounceGeneration;
-            os_unfair_lock_lock(&gPushLock);
-            writeNeutralLocked();
-            os_unfair_lock_unlock(&gPushLock);
+            if (!released) {
+                // A push got to the release first, or the link was never seen dropping.
+                os_unfair_lock_lock(&gPushLock);
+                writeNeutralLocked();
+                os_unfair_lock_unlock(&gPushLock);
+            }
             SCLog(@"gc: link lost; inputs released, unpublishing in %.1f s unless it comes back", gUnpublishDelay);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gUnpublishDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (!gDebouncePending || generation != gDebounceGeneration) return;
@@ -1046,6 +1306,8 @@ static void evaluate(void) {
 
 void SCGCSetLinkReady(BOOL ready) {
     atomic_store(&gLinkReady, ready);
+    // After the state, so that a push which sees the mark also sees the link down.
+    if (!ready) atomic_store(&gLinkLossPending, true);
     dispatch_async(dispatch_get_main_queue(), ^{ evaluate(); });
 }
 
@@ -1065,9 +1327,9 @@ void SCGCSetLinkReady(BOOL ready) {
     if (!controller || ownershipOf(controller) != SCGCNotOurs) return;
     if (pthread_main_np() && gPostingSynthetic) return;     // our own stand-in announcement for a hidden native pad
     if ([note.name isEqualToString:GCControllerDidConnectNotification]) {
-        SCLog(@"gc: system controller connected: %@ extendedGamepad=%d motion=%d%@", describe(controller),
-              controller.extendedGamepad != nil, controller.motion != nil,
-              isNativeSteamController(controller) ? @" <- this is the OS's own Steam Controller support" : @"");
+        SCLog(@"gc: system controller connected: %@ extendedGamepad=%d %@ %@", describe(controller),
+              controller.extendedGamepad != nil, describeSystemMotion(controller), describeNativeMatch(controller));
+        scheduleMotionSample(controller);
     } else if ([note.name isEqualToString:GCControllerDidDisconnectNotification]) {
         SCLog(@"gc: system controller disconnected: %@", describe(controller));
     }
@@ -1531,21 +1793,56 @@ static BOOL createSnapshots(void) {
     return YES;
 }
 
+// Whether `cls` or one of its superclasses has the class method `selector`, found by reading
+// the method lists. class_getClassMethod and respondsToSelector: would be shorter, but when
+// the method is missing both make the runtime send the class +resolveClassMethod:, and that
+// first message runs its +initialize - in a private class of the OS which the game may
+// otherwise never touch.
+static BOOL classMethodIsListed(Class cls, SEL selector) {
+    for (Class current = cls; current; current = class_getSuperclass(current)) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(object_getClass(current), &count);
+        BOOL found = NO;
+        for (unsigned int i = 0; i < count && !found; i++) found = sel_isEqual(method_getName(methods[i]), selector);
+        free(methods);
+        if (found) return YES;
+    }
+    return NO;
+}
+
 // What there is to know before anything is published: whether the OS might already support
 // this controller, and whether the game brought SDL's own Bluetooth path for it.
 static void logStartUpProbe(void) {
     SEL supportsHID = sel_registerName("supportsHIDDevice:");
-    SCLog(@"gc: probe: _GCSteam2ControllerProfile class %@ (the OS's own Steam Controller profile), +[GCController supportsHIDDevice:] %@, "
-          @"HIDBLEManager class %@ (SDL's own Bluetooth driver for Steam Controllers inside this game)",
-          NSClassFromString(@"_GCSteam2ControllerProfile") ? @"PRESENT" : @"absent",
+    // Only looked up in the runtime, never called and the class never messaged. On macOS 27
+    // Apple's profile for a pad with a gyro (DualSense) has this factory method and the
+    // Steam Controller's has not.
+    SEL motionFactory = sel_registerName("logicalDevice:makeControllerMotionWithIdentifier:");
+    Class steamProfile = NSClassFromString(@"_GCSteam2ControllerProfile");
+    BOOL steamProfileMakesMotion = steamProfile && classMethodIsListed(steamProfile, motionFactory);
+    SCLog(@"gc: probe: _GCSteam2ControllerProfile class (the OS's own Steam Controller profile) %@; +[GCController supportsHIDDevice:] %@; "
+          @"HIDBLEManager class (SDL's own Bluetooth driver for Steam Controllers inside this game) %@",
+          !steamProfile ? @"absent" : steamProfileMakesMotion
+              ? @"PRESENT, with a GCMotion factory method: the OS's own support may deliver the gyro itself"
+              : @"PRESENT, without a GCMotion factory method (on macOS Apple's DualSense profile has one): the OS's own support probably has no gyro",
           [GCController respondsToSelector:supportsHID] ? @"responds" : @"absent",
           NSClassFromString(@"HIDBLEManager") ? @"PRESENT - two Bluetooth centrals may be configuring the same controller" : @"absent");
     NSArray<GCController *> *listed = systemControllers();
-    SCLog(@"gc: probe: the system lists %lu controller(s) at launch, current %@", (unsigned long)listed.count, describe(systemCurrent()));
+    SCLog(@"gc: probe: the system lists %lu controller(s) at launch, current %@%@", (unsigned long)listed.count, describe(systemCurrent()),
+          listed.count ? @"" : @" (a Steam Controller that the iPad takes for a keyboard is not in this list; see the keyboard / mouse line below)");
     for (GCController *controller in listed) {
-        SCLog(@"gc: probe:   %@ extendedGamepad=%d motion=%d%@", describe(controller), controller.extendedGamepad != nil, controller.motion != nil,
-              isNativeSteamController(controller) ? @" <- native Steam Controller" : @"");
+        SCLog(@"gc: probe:   %@ extendedGamepad=%d %@ %@", describe(controller), controller.extendedGamepad != nil,
+              describeSystemMotion(controller), describeNativeMatch(controller));
+        scheduleMotionSample(controller);
     }
+    logKeyboardAndMouse(@"at launch", YES, YES);
+    // Once more when the system has had time to list its devices. Without this the only
+    // other reading is the one at publish, and in a session where the link never comes up
+    // (the very case in which "does the iPad hold the controller as a keyboard" is the
+    // question) nothing is published.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kKeyboardMouseSecondLook * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        logKeyboardAndMouse([NSString stringWithFormat:@"%.0f s after launch", kKeyboardMouseSecondLook], NO, NO);
+    });
 }
 
 #pragma mark - Entry points
@@ -1578,13 +1875,13 @@ NSString *SCGCStatusLine(void) {
         [NSString stringWithFormat:@"%d/%d%@", atomic_load(&gSelfTestPassed), atomic_load(&gSelfTestPassed) + atomic_load(&gSelfTestFailed),
          selfTestState == 1 ? @"..." : @""];
     return [NSString stringWithFormat:
-            @"gc %@ pub=%d cur=%d link=%d native=%@ enum=%d frames=%llu push=%llu follow=%llu motion=%llu foreign=%llu pubs=%llu/%llu "
+            @"gc %@ pub=%d cur=%d link=%d native=%@ enum=%d frames=%llu push=%llu follow=%llu motion=%llu foreign=%llu pubs=%llu/%llu lossReleases=%llu "
             @"calls[controllers=%llu current=%llu capture=%llu input=%llu motionFlags=%llu framework=%llu] "
             @"observers[connect=%llu current=%llu late=%llu skipped=%llu] selftest=%@",
             gIdentityName, atomic_load(&gPublished), atomic_load(&gFakeIsCurrent), atomic_load(&gLinkReady),
             nativeNames[atomic_load(&gNativeState) & 3], atomic_load(&gEnumeratedSincePublish),
             SC_GC_COUNT(frames), SC_GC_COUNT(pushes), SC_GC_COUNT(followUps), SC_GC_COUNT(motionPushes), SC_GC_COUNT(foreignMotionWrites),
-            SC_GC_COUNT(publishes), SC_GC_COUNT(unpublishes),
+            SC_GC_COUNT(publishes), SC_GC_COUNT(unpublishes), SC_GC_COUNT(linkLossReleases),
             SC_GC_COUNT(controllers), SC_GC_COUNT(current), SC_GC_COUNT(capture), SC_GC_COUNT(input), SC_GC_COUNT(motionFlags),
             SC_GC_COUNT(frameworkCalls),
             SC_GC_COUNT(connectObservers), SC_GC_COUNT(currentObservers), SC_GC_COUNT(lateDelivered), SC_GC_COUNT(lateSkipped), selfTest];

@@ -84,6 +84,7 @@ int main(void) {
         SCLogOpen(here);
         SCConfigLoad(here);
         SCLog(@"==== scprobe ====");
+        SCLog(@"%@", SCConfigLoadReport());
         SCCoreInit();
 
         printf("Looking for the controller. Pair it in System Settings > Bluetooth first.\n"
@@ -91,7 +92,13 @@ int main(void) {
                "turn it left (gyro z should go positive), lift its far edge (gyro x positive).\n"
                "Full log: %s   Ctrl-C to quit.\n\n", SCLogPath().UTF8String);
 
-        dispatch_async(dispatch_get_main_queue(), ^{ SCBLEStart(); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SCBLEStart();
+            // Every module has read its settings by now.
+            SCLog(@"%@", SCConfigDescription());
+            NSString *unused = SCConfigUnusedReport();
+            if (unused.length) SCLog(@"%@", unused);
+        });
 
         dispatch_source_t status = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(status, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);

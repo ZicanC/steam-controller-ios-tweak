@@ -2,98 +2,527 @@
 
 #import "SCConfig.h"
 
+#import <errno.h>
+#import <math.h>
 #import <os/lock.h>
+#import <sys/stat.h>
+
+#import "SCLog.h"
 
 static NSString *const kConfigFileName = @"SCTweak.conf";
+static NSString *const kEnvironmentPrefix = @"SCTWEAK_";
+// A file that is not a config at all (binary, or another format) would otherwise fill the
+// log with one warning per line. Applies to each kind of warning separately.
+static const NSUInteger kMaxLineWarnings = 8;
 
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
-static NSDictionary<NSString *, NSString *> *gFileValues;        // lower-cased keys
-static NSMutableDictionary<NSString *, NSString *> *gReport;     // key -> "value (source)"
-static NSString *gFilePath;
+static NSDictionary<NSString *, NSString *> *gFileValues;        // lower-cased key -> text
+static NSDictionary<NSString *, NSString *> *gFileNames;         // lower-cased key -> the key as written
+static NSDictionary<NSString *, NSNumber *> *gFileLines;         // lower-cased key -> line number
+static NSMutableDictionary<NSString *, NSString *> *gReport;     // lower-cased key -> "value (source)"
+static NSMutableDictionary<NSString *, NSString *> *gReportNames; // lower-cased key -> the key as first asked for
+static NSMutableSet<NSString *> *gAsked;                         // lower-cased keys some module read
+static NSMutableSet<NSString *> *gWarned;                        // lower-cased keys already warned about
+static NSString *gFilePath;                                      // the file in use, nil when there is none
+static NSString *gLoadReport;
 
 static NSString *trim(NSString *s) {
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
-void SCConfigLoad(NSString *directory) {
-    NSMutableDictionary *values = [NSMutableDictionary dictionary];
-    NSString *path = directory ? [directory stringByAppendingPathComponent:kConfigFileName] : nil;
-    NSString *text = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
+// For quoting a piece of the file in the log.
+static NSString *shortened(NSString *s) {
+    if (s.length <= 80) return s;
+    // Not in the middle of a character that takes two UTF-16 units.
+    NSRange whole = [s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 80)];
+    return [[s substringWithRange:whole] stringByAppendingString:@"..."];
+}
 
-    for (NSString *rawLine in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
-        NSString *line = rawLine;
+#pragma mark - Reading the file
+
+static NSString *encodingName(NSStringEncoding encoding) {
+    switch (encoding) {
+        case NSUTF8StringEncoding: return @"UTF-8";
+        case NSUTF16StringEncoding:
+        case NSUTF16LittleEndianStringEncoding:
+        case NSUTF16BigEndianStringEncoding: return @"UTF-16";
+        case NSUTF32StringEncoding:
+        case NSUTF32LittleEndianStringEncoding:
+        case NSUTF32BigEndianStringEncoding: return @"UTF-32";
+        case NSISOLatin1StringEncoding: return @"ISO Latin 1";
+        case NSWindowsCP1252StringEncoding: return @"Windows-1252";
+        case NSMacOSRomanStringEncoding: return @"Mac OS Roman";
+        default: return [NSString stringWithFormat:@"encoding number %lu", (unsigned long)encoding];
+    }
+}
+
+// Editors on the iPad do not all save UTF-8, and one byte that is not UTF-8 (an accented
+// letter in a comment) must not throw the whole file away. So: UTF-8 first, then whatever
+// the system recognises (this handles UTF-16 and UTF-32 with a byte-order mark), then
+// UTF-16 without a mark, then ISO Latin 1, which accepts any bytes. Keys and values are
+// ASCII, so the fallbacks can only garble comments.
+static NSString *decode(NSData *data, NSString *path, NSString **how) {
+    const uint8_t *bytes = data.bytes;
+    NSUInteger length = data.length;
+    // A UTF-16 file of plain ASCII text is also valid UTF-8 with a zero after every
+    // letter; no text file has zero bytes in UTF-8, so their presence rules UTF-8 out.
+    BOOL hasZeroBytes = length && memchr(bytes, 0, length) != NULL;
+    NSCharacterSet *zero = [NSCharacterSet characterSetWithRange:NSMakeRange(0, 1)];
+
+    if (!hasZeroBytes) {
+        BOOL mark = length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+        NSData *body = mark ? [data subdataWithRange:NSMakeRange(3, length - 3)] : data;
+        NSString *text = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+        if (text) {
+            *how = mark ? @"UTF-8 (it starts with a byte-order mark, which was skipped)" : @"UTF-8";
+            return text;
+        }
+    }
+
+    NSStringEncoding used = 0;
+    NSString *text = [NSString stringWithContentsOfFile:path usedEncoding:&used error:nil];
+    if (text && [text rangeOfCharacterFromSet:zero].location == NSNotFound) {
+        *how = [NSString stringWithFormat:@"%@ (not UTF-8, but the system recognised it; saving it as UTF-8 is safer)", encodingName(used)];
+        return text;
+    }
+
+    if (hasZeroBytes && length % 2 == 0) {
+        NSUInteger zerosAtEven = 0, zerosAtOdd = 0;
+        for (NSUInteger i = 0; i < length; i++) {
+            if (bytes[i] == 0) (i % 2 ? zerosAtOdd++ : zerosAtEven++);
+        }
+        NSStringEncoding guess = zerosAtOdd >= zerosAtEven ? NSUTF16LittleEndianStringEncoding : NSUTF16BigEndianStringEncoding;
+        text = [[NSString alloc] initWithData:data encoding:guess];
+        if (text && [text rangeOfCharacterFromSet:zero].location == NSNotFound) {
+            *how = @"UTF-16 without a byte-order mark (guessed from its zero bytes; saving it as UTF-8 is safer)";
+            return text;
+        }
+    }
+
+    text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    *how = @"ISO Latin 1, because it is not valid UTF-8 (letters outside ASCII may be garbled, which only matters in comments; saving it as UTF-8 is safer)";
+    return text ?: @"";
+}
+
+// Fills the three dictionaries from the text and describes every line that had to be
+// skipped. Only "key = value" is a setting; "key: value" and a bare word are not.
+static void parse(NSString *text, NSMutableDictionary<NSString *, NSString *> *values,
+                  NSMutableDictionary<NSString *, NSString *> *names,
+                  NSMutableDictionary<NSString *, NSNumber *> *lineNumbers, NSMutableArray<NSString *> *problems) {
+    // Windows (CR LF) and old Mac (CR) line ends, so that the line numbers stay right.
+    NSString *unified = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    unified = [unified stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    // A byte-order mark that survived decoding would become part of the first key.
+    if ([unified hasPrefix:@"\uFEFF"]) unified = [unified substringFromIndex:1];
+
+    NSArray<NSString *> *lines = [unified componentsSeparatedByString:@"\n"];
+    NSUInteger skipped = 0, repeated = 0;
+    for (NSUInteger index = 0; index < lines.count; index++) {
+        NSUInteger lineNumber = index + 1;
+        NSString *line = lines[index];
         NSRange comment = [line rangeOfString:@"#"];
         if (comment.location != NSNotFound) line = [line substringToIndex:comment.location];
+        line = trim(line);
+        if (line.length == 0) continue;
+
+        NSString *problem = nil;
         NSRange equals = [line rangeOfString:@"="];
-        if (equals.location == NSNotFound) continue;
-        NSString *key = trim([line substringToIndex:equals.location]).lowercaseString;
+        NSString *key = equals.location == NSNotFound ? nil : trim([line substringToIndex:equals.location]);
+        if (equals.location == NSNotFound) {
+            NSString *hint = @"";
+            if ([line rangeOfString:@"\uFF1D"].location != NSNotFound) {
+                hint = @" (it has a full-width \"\uFF1D\" from a Chinese or Japanese keyboard; type a plain \"=\")";
+            } else if ([line rangeOfString:@":"].location != NSNotFound || [line rangeOfString:@"\uFF1A"].location != NSNotFound) {
+                hint = @" (a setting is written with \"=\", not \":\")";
+            }
+            problem = [NSString stringWithFormat:@"line %lu is not \"key = value\" and was ignored: \"%@\"%@",
+                                                 (unsigned long)lineNumber, shortened(line), hint];
+        } else if (key.length == 0) {
+            problem = [NSString stringWithFormat:@"line %lu has nothing before the \"=\" and was ignored: \"%@\"",
+                                                 (unsigned long)lineNumber, shortened(line)];
+        }
+        if (problem) {
+            if (++skipped <= kMaxLineWarnings) [problems addObject:problem];
+            continue;
+        }
+
         NSString *value = trim([line substringFromIndex:equals.location + 1]);
-        if (key.length) values[key] = value;
+        NSString *lower = key.lowercaseString;
+        if (values[lower] && ++repeated <= kMaxLineWarnings) {
+            [problems addObject:[NSString stringWithFormat:@"line %lu sets \"%@\" again; the later line wins (line %@ said \"%@\")",
+                                                           (unsigned long)lineNumber, key, lineNumbers[lower], shortened(values[lower])]];
+        }
+        values[lower] = value;
+        names[lower] = key;
+        lineNumbers[lower] = @(lineNumber);
     }
+    if (skipped > kMaxLineWarnings) {
+        [problems addObject:[NSString stringWithFormat:@"%lu more lines are not \"key = value\" either; is this really a config file?",
+                                                       (unsigned long)(skipped - kMaxLineWarnings)]];
+    }
+    if (repeated > kMaxLineWarnings) {
+        [problems addObject:[NSString stringWithFormat:@"%lu more lines set a key that an earlier line had already set; each time the later line wins",
+                                                       (unsigned long)(repeated - kMaxLineWarnings)]];
+    }
+}
+
+// When SCTweak.conf is missing: what is there instead? On an iPad the usual reasons are an
+// editor that added ".txt" (Files hides extensions), different capitals (the iPad's
+// volume is case-sensitive, a Mac's usually is not), and the switch in LiveContainer's
+// Tweaks tab, which renames the file to SCTweak.conf.disabled.
+static void describeLookalikes(NSString *directory, NSMutableArray<NSString *> *report) {
+    NSError *error = nil;
+    NSArray<NSString *> *all = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:&error];
+    if (!all) {
+        [report addObject:[NSString stringWithFormat:@"config: that folder could not be listed (%@)", error.localizedDescription]];
+        return;
+    }
+    NSMutableArray<NSString *> *similar = [NSMutableArray array];
+    for (NSString *name in [all sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]) {
+        if ([name.lowercaseString hasPrefix:@"sctweak"]) [similar addObject:name];
+    }
+    if (similar.count == 0) {
+        [report addObject:@"config: nothing in that folder has a name that starts with \"sctweak\"."];
+        return;
+    }
+    [report addObject:[NSString stringWithFormat:@"config: files in that folder whose names start with \"sctweak\": %@",
+                                                 [similar componentsJoinedByString:@", "]]];
+    for (NSString *name in similar) {
+        NSString *lower = name.lowercaseString;
+        NSString *advice = nil;
+        if ([lower isEqualToString:kConfigFileName.lowercaseString]) {
+            advice = @"only the capital letters differ; the name must be exactly SCTweak.conf, with S, C and T in capitals";
+        } else if ([lower hasSuffix:@".disabled"] && [lower containsString:@"conf"]) {
+            advice = @"it is switched off: the switch next to a file in LiveContainer's Tweaks tab renames it. Switch it on again, or rename it to exactly SCTweak.conf";
+        } else if ([lower containsString:@"conf"] || [lower containsString:@"cfg"] || [lower hasSuffix:@".txt"] ||
+                   [lower hasSuffix:@".rtf"] || [lower hasSuffix:@".ini"]) {
+            advice = @"rename it to exactly SCTweak.conf (in the Files app, View Options > Show All Extensions shows the real name)";
+        }
+        if (advice) {
+            [report addObject:[NSString stringWithFormat:@"config: \"%@\" looks like the config file under another name and was NOT read: %@.", name, advice]];
+        }
+    }
+}
+
+void SCConfigLoad(NSString *directory) {
+    SCConfigLoadFromDirectories(directory ? @[directory] : @[]);
+}
+
+void SCConfigLoadFromDirectories(NSArray<NSString *> *directories) {
+    NSMutableDictionary<NSString *, NSString *> *values = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *names = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *lineNumbers = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *report = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSString *used = nil;
+
+    for (NSString *directory in directories) {
+        if (directory.length == 0 || [seen containsObject:directory]) continue;
+        [seen addObject:directory];
+        NSString *path = [directory stringByAppendingPathComponent:kConfigFileName];
+
+        NSError *error = nil;
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+        if (!data) {
+            struct stat status;
+            BOOL missing = lstat(path.fileSystemRepresentation, &status) != 0 && errno == ENOENT;
+            if (missing) {
+                [report addObject:[NSString stringWithFormat:@"config: looked for %@: not found.", path]];
+                describeLookalikes(directory, report);
+            } else {
+                NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+                NSString *cause = [underlying isKindOfClass:[NSError class]]
+                    ? [NSString stringWithFormat:@", caused by %@ error %ld: %@", underlying.domain, (long)underlying.code, underlying.localizedDescription] : @"";
+                [report addObject:[NSString stringWithFormat:@"config: looked for %@: it is there but could not be read (%@; %@ error %ld%@). It was NOT used.",
+                                                             path, error.localizedDescription, error.domain, (long)error.code, cause]];
+            }
+            continue;
+        }
+
+        NSString *how = nil;
+        NSString *text = decode(data, path, &how);
+        NSMutableArray<NSString *> *problems = [NSMutableArray array];
+        parse(text, values, names, lineNumbers, problems);
+        [report addObject:[NSString stringWithFormat:@"config: looked for %@: found, %lu bytes, read as %@, %lu setting%s.",
+                                                     path, (unsigned long)data.length, how, (unsigned long)values.count, values.count == 1 ? "" : "s"]];
+        for (NSString *problem in problems) [report addObject:[@"config: WARNING: " stringByAppendingString:problem]];
+        used = path;
+        break;
+    }
+    if (seen.count == 0) [report addObject:@"config: no folder to look for SCTweak.conf in."];
+    if (!used) [report addObject:@"config: no config file is in use; every setting has its default unless an SCTWEAK_<KEY> environment variable sets it."];
 
     os_unfair_lock_lock(&gLock);
     gFileValues = [values copy];
+    gFileNames = [names copy];
+    gFileLines = [lineNumbers copy];
     gReport = [NSMutableDictionary dictionary];
-    gFilePath = text ? [path copy] : nil;
+    gReportNames = [NSMutableDictionary dictionary];
+    gAsked = [NSMutableSet set];
+    gWarned = [NSMutableSet set];
+    gFilePath = [used copy];
+    gLoadReport = [report componentsJoinedByString:@"\n"];
     os_unfair_lock_unlock(&gLock);
 }
 
-// Returns the configured text for `key`, or nil when neither source sets it.
-static NSString *lookup(NSString *key, NSString *defaultDescription) {
-    NSString *envName = [@"SCTWEAK_" stringByAppendingString:key.uppercaseString];
+NSString *SCConfigLoadReport(void) {
+    os_unfair_lock_lock(&gLock);
+    NSString *report = gLoadReport;
+    os_unfair_lock_unlock(&gLock);
+    return report ?: @"config: SCConfigLoad has not been called; every setting has its default unless an SCTWEAK_<KEY> environment variable sets it.";
+}
+
+#pragma mark - Reading a setting
+
+static NSString *environmentName(NSString *key) {
+    return [kEnvironmentPrefix stringByAppendingString:key.uppercaseString];
+}
+
+// The text configured for `key`, or nil when neither source sets it, and where it came
+// from in the words of the dump (`origin`, "file, line 3") and of a warning (`place`,
+// "SCTweak.conf line 3"). `shadowed` describes a file value that the environment overrides.
+static NSString *configured(NSString *key, NSString **origin, NSString **place, NSString **shadowed) {
+    NSString *lower = key.lowercaseString;
+    NSString *envName = environmentName(key);
     const char *env = getenv(envName.UTF8String);
-    NSString *value = env ? trim(@(env)) : nil;
-    NSString *source = @"env";
+    NSString *envValue = env ? trim(@(env) ?: @"") : nil;
 
     os_unfair_lock_lock(&gLock);
-    if (!value) {
-        value = gFileValues[key.lowercaseString];
-        source = @"file";
-    }
-    gReport[key] = value ? [NSString stringWithFormat:@"%@ (%@)", value, source]
-                         : [NSString stringWithFormat:@"%@ (default)", defaultDescription];
+    if (!gAsked) gAsked = [NSMutableSet set];
+    [gAsked addObject:lower];
+    NSString *fileValue = gFileValues[lower];
+    NSNumber *line = gFileLines[lower];
     os_unfair_lock_unlock(&gLock);
-    return value;
+
+    *shadowed = nil;
+    if (envValue) {
+        *origin = [@"env " stringByAppendingString:envName];
+        *place = [@"environment variable " stringByAppendingString:envName];
+        if (fileValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" on line %@ of the file", shortened(fileValue), line];
+        return envValue;
+    }
+    if (fileValue) {
+        *origin = [NSString stringWithFormat:@"file, line %@", line];
+        *place = [NSString stringWithFormat:@"%@ line %@", kConfigFileName, line];
+        return fileValue;
+    }
+    *origin = *place = nil;
+    return nil;
+}
+
+// Records what the dump will say about `key` and, when the configured text was rejected,
+// warns once per key. `problem` says what is wrong with the text ("is not a number"), nil
+// when nothing is; `advice` says how to write it instead.
+static void conclude(NSString *key, NSString *text, NSString *defaultText, NSString *origin, NSString *place,
+                     NSString *shadowed, NSString *problem, NSString *advice) {
+    NSString *entry;
+    NSString *warning = nil;
+    if (!text) {
+        entry = [NSString stringWithFormat:@"%@ (default)", defaultText];
+    } else if (text.length == 0) {
+        entry = [NSString stringWithFormat:@"%@ (default; %@ gives it no value)", defaultText, place];
+    } else if (problem) {
+        // The value in effect comes first: a dump that showed the rejected text as the
+        // value would say the setting was applied when it was not.
+        entry = [NSString stringWithFormat:@"%@ (default; \"%@\" from %@ was REJECTED: it %@)", defaultText, shortened(text), place, problem];
+        warning = [NSString stringWithFormat:@"config: WARNING: %@ = \"%@\" (%@) was not understood: it %@ (%@). Using the default, %@.",
+                                             key, shortened(text), place, problem, advice, defaultText];
+    } else {
+        entry = [NSString stringWithFormat:@"%@ (%@%@)", text, origin, shadowed ?: @""];
+    }
+
+    os_unfair_lock_lock(&gLock);
+    if (!gReport) gReport = [NSMutableDictionary dictionary];
+    if (!gReportNames) gReportNames = [NSMutableDictionary dictionary];
+    if (!gWarned) gWarned = [NSMutableSet set];
+    NSString *lower = key.lowercaseString;
+    gReport[lower] = entry;
+    if (!gReportNames[lower]) gReportNames[lower] = key;
+    if (warning && [gWarned containsObject:lower]) warning = nil;
+    if (warning) [gWarned addObject:lower];
+    os_unfair_lock_unlock(&gLock);
+
+    // Outside the lock: SCLog takes its own.
+    if (warning) SCLog(@"%@", warning);
 }
 
 NSString *SCConfigString(NSString *key, NSString *defaultValue) {
-    NSString *value = lookup(key, defaultValue);
-    return value.length ? value : defaultValue;
+    NSString *origin, *place, *shadowed;
+    NSString *text = configured(key, &origin, &place, &shadowed);
+    conclude(key, text, defaultValue, origin, place, shadowed, nil, nil);
+    return text.length ? text : defaultValue;
 }
 
 double SCConfigDouble(NSString *key, double defaultValue) {
-    NSString *value = lookup(key, [NSString stringWithFormat:@"%g", defaultValue]);
-    if (!value.length) return defaultValue;
-    NSScanner *scanner = [NSScanner scannerWithString:value];
+    NSString *origin, *place, *shadowed;
+    NSString *text = configured(key, &origin, &place, &shadowed);
     double parsed = 0;
-    return ([scanner scanDouble:&parsed] && scanner.isAtEnd) ? parsed : defaultValue;
+    BOOL understood = NO;
+    if (text.length) {
+        NSScanner *scanner = [NSScanner scannerWithString:text];
+        understood = [scanner scanDouble:&parsed] && scanner.isAtEnd && isfinite(parsed);
+    }
+    conclude(key, text, [NSString stringWithFormat:@"%g", defaultValue], origin, place, shadowed,
+             understood ? nil : @"is not a number", @"write it like 1.5: a \".\" as the decimal point, no unit, nothing after it");
+    return understood ? parsed : defaultValue;
 }
 
 NSInteger SCConfigInteger(NSString *key, NSInteger defaultValue) {
-    NSString *value = lookup(key, [NSString stringWithFormat:@"%ld", (long)defaultValue]);
-    if (!value.length) return defaultValue;
-    NSScanner *scanner = [NSScanner scannerWithString:value];
+    NSString *origin, *place, *shadowed;
+    NSString *text = configured(key, &origin, &place, &shadowed);
     NSInteger parsed = 0;
-    return ([scanner scanInteger:&parsed] && scanner.isAtEnd) ? parsed : defaultValue;
+    BOOL understood = NO, tooLarge = NO;
+    if (text.length) {
+        NSScanner *scanner = [NSScanner scannerWithString:text];
+        understood = [scanner scanInteger:&parsed] && scanner.isAtEnd;
+        // For a number that does not fit, the scanner answers the largest one there is. No
+        // setting is meant to be that, and applying it while the dump shows the text as
+        // written would hide what happened.
+        if (understood && (parsed == NSIntegerMax || parsed == NSIntegerMin)) {
+            understood = NO;
+            tooLarge = YES;
+        }
+    }
+    conclude(key, text, [NSString stringWithFormat:@"%ld", (long)defaultValue], origin, place, shadowed,
+             understood ? nil : tooLarge ? @"is too large to be a setting" : @"is not a whole number",
+             @"write it like 500: digits only, no unit, nothing after it");
+    return understood ? parsed : defaultValue;
 }
 
 BOOL SCConfigBool(NSString *key, BOOL defaultValue) {
-    NSString *value = lookup(key, defaultValue ? @"1" : @"0").lowercaseString;
-    if (!value.length) return defaultValue;
-    if ([@[@"1", @"true", @"yes", @"on"] containsObject:value]) return YES;
-    if ([@[@"0", @"false", @"no", @"off"] containsObject:value]) return NO;
-    return defaultValue;
+    NSString *origin, *place, *shadowed;
+    NSString *text = configured(key, &origin, &place, &shadowed);
+    NSString *lower = text.lowercaseString;
+    BOOL isYes = lower && [@[@"1", @"true", @"yes", @"on"] containsObject:lower];
+    BOOL isNo = lower && [@[@"0", @"false", @"no", @"off"] containsObject:lower];
+    conclude(key, text, defaultValue ? @"1" : @"0", origin, place, shadowed,
+             (isYes || isNo) ? nil : @"is not a yes or no", @"write 1, true, yes or on, or 0, false, no or off");
+    return isYes ? YES : isNo ? NO : defaultValue;
 }
+
+#pragma mark - Reports
 
 NSString *SCConfigDescription(void) {
     os_unfair_lock_lock(&gLock);
-    NSDictionary *report = [gReport copy];
+    NSMutableDictionary<NSString *, NSString *> *report = [NSMutableDictionary dictionary];
+    for (NSString *lower in gReport) report[gReportNames[lower] ?: lower] = gReport[lower];
     NSString *path = gFilePath;
+    NSUInteger settings = gFileValues.count;
     os_unfair_lock_unlock(&gLock);
 
-    NSMutableString *text = [NSMutableString stringWithFormat:@"config file: %@", path ?: @"(none found)"];
+    NSMutableString *text = [NSMutableString string];
+    if (path) [text appendFormat:@"config file: %@ (%lu setting%s)", path, (unsigned long)settings, settings == 1 ? "" : "s"];
+    else [text appendString:@"config file: (none found)"];
+    [text appendString:@"; the value in effect for every key that was read:"];
     for (NSString *key in [report.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]) {
         [text appendFormat:@"\n  %@ = %@", key, report[key]];
     }
     return text;
+}
+
+NSArray<NSString *> *SCConfigUnusedKeys(void) {
+    os_unfair_lock_lock(&gLock);
+    NSDictionary<NSString *, NSString *> *names = gFileNames;
+    NSDictionary<NSString *, NSNumber *> *lines = gFileLines;
+    NSSet<NSString *> *asked = [gAsked copy];
+    os_unfair_lock_unlock(&gLock);
+
+    NSMutableArray<NSString *> *unused = [NSMutableArray array];
+    for (NSString *lower in names) {
+        if (![asked containsObject:lower]) [unused addObject:lower];
+    }
+    [unused sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) { return [lines[a] compare:lines[b]]; }];
+    NSMutableArray<NSString *> *asWritten = [NSMutableArray array];
+    for (NSString *lower in unused) [asWritten addObject:names[lower]];
+    return asWritten;
+}
+
+// Letters and digits only, lower-cased, so that calibration_log and calibrationLog compare equal.
+static NSString *bare(NSString *key) {
+    NSCharacterSet *other = [NSCharacterSet alphanumericCharacterSet].invertedSet;
+    return [[key.lowercaseString componentsSeparatedByCharactersInSet:other] componentsJoinedByString:@""];
+}
+
+// Number of single-character edits between two short strings.
+static NSUInteger editDistance(NSString *a, NSString *b) {
+    NSUInteger n = a.length, m = b.length;
+    if (n == 0 || m == 0 || n > 64 || m > 64) return n > m ? n : m;
+    NSUInteger row[65];
+    for (NSUInteger j = 0; j <= m; j++) row[j] = j;
+    for (NSUInteger i = 1; i <= n; i++) {
+        NSUInteger diagonal = row[0];
+        row[0] = i;
+        for (NSUInteger j = 1; j <= m; j++) {
+            NSUInteger above = row[j];
+            NSUInteger best = diagonal + ([a characterAtIndex:i - 1] == [b characterAtIndex:j - 1] ? 0 : 1);
+            if (row[j - 1] + 1 < best) best = row[j - 1] + 1;
+            if (above + 1 < best) best = above + 1;
+            row[j] = best;
+            diagonal = above;
+        }
+    }
+    return row[m];
+}
+
+// The key some module asked for that `name` most likely meant, or nil.
+static NSString *nearestAskedKey(NSString *name, NSArray<NSString *> *askedKeys) {
+    NSString *mine = bare(name);
+    NSString *nearest = nil;
+    NSUInteger nearestDistance = NSUIntegerMax;
+    for (NSString *candidate in askedKeys) {
+        NSUInteger distance = editDistance(mine, bare(candidate));
+        if (distance < nearestDistance) {
+            nearestDistance = distance;
+            nearest = candidate;
+        }
+    }
+    NSUInteger allowed = mine.length / 4 > 1 ? mine.length / 4 : 1;
+    if (allowed > 3) allowed = 3;
+    return nearestDistance <= allowed ? nearest : nil;
+}
+
+NSString *SCConfigUnusedReport(void) {
+    NSArray<NSString *> *unused = SCConfigUnusedKeys();
+
+    os_unfair_lock_lock(&gLock);
+    NSDictionary<NSString *, NSNumber *> *lines = gFileLines;
+    NSSet<NSString *> *asked = [gAsked copy];
+    NSArray<NSString *> *askedKeys = gReportNames.allValues ?: @[];
+    NSString *path = gFilePath;
+    NSUInteger settings = gFileValues.count;
+    os_unfair_lock_unlock(&gLock);
+
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    for (NSString *name in unused) {
+        NSString *nearest = nearestAskedKey(name, askedKeys);
+        // Shortened: in a file that is not a config, a "key" is whatever stood before an "=".
+        [items addObject:[NSString stringWithFormat:@"\"%@\" on line %@%@", shortened(name), lines[name.lowercaseString],
+                                                    nearest ? [NSString stringWithFormat:@" (did you mean \"%@\"?)", nearest] : @""]];
+    }
+    // The same for the environment, which the simulator tests use: a misspelt variable is
+    // as silent as a misspelt key. So is one that is not in capitals throughout
+    // (SCTWEAK_gyroScale, written the way the key is written in the file): the getters look
+    // for SCTWEAK_GYROSCALE and the environment is case-sensitive.
+    NSArray<NSString *> *variables = [[NSProcessInfo processInfo].environment.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *variable in variables) {
+        if ([variable rangeOfString:kEnvironmentPrefix options:NSCaseInsensitiveSearch | NSAnchoredSearch].location == NSNotFound) continue;
+        NSString *key = [variable substringFromIndex:kEnvironmentPrefix.length];
+        NSString *asRead = environmentName(key);
+        if (![variable isEqualToString:asRead]) {
+            [items addObject:[NSString stringWithFormat:@"environment variable %@ (it was NOT read: the name must be in capitals throughout, %@)", variable, asRead]];
+            continue;
+        }
+        if ([key isEqualToString:@"LOG_STDERR"] || [asked containsObject:key.lowercaseString]) continue;   // LOG_STDERR belongs to SCLog
+        NSString *nearest = nearestAskedKey(key, askedKeys);
+        [items addObject:[NSString stringWithFormat:@"environment variable %@%@", variable,
+                                                    nearest ? [NSString stringWithFormat:@" (did you mean %@?)", environmentName(nearest)] : @""]];
+    }
+
+    if (items.count) {
+        return [NSString stringWithFormat:@"config: WARNING: not used in this run (misspelt, or not applicable to this mode): %@. "
+                                          @"The keys that were read are in the list above.", [items componentsJoinedByString:@", "]];
+    }
+    if (!path) return nil;
+    if (settings == 0) return [NSString stringWithFormat:@"config: %@ has no settings in it.", kConfigFileName];
+    return [NSString stringWithFormat:@"config: every setting in %@ (%lu) was read by a module.", kConfigFileName, (unsigned long)settings];
 }
