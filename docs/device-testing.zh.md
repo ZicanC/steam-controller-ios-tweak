@@ -82,6 +82,9 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
    已经导入过 LiveContainer 的那一份。
 2. LiveContainer > Tweaks > "+" > 新建文件夹，例如 `SteamController`。
 3. 点进这个文件夹 > "+" > Import Tweak > 选 `SCTweak.dylib`。它必须直接放在这个文件夹里。
+   **只放这一份**：不要在 Tweaks 的顶层（全局）文件夹里再放一份，否则同一个插件会被加载两次
+   （第二份会自己退出，并在日志里写一行 `SCTweak is loaded TWICE`，告诉你两份各在哪里）。
+   更新时先删掉旧的那一行再导入新的。
 4. Apps > 长按 SCTestApp > Settings > Tweak Folder > 选 `SteamController`。
    确认 "Don't Inject TweakLoader" 是关闭的。
 5. 首次测试用普通的 Run 启动，不要用 Multitask。
@@ -93,13 +96,19 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
 | 日志行 | 含义 |
 |---|---|
-| `==== SCTweak 0.1.0 …` | 插件被加载了。连这一行都没有，说明 dylib 没被注入（看 LiveContainer 的报错） |
+| `---- 日期: log opened by process N ----` 和 `==== SCTweak 0.1.0 …` | 插件被加载了。连这两行都没有，说明 dylib 没被注入（看 LiveContainer 的报错） |
+| `config: looked for …/SCTweak.conf: …` | 配置文件找没找到、用什么编码读的；文件名写错（比如多了 `.txt`）会在这里列出来 |
 | `gc: hooks: …` 和 `cm: hooked 29 of 29 …` | 两组 hook 安装成功 |
+| `init: done; waiting for the app to finish launching` → `app finished launching, starting` | 游戏启动完成，插件开始工作 |
 | `gc: selftest finished: N passed, 0 failed` | 假手柄机制在这台 iPad 上可用。有 FAIL 的话把那几行发给我 |
 | `gc: probe: the system lists N controller(s) at launch` | 第 1 步的问题在日志里的答案 |
+| `gc: keyboard / mouse at launch: …` | 系统是否列出了键盘/鼠标（处于键盘模式的手柄会出现在这里） |
+| `BLE: Bluetooth authorization before creating the central manager: N (…)` | 蓝牙权限状态。0 表示接下来会弹出授权询问 |
+| `BLE: … one service at a time …` 及其后四行 | 系统是通过哪个服务找到这只"已连接"的手柄的 |
 | `BLE: find pass …` / `BLE: connected to …` | 找到并连上手柄 |
 | `BLE: GATT table of the Valve service …` | 手柄的特征值表（第一次真机测试最有价值的信息之一） |
 | `BLE: first state report …` | 收到第一个 45 字节输入包 |
+| （可能出现）`BLE: no state report 3 s after subscribing …; sending the maintenance message now` | 手柄在键盘模式下没有主动发包，插件先把"关键盘模式 + 开陀螺仪"的命令发过去。这本身不是错误，请留意之后有没有出现 `first state report` |
 | `BLE: write … with response …: ok` 和 `feature write length settled at N bytes` | 开启 IMU 的命令被手柄接受 |
 | `core: IMU is live (timestamp advancing)` | 陀螺仪数据开始流动 |
 | `BLE: report rate … Hz` | 实际回报率 |
@@ -114,7 +123,11 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 - **一直是 `BLE: still looking`**：手柄没有处于"已连接到 iPad"的状态。在"设置 > 蓝牙"里确认
   它显示"已连接"；或者在配置里设 `bleRescan = 30` 让插件反复扫描。如果手柄的蓝牙名不是以
   `Steam` 开头，日志里的 `candidate` 行会列出看到的名字，把它填到 `bleNamePrefix`。
-- **连上了但没有 `first state report`**：把 GATT 表那几行发给我。
+- **连上了但没有 `first state report`**：正常情况下 3 秒后插件会主动发一次命令（见上表）。
+  如果之后仍然没有，按一下手柄上的任意键再等几秒；还不行就把整份日志发给我（GATT 表和
+  `write … (no state report yet): ok / FAILED` 那几行是关键）。
+- **配置好像没生效**：看 `config:` 开头的几行。写错的数值会有 `REJECTED` 提示并说明实际使用的
+  值；拼错的键会出现在 `not used in this run` 那一行里。
 - **有输入包但 IMU 不动**（`the IMU timestamp is not advancing`）：先试 `linuxInit = 1`，
   再试 `featureLen = short`。
 - **日志提示配对信息问题**（`forget the controller in Settings`）：照做，在蓝牙设置里忽略设备
@@ -170,12 +183,15 @@ SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
 
 ## 把什么发回来
 
-最有用的是整份 `SCTweak.log`。如果某一步表现奇怪，再加一份原始数据：
+最有用的是整份 `SCTweak.log`（如果旁边有 `SCTweak.log.1`，也一起发，日志满 2 MB 后前半段在
+那里）。日志是同步写入的，即使游戏崩溃，崩溃前的最后一行也在文件里。如果某一步表现奇怪，
+再加一份原始数据：
 
 1. 配置里设 `rawDump = 1`，重启，重现问题（十几秒就够）。
 2. 把同一文件夹里的 `SCTweak.raw.log` 一起发回来。
 
-这份原始数据可以在模拟器里原样回放，所以我不需要手柄就能复现和修正问题。
+这份原始数据可以在模拟器里原样回放，所以我不需要手柄就能复现和修正问题。重新启动游戏时，
+上一次的录制会被保留为 `SCTweak.raw.log.1`，不会被覆盖。
 
 ## 现阶段的已知限制
 

@@ -29,7 +29,7 @@ Needs a Mac with Xcode (the iOS SDK). No other dependencies.
 make ios        # build/ios/SCTweak.dylib   - the tweak, arm64, iOS 15+
 make testapp    # build/ios/SCTestApp.ipa   - the stand-in game (unsigned)
 make probe      # build/mac/scprobe         - try the real controller from the Mac
-make test       # unit tests
+make test       # unit tests, and the core driven by a simulated controller
 make sim-test   # end-to-end test in the booted iOS Simulator
 ```
 
@@ -42,15 +42,23 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 ## Install (LiveContainer)
 
 1. LiveContainer > Tweaks > "+" > New folder (for example `SteamController`).
-2. Open the folder > "+" > Import Tweak > pick `SCTweak.dylib`.
+2. Open the folder > "+" > Import Tweak > pick `SCTweak.dylib`. Keep exactly one copy (not
+   also in the top-level Tweaks folder), and always import a fresh build output: a file
+   that LiveContainer has already imported once cannot be imported again.
 3. Apps > long-press the game > Settings > Tweak Folder > choose that folder.
    "Don't Inject TweakLoader" must be off.
 4. Pair the controller in iPadOS Settings > Bluetooth, start the game from LiveContainer,
    and allow Bluetooth when asked.
 
 The log `SCTweak.log` is written next to the dylib (Files > On My iPad > LiveContainer >
-Tweaks > your folder). Settings go in `SCTweak.conf` in the same folder; see
-[SCTweak.conf.example](SCTweak.conf.example) for every key.
+Tweaks > your folder; if that folder cannot be written, in the game's own Documents folder
+under LiveContainer > Data > Application). Settings go in `SCTweak.conf` in the same folder;
+see [SCTweak.conf.example](SCTweak.conf.example) for every key. The log says at each launch
+where it looked for the file, which values it rejected and which keys it did not know.
+
+iPadOS itself treats the controller as a keyboard and mouse (the firmware's "lizard mode").
+The tweak switches that mode off for as long as the game runs; the controller returns to it
+by itself a few seconds after the game quits.
 
 ## Try the controller from a Mac first
 

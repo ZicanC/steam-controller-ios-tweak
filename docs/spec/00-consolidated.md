@@ -222,7 +222,12 @@ static const uint8_t kSCFeat_LoadDefaultSettings[SC_FEATURE_LEN]   = { 0x8E, 0x0
 
 ### 3.3 Ordering and cadence (DECISION, each item backed)
 
-1. Nothing before the first state notification (section 2, S4).
+1. Nothing before the first state notification (section 2, S4). *Implementation note, after
+   the first observation on hardware (iPadOS holds the controller as a keyboard, i.e. in
+   lizard mode):* the code waits `writeBeforeReady` seconds (default 3) for that first
+   notification and then sends the maintenance message anyway, repeating it every period,
+   in case this firmware does not report until lizard mode is off. The link still counts as
+   ready only from the first state notification. `writeBeforeReady = 0` restores the rule.
 2. On READY: write `kSCFeat_LizardOff_ImuOn` once, then re-send it every **2000 ms** for as long as
    the link is up. SDL re-sends every 3000 ms (SRC TRI:500-505) and relies on the firmware
    watchdog to undo it ("Lizard mode id automatically re-enabled by watchdog", SRC TRI:704);
