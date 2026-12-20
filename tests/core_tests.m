@@ -216,7 +216,7 @@ static void testImuSwitchOn(const char *name, SCReportKind kind, uint32_t frozen
     check(gMaintenanceRequests == 0, @"no maintenance request yet: the IMU has not been seen to stop (got %d)", gMaintenanceRequests);
 
     s.imuOn = YES;
-    simRun(&s, 3.0, hz);
+    simRun(&s, 5.0, hz);
     check(SCCoreImuIsLive(), @"live after the switch-on");
     check(logHas(@"IMU is live"), @"'IMU is live' is logged");
     check(logHas(@"timestamp unit confirmed"), @"the timestamp unit is confirmed despite the jump at switch-on");
@@ -233,7 +233,7 @@ static void testOtherUnit(void) {
     begin("unit16", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
     Sim s = simMake(SCReportStateA);
     s.tickMicros = 16.0;
-    simRun(&s, 3.5, 250);
+    simRun(&s, 5.0, 250);
     check(logHas(@"different unit"), @"a 16 us tick on layout A is recognised");
     check(!logHas(@"confirmed"), @"and not reported as confirmed");
     double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
@@ -244,7 +244,7 @@ static void testNotAClock(void) {
     begin("notclock", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
     Sim s = simMake(SCReportStateA);
     s.tickMicros = 0.3;         // ratio 3.33: no power of two
-    simRun(&s, 3.5, 250);
+    simRun(&s, 5.0, 250);
     check(logHas(@"does not behave like a clock"), @"an odd ratio is reported, not adopted");
     double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
     check(near(pitched, 90, 2.5), @"arrival times are used instead: 90 degrees read as 90 (got %.1f)", pitched);
@@ -253,7 +253,7 @@ static void testNotAClock(void) {
 static void testBursts(void) {
     begin("bursts", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
     Sim s = simMake(SCReportStateA);
-    simRunBursts(&s, 3.5, 240, 4);
+    simRunBursts(&s, 5.0, 240, 4);
     check(logHas(@"timestamp unit confirmed"), @"confirmed with four reports per delivery");
     SCMotionSample before = motion();
     s.rateDps = SCVec3Make(90, 0, 0);
@@ -315,6 +315,8 @@ static void testGravityWithOtherMaps(void) {
         @{ @"gyroAutoCalibrate": @"0", @"gcAccelMap": @"-x-y-z" },
         @{ @"gyroAutoCalibrate": @"0", @"gcAccelMap": @"-x-y-z", @"gcFusionGyroMap": @"+x+y+z" },
         @{ @"gyroAutoCalibrate": @"0", @"gcFusionGyroMap": @"+x+z-y" },
+        @{ @"gyroAutoCalibrate": @"0", @"gcGyroMap": @"+x+z-y" },
+        @{ @"gyroAutoCalibrate": @"0", @"gcGyroMap": @"-x-y+z", @"gcAccelMap": @"-x-y-z" },
     ];
     for (NSDictionary *config in configs) {
         begin("gc-yaw-maps", config);
@@ -346,11 +348,96 @@ static void testShortFreezes(void) {
         s.imuOn = YES;
         s.clockMicros = held;
     }
-    simRun(&s, 2.5, 250);
+    simRun(&s, 5.0, 250);
     check(logHas(@"timestamp unit confirmed"), @"pauses of the IMU clock do not disturb the unit check");
     check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"and raise no false alarm");
     double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
     check(near(pitched, 90, 2.5), @"90 degrees read as 90 afterwards (got %.1f)", pitched);
+}
+
+// The Bluetooth queue is held up (the game is loading) and then delivers everything it
+// kept at once: a long step on our clock, then many reports with none between them.
+static void simHoldUp(Sim *s, double seconds, double hz) {
+    int queued = (int)llround(seconds * hz);
+    gNow += seconds;
+    for (int i = 0; i < queued; i++) {
+        s->clockMicros += (uint64_t)llround(1e6 / hz);
+        simStep(s, 0.0);
+    }
+}
+
+static void testHoldUps(void) {
+    struct { const char *name; double before; double holdUp; int count; } cases[] = {
+        { "hold-up 2 s at once", 0.5, 2.0, 1 },
+        { "hold-up 0.7 s", 0.3, 0.7, 1 },
+        { "hold-ups 4 x 0.15 s", 0.2, 0.15, 4 },
+        { "hold-up 6 s", 1.0, 6.0, 1 },
+        { "hold-up 0.3 s twice", 1.9, 0.3, 2 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        begin(cases[i].name, @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+        Sim s = simMake(SCReportStateA);
+        for (int n = 0; n < cases[i].count; n++) {
+            simRun(&s, cases[i].before, 250);
+            simHoldUp(&s, cases[i].holdUp, 250);
+        }
+        simRun(&s, 7.0, 250);
+        check(logHas(@"timestamp unit confirmed"), @"confirmed in the end");
+        check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"no wrong unit and no false alarm");
+        double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
+        check(near(pitched, 90, 2.5), @"90 degrees read as 90 afterwards (got %.1f)", pitched);
+    }
+}
+
+// A lossy start: deliveries 60 ms apart of which three in ten are missed, so the gaps are
+// 60, 120 and 180 ms; the reports of a missed delivery are gone, not late.
+static void testLossyLink(void) {
+    begin("lossy", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    unsigned seed = 12345;
+    for (int delivery = 0; delivery < 120; delivery++) {
+        seed = seed * 1103515245u + 12345u;
+        BOOL lost = (seed >> 16) % 10 < 3;
+        if (lost) {                                 // time passes on both clocks, nothing arrives
+            gNow += 0.06;
+            s.clockMicros += 60000;
+            continue;
+        }
+        gNow += 0.06;
+        for (int i = 0; i < 15; i++) {              // 15 reports of 4 ms, delivered together
+            s.clockMicros += 4000;
+            simStep(&s, 0.0);
+        }
+    }
+    check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"a lossy start adopts no wrong unit");
+    simRun(&s, 5.0, 250);
+    check(logHas(@"timestamp unit confirmed"), @"and the unit is confirmed once the link is clean");
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
+    check(near(pitched, 90, 2.5), @"90 degrees read as 90 (got %.1f)", pitched);
+}
+
+// Deliveries more than a tenth of a second apart, for good.
+static void testSparseDeliveries(void) {
+    begin("sparse", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    for (int pass = 0; pass < 2; pass++) {
+        SCMotionSample before = motion();
+        if (pass) s.rateDps = SCVec3Make(90, 0, 0);
+        int deliveries = pass ? 9 : 60;             // 9 x 110 ms is 0.99 s of turning
+        for (int d = 0; d < deliveries; d++) {
+            gNow += 0.110;
+            for (int i = 0; i < 11; i++) {
+                s.clockMicros += 10000;
+                simStep(&s, 0.0);
+            }
+        }
+        if (!pass) {
+            check(logHas(@"timestamp unit confirmed"), @"the unit is confirmed with deliveries 110 ms apart");
+        } else {
+            double pitched = angleDegrees(before.cmGravity, motion().cmGravity);
+            check(near(pitched, 89.1, 3.0), @"0.99 s at 90 deg/s reads as 89 degrees (got %.1f)", pitched);
+        }
+    }
 }
 
 static void testImuStops(void) {
@@ -449,7 +536,7 @@ static void testLayoutChange(void) {
     Sim a = simMake(SCReportStateA);
     simRun(&a, 0.5, 250);
     Sim b = simMake(SCReportStateB);
-    simRun(&b, 3.0, 250);
+    simRun(&b, 5.0, 250);
     check(logHas(@"timestamp unit confirmed for report 0x47"), @"the unit is confirmed for the layout in use");
     check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"no false alarm from mixing the two layouts");
     double pitched = turnAndMeasure(&b, 0, 90, 1.0, 250, NO);
@@ -553,6 +640,9 @@ int main(void) {
         testGravityWhileYawing();
         testGravityWithOtherMaps();
         testShortFreezes();
+        testHoldUps();
+        testLossyLink();
+        testSparseDeliveries();
         testImuStops();
         testSilence();
         testLayoutChange();

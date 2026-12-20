@@ -50,7 +50,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
   和 `100F6C34`（命令）。
 - `BLE: first state report (0x45 on …)` 或 `(0x47 on …)`。
 - `core: IMU is live (timestamp advancing)`。
-- `core: IMU timestamp unit confirmed …`。如果出现的是 `counts in a different unit than documented`，
+- `core: IMU timestamp unit confirmed …`（陀螺仪开始工作后大约 5 秒出现）。如果出现的是 `counts in a different unit than documented`，
   插件会自动换算，功能不受影响，但请把这一行发给我；如果是 `does not behave like a clock`，
   插件会改用包到达的时间（稍微不那么平滑），这时请连同一份 `rawDump` 录制一起发给我。
 - 手柄静置几秒后出现 `core: gyro zero offset learned … |accel| at rest 1.0xx G`。静止时的
@@ -161,6 +161,9 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 - 把手柄像转方向一样**向左转**，右摇杆的 x 应该变**负**；向右转变正。
 - 把手柄**前端抬起**，右摇杆的 y 应该变**正**。
 - 手柄静止时右摇杆回到 0，不应该漂移。
+
+在真实游戏里如果**慢慢转动时镜头完全不动**，只有转快了才动，是因为游戏自己给右摇杆设了死区：
+把 `gyroStickMinOutput` 调到 0.1–0.2 之间，直到慢转也有反应。
 
 方向反了：`gyroStickInvertX = 1` 或 `gyroStickInvertY = 1`。太灵敏或太迟钝：调
 `gyroStickFullScale`（数值越小越灵敏，默认 200 度/秒打满）。静止时漂移：把手柄平放几秒

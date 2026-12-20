@@ -46,8 +46,18 @@ run() {
           export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern"
           xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
     fi
-    # The stall pattern turns for 3 s and then pauses for 3 s; it is sampled in the pause.
-    if [ "$pattern" = stall ]; then sleep 6.5; else sleep "$SETTLE_SECONDS"; fi
+    if [ "$pattern" = stall ]; then
+        # The stall pattern turns for 3 s and then pauses for 3 s, and must be looked at in
+        # the pause. When that is depends on how long the app took to start, so look
+        # repeatedly and report the last look.
+        sleep 5
+        for attempt in 1 2 3 4 5 6 7 8; do
+            python3 scripts/check_status.py "$pattern" "$STATUS" >/dev/null 2>&1 && break
+            sleep 0.5
+        done
+    else
+        sleep "$SETTLE_SECONDS"
+    fi
     python3 scripts/check_status.py "$pattern" "$STATUS"
 }
 

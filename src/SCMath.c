@@ -176,12 +176,12 @@ void SCFusionUpdate(SCFusion *fusion, SCVec3 rate, SCVec3 accel, double dt, doub
 // A window counts as "still" while every sample stays within this many deg/s of the first
 // one and the accelerometer reads 1 G within the tolerance below.
 static const double kStillRateToleranceDps = 1.0;
-static const double kStillAccelToleranceG  = 0.06;
+static const double kStillAccelToleranceG  = 0.15;  // wide: the direction test below does the real work
 static const double kStillWindowSeconds    = 1.5;
 // ... and its direction stays within this of the window's first reading. A tilt of 2 deg/s
 // moves it by 0.05 G over a window; sensor noise is a few thousandths.
 static const double kStillAccelDriftG      = 0.03;
-// A real zero offset is a few deg/s at most; anything larger is a steady rotation.
+// A real zero offset is a few deg/s at most on any one axis; anything larger is a steady rotation.
 static const double kMaxPlausibleBiasDps   = 5.0;
 // A new estimate this close to the current one is accepted at once (ordinary drift).
 static const double kBiasAgreeDps          = 1.0;
@@ -218,18 +218,22 @@ SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, SCVec3 accel, double dt) {
         if (state->stillSeconds >= kStillWindowSeconds) {
             SCVec3 mean = SCVec3Make(state->sum.x / state->samples, state->sum.y / state->samples,
                                      state->sum.z / state->samples);
-            if (SCVec3Length(mean) >= kMaxPlausibleBiasDps) {
+            bool tooLarge = fabs(mean.x) >= kMaxPlausibleBiasDps || fabs(mean.y) >= kMaxPlausibleBiasDps ||
+                            fabs(mean.z) >= kMaxPlausibleBiasDps;
+            // How much proof a window needs depends on what it claims. A small first value,
+            // a small change, or a move back towards zero is what drift looks like. A large
+            // first value or a jump away from the known one is what a slow steady turn
+            // looks like, and is believed only if the next window says the same.
+            bool plausible = state->hasBias
+                ? (distance(mean, state->bias) < kBiasAgreeDps || SCVec3Length(mean) < SCVec3Length(state->bias))
+                : SCVec3Length(mean) < kBiasAgreeDps;
+            if (tooLarge) {
                 state->rejectedCount++;
                 state->lastRejected = mean;
                 state->hasCandidate = false;
-            } else if (!state->hasBias || distance(mean, state->bias) < kBiasAgreeDps) {
+            } else if (plausible || (state->hasCandidate && distance(mean, state->candidate) < kBiasAgreeDps)) {
                 state->bias = mean;
                 state->hasBias = true;
-                state->hasCandidate = false;
-                state->learnCount++;
-            } else if (state->hasCandidate && distance(mean, state->candidate) < kBiasAgreeDps) {
-                // Two windows in a row agree with each other and not with the old value.
-                state->bias = mean;
                 state->hasCandidate = false;
                 state->learnCount++;
             } else {

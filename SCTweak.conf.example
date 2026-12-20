@@ -76,8 +76,8 @@
 # cmAccelMap = -x-z+y       # controller accel -> tablet axes
 # gcFusionGyroMap = auto    # raw gyro -> the frame of gcAccelMap, for the gravity and attitude
 #                           # shown on the controller's motion profile. auto derives it from
-#                           # the two maps above; only needed if those had to be changed in
-#                           # ways that do not fit together (gravity drifts while turning)
+#                           # gcAccelMap; set it only if the gyro and the accelerometer turn
+#                           # out to use different axes (gravity swings while turning)
 # gyroScale = 1             # multiply all rotation rates
 # accelScale = 1            # multiply all accelerations
 # gyroAutoCalibrate = 1     # learn the gyro's zero offset while the controller lies still

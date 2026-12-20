@@ -350,12 +350,33 @@ static void testGyroBiasSteadyTurn(void) {
     CHECK(b.rejectedCount >= 4);
     CHECK_NEAR(out.z, 8, 1e-9);
 
-    // 2 deg/s could be an offset. With nothing learned yet it is taken at once ...
+    // 2 deg/s could be an offset, or a slow pan. As a first value it is believed only when
+    // a second window agrees; a small first value (under 1 deg/s) is taken at once.
     SCGyroBiasReset(&b);
     for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(!b.hasBias);
+    for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(b.hasBias && b.learnCount == 1);
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0.5, -0.4, 0.3), SCVec3Make(0, 0, 1.0), 0.004);
     CHECK(b.hasBias && b.learnCount == 1);
 
-    // ... but once an offset is known, a different one must persist for two windows.
+    // A move back towards zero needs one window only: that is how a wrongly learned pan
+    // is undone when the pan stops.
+    for (int i = 0; i < 800; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0.5, -0.4, 3.3), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK_NEAR(b.bias.z, 3.3, 1e-6);
+    for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0.5, -0.4, 0.3), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK_NEAR(b.bias.z, 0.3, 0.05);
+
+    // The cap is per axis: 3 deg/s on every axis is a possible unit, 6 on one is not.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 800; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(3, 3, 3), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(b.hasBias);
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 800; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0, 6, 0), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(!b.hasBias && b.rejectedCount > 0);
+
+    // Once an offset is known, one further from zero must persist for two windows.
     SCGyroBiasReset(&b);
     for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
     CHECK(b.hasBias && b.learnCount == 1);
