@@ -54,6 +54,7 @@ static const int    kUnitCheckMinSamples   = 50;
 static const double kUnitCheckStepLimit    = 0.25;  // device steps longer than this are jumps, not ticks
 static const double kUnitCheckHostStepLimit = 0.1;  // arrival gaps longer than this are stalls
 static const double kUnitCheckPatience     = 10.0;  // say so if no verdict after this long
+static const double kNoRotationRepeatSeconds = 0.1; // how often "not rotating" is repeated while the IMU is silent
 static const double kIdleAfterSeconds      = 0.05;  // IMU samples this late count as missing
 static const double kAccelScaleHintSeconds = 2.0;
 static const unsigned long long kMaxRawDumpBytes = 20ull * 1024 * 1024;
@@ -532,7 +533,7 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     SCRawState state;
     if (!SCParseState(kind, bytes, length, &state)) { logRejected(kind, bytes, length); return; }
 
-    BOOL freshImu = NO, becameLive = NO, wentDead = NO, askMaintenance = NO, resumed = NO;
+    BOOL freshImu = NO, becameLive = NO, wentDead = NO, askMaintenance = NO, resumed = NO, repeatNoRotation = NO;
     SCMotionSample sample;
     uint32_t previousTimestamp = 0;
     double liveHostStep = 0, silentFor = 0;
@@ -585,6 +586,12 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
                 wentDead = YES;
                 publishNoRotation(hostTime);
                 sample = gMotion;
+            } else if (gHasMotion && hostTime - gMotion.hostTime > kNoRotationRepeatSeconds) {
+                // Said again now and then: a game that takes one sample in several may
+                // have skipped the first "not rotating" and would keep its last rate.
+                publishNoRotation(hostTime);
+                sample = gMotion;
+                repeatNoRotation = YES;
             }
         }
     }
@@ -609,6 +616,7 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
         SCCMSampleAvailable(&sample);
         SCCMSetControllerLive(NO);
     }
+    if (repeatNoRotation) SCCMSampleAvailable(&sample);
     // Reports without a moving IMU timestamp mean the enable setting is not in effect
     // (never applied, or undone by the controller's watchdog).
     if (askMaintenance) SCBLERequestMaintenance();
@@ -632,9 +640,14 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
 }
 
 void SCCoreNoteSilence(double hostTime) {
-    BOOL stalled = NO, wasLive = NO, hadMotion = NO;
+    BOOL stalled = NO, wasLive = NO, hadMotion = NO, repeat = NO;
     SCMotionSample sample;
     os_unfair_lock_lock(&gLock);
+    if (gSilent && gHasMotion && hostTime - gMotion.hostTime > kNoRotationRepeatSeconds) {
+        publishNoRotation(hostTime);
+        sample = gMotion;
+        repeat = YES;
+    }
     if (atomic_load(&gLinkReady) && gHasState && !gSilent && gLastReportHostTime > 0 &&
         hostTime - gLastReportHostTime > kSilenceAfterSeconds) {
         gSilent = YES;
@@ -653,6 +666,7 @@ void SCCoreNoteSilence(double hostTime) {
         }
     }
     os_unfair_lock_unlock(&gLock);
+    if (repeat) SCCMSampleAvailable(&sample);
     if (!stalled) return;
 
     SCLog(@"core: no report for %.1f s although the link is up; the gyro is taken off the stick and motion reads "

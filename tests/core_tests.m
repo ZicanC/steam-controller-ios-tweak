@@ -380,6 +380,8 @@ static void testImuStops(void) {
     check(zero != NSNotFound && notLive != NSNotFound && zero < notLive, @"CoreMotion got the zero sample, then the hand-back (%@)",
           [gEvents componentsJoinedByString:@", "]);
     check(gMaintenanceRequests > 0, @"the enable command is asked for again (%d requests)", gMaintenanceRequests);
+    NSUInteger zeros = [gEvents filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF == 'cm zero sample'"]].count;
+    check(zeros >= 4 && zeros <= 7, @"'not rotating' is repeated about ten times a second while the IMU is silent (%lu in 0.5 s)", (unsigned long)zeros);
 
     for (int poll = 0; poll < 6; poll++) {      // a game polling at 60 Hz
         simRun(&s, 1.0 / 60, 250);
@@ -422,10 +424,12 @@ static void testSilence(void) {
     SCCoreTakeGamepadFrame(&frame, &followUp);
     check(frame.rx == 0.0f, @"the gyro is off the right stick at once (got %.3f)", frame.rx);
     check((frame.buttons & SC_BTN_A) != 0, @"the held button stays held");
-    int eventsAfter = (int)gEvents.count;
+    [gEvents removeAllObjects];
     SCCoreNoteSilence(gNow + 0.8);
     SCCoreNoteSilence(gNow + 1.0);
-    check((int)gEvents.count == eventsAfter, @"further ticks do nothing more");
+    NSSet *later = [NSSet setWithArray:gEvents];
+    check([later isEqualToSet:[NSSet setWithObject:@"cm zero sample"]] && gEvents.count == 2,
+          @"further ticks only repeat 'not rotating' (%@)", [gEvents componentsJoinedByString:@", "]);
     check(logHas(@"no report for"), @"the stall is logged once");
 
     gNow += 2.0;

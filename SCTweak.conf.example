@@ -30,7 +30,11 @@
 # gyroStickSmoothing = 0.3  # 0 = none .. 0.9 = heavy
 # gyroStickInvertX = 0      # 1 if the camera turns the wrong way
 # gyroStickInvertY = 0      # 1 if up and down are swapped
-# gyroStickSteer = yaw      # yaw: turn the controller like a camera; roll: tilt it like a wheel
+# gyroStickSteer = yaw      # yaw:   turn about the controller's own vertical axis
+#                           # world: turn about the real vertical, so that turning left is
+#                           #        the same however far the controller is tilted towards
+#                           #        you (needs the accelerometer directions to be right)
+#                           # roll:  tilt it like a steering wheel
 
 # ---------------------------------------------------------------- The controller the game sees
 
@@ -67,6 +71,10 @@
 # gcAccelMap = -x-z+y       # controller accel -> controller motion profile
 # cmGyroMap  = +x+z-y       # controller gyro  -> tablet axes (as the screen is held)
 # cmAccelMap = -x-z+y       # controller accel -> tablet axes
+# gcFusionGyroMap = auto    # raw gyro -> the frame of gcAccelMap, for the gravity and attitude
+#                           # shown on the controller's motion profile. auto derives it from
+#                           # the two maps above; only needed if those had to be changed in
+#                           # ways that do not fit together (gravity drifts while turning)
 # gyroScale = 1             # multiply all rotation rates
 # accelScale = 1            # multiply all accelerations
 # gyroAutoCalibrate = 1     # learn the gyro's zero offset while the controller lies still

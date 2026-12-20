@@ -50,10 +50,13 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
   和 `100F6C34`（命令）。
 - `BLE: first state report (0x45 on …)` 或 `(0x47 on …)`。
 - `core: IMU is live (timestamp advancing)`。
-- `core: IMU timestamp unit confirmed …`（如果写的是 `NOT as documented`，也没关系，插件会自动
-  换算，但请把这一行发给我）。
+- `core: IMU timestamp unit confirmed …`。如果出现的是 `counts in a different unit than documented`，
+  插件会自动换算，功能不受影响，但请把这一行发给我；如果是 `does not behave like a clock`，
+  插件会改用包到达的时间（稍微不那么平滑），这时请连同一份 `rawDump` 录制一起发给我。
 - 手柄静置几秒后出现 `core: gyro zero offset learned … |accel| at rest 1.0xx G`。静止时的
   `|accel|` 应该接近 1.000。
+- 如果日志里出现 `the accelerometer has read … set accelScale = …`，说明加速度计的量程和假设的
+  不一样，按它给的数值在配置里设置 `accelScale` 即可，并请把这一行发给我。
 
 如果这一步就卡住，把 `SCTweak.log` 发回来即可，不用继续往下做。
 
