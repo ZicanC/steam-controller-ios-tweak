@@ -109,6 +109,18 @@ def expect_pitch(s):
     check(s["gyroAim"][1] > 0.05, f"a game integrating the gyro aims up (dot at {s['gyroAim']})")
 
 
+def expect_stall(s):
+    # Sampled while the stream is paused in mid-turn with the link still up: the last
+    # rotation must not go on acting on the game.
+    fake_present(s)
+    rx, ry = s["rightStick"]
+    check(near(rx, 0, 0.01) and near(ry, 0, 0.01), f"the gyro is off the right stick while reports are missing (got {rx:.3f} {ry:.3f})")
+    rate = s.get("gcMotionRotationRate")
+    check(rate is not None and length(rate) < 0.01, f"GCMotion reads 'not rotating' (got {rate})")
+    check(length(s["cm"]["gyroPush"]) < 0.01, f"the last CoreMotion gyro sample pushed says 'not rotating' (got {s['cm']['gyroPush']})")
+    check(not s["cm"]["gyroActive"], "and CoreMotion is back with the device, which has no gyro here")
+
+
 def expect_tap(s):
     fake_present(s)
     # A is down for one report (6.7 ms) twice a second; each tap is a press and a release.
@@ -124,7 +136,7 @@ def expect_noimu(s):
 
 EXPECTATIONS = {
     "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
-    "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu,
+    "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu, "stall": expect_stall,
 }
 
 

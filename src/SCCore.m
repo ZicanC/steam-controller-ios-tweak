@@ -394,7 +394,9 @@ static void processImu(const SCRawState *state, double hostTime, BOOL wasLive) {
                            gBias.bias.x, gBias.bias.y, gBias.bias.z, SCVec3Length(change));
             }
         }
-        if (gBias.rejectedCount != gBiasRejectedLogged) {
+        // (Only for readings that could conceivably be an offset; a fast steady turn is
+        // rejected as well, but that needs no comment.)
+        if (gBias.rejectedCount != gBiasRejectedLogged && SCVec3Length(gBias.lastRejected) < 25.0) {
             gBiasRejectedLogged = gBias.rejectedCount;
             SCLogEvery(@"core.bias.rejected", 30.0, @"core: the controller was steady for a while but its gyro read %.2f %.2f %.2f deg/s, "
                        @"too much to be a zero offset, so it was not learned. If the controller really was lying still, the gyro "

@@ -46,12 +46,13 @@ run() {
           export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern"
           xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
     fi
-    sleep "$SETTLE_SECONDS"
+    # The stall pattern turns for 3 s and then pauses for 3 s; it is sampled in the pause.
+    if [ "$pattern" = stall ]; then sleep 6.5; else sleep "$SETTLE_SECONDS"; fi
     python3 scripts/check_status.py "$pattern" "$STATUS"
 }
 
 PATTERNS=("$@")
-[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu)
+[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall)
 
 failed=0
 for pattern in "${PATTERNS[@]}"; do

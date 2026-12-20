@@ -46,6 +46,9 @@
 # native = preferNative     # what to do if iPadOS itself lists the Steam Controller as a game
 #                           # controller: preferNative (hide ours) | preferFake (hide the
 #                           # system's) | both
+# nativeNamePrefix = Steam Controller,Steam Ctrl
+#                           # "the system's own Steam Controller" means: its category is
+#                           # "Steam Controller", or its name starts with one of these
 # gcCurrent = fake          # fake | real - which controller is "current" when the system lists
 #                           # another one as well
 # gcMotion = 1              # 0: do not offer gyro through the controller's own motion profile
@@ -86,6 +89,9 @@
 
 # bleNamePrefix = Steam     # Bluetooth name the controller's name must start with
 # input = auto              # auto | 45 | 47 - which of the two input streams to use
+# writeBeforeReady = 3      # seconds after connecting before the "keyboard mode off, gyro on"
+#                           # command is sent even though the controller has not reported
+#                           # anything yet (0 = wait for its first report, however long)
 # maintenanceMs = 2000      # how often the "keep the gyro on" command is repeated (250..10000)
 # featureLen = auto         # auto | short | 2..64 - length of command writes
 # featureWriteType = auto   # auto | response | noresponse
@@ -99,8 +105,9 @@
 
 # rawDump = 0               # 1: write every raw report to SCTweak.raw.log (large; for bug reports)
 # source = ble              # ble | synthetic | replay - where reports come from
-# synthPattern = demo       # idle | buttons | yaw | pitch | tap | noimu | demo  (source = synthetic)
+# synthPattern = demo       # idle | buttons | yaw | pitch | tap | noimu | stall | demo  (source = synthetic)
 # synthLayout = 45          # 45 | 47
 # synthDelay = 1            # seconds before the synthetic controller "connects"
-# replayFile =              # a SCTweak.raw.log to play back (source = replay)
+# replayFile =              # a SCTweak.raw.log to play back (source = replay); a name without
+#                           # a folder is looked for next to the log
 # replayLoop = 1
