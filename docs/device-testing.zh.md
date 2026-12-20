@@ -152,6 +152,46 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 - 如果第 1 步里系统已经原生列出了手柄：日志里会有一行 `native=…` 说明插件做了什么选择。
   默认是 `preferNative`（让位给系统的手柄）。想强制用插件的假手柄就设 `native = preferFake`。
 
+## 震动
+
+### 游戏震动
+
+游戏通过手柄震动接口（GCDeviceHaptics / CoreHaptics）发出的震动，插件转给手柄的两个马达：
+"沉闷"的震动主要在左边的大马达，"清脆"的主要在右边。
+
+在 SCTestApp 里点 **震动测试**：先 0.4 秒沉闷的震动，停 0.3 秒，再 0.4 秒清脆的震动。
+日志里会依次出现：
+
+```
+haptics: the game asked the controller for its haptics
+haptics: the game made a rumble engine for 'Default'
+haptics: rumble left 0.80 right 0.40
+haptics: rumble left 0.00 right 0.00
+haptics: rumble left 0.40 right 0.80
+haptics: rumble left 0.00 right 0.00
+BLE: write 100F6CB5 <- rumble low=… high=…
+```
+
+如果日志里有 `haptics: rumble …` 但手柄不震，看 `BLE: rumble write …` 是 ok 还是 FAILED；
+如果连 `haptics:` 行都没有，说明游戏没有用手柄震动接口（有的游戏只震 iPhone 本身）。
+强度用 `rumbleStrength`（0–2）调，`rumble = 0` 关闭。
+
+### 触控板震感
+
+手柄只有在键盘模式下才会自己给触控板震感，插件关掉键盘模式后就由插件来发：
+
+- 按下触控板时"咔嗒"一下，松开时轻一点再一下；
+- 触控板当摇杆用时，拇指每滑过一小段距离"嘀嗒"一下；
+- 触控板当十字键用时，每按到一个新方向"嘀嗒"一下（离开方向不触发）。
+
+日志里开头几次会写 `core: trackpad haptic: right pad, tick, 150 us` 这样的行，以及
+`BLE: write 100F6CB6 <- trackpad pulse …`。如果出现 `the controller has no pulse characteristic`，
+说明这只手柄没有对应的蓝牙特征值，请把日志里的 GATT 表发给我。
+强度用 `padHapticStrength`（0.1–3）调，密度用 `padTickDistance`（越小越密），`padHaptics = 0` 关闭。
+这些在测试 App 的设置页"震动"一节里也能改。
+
+也可以先在 Mac 上用 `scprobe` 试：连上手柄 1.5 秒后它会震 0.4 秒，然后左右触控板各"咔嗒"一下。
+
 ## 用测试 App 设置映射并生成插件
 
 不想手写配置文件的话，可以直接在 SCTestApp 里设置：
@@ -273,6 +313,6 @@ SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
 - 只在普通 Run 模式下设计和测试；Multitask（LiveProcess）模式未验证。
 - 只读 `controller.input`（iOS 17 新接口）而不读 `extendedGamepad` 的游戏看不到假手柄的输入。
 - 触控板还不能当鼠标或触摸屏用，按压力度也没有用上。
-- 震动的字节格式已实现，但没有接到游戏的震动接口上。
+- 游戏震动只支持通过手柄震动接口（GCDeviceHaptics）发出的震动；震动的声音类效果（audio 事件）会被忽略。
 - 自带 SDL 蓝牙 Steam Controller 驱动的游戏里，两套蓝牙代码可能互相干扰；日志会提示，
   必要时设 `standDownIfSDLBLE = 1`。

@@ -19,11 +19,11 @@ WARNINGS := -Wall -Wextra -Wno-unused-parameter
 CFLAGS_COMMON := -fobjc-arc -fvisibility=hidden $(WARNINGS) -O2 -g -Isrc
 
 CORE_SRCS  := src/SCProtocol.c src/SCMath.c src/SCLog.m src/SCConfig.m src/SCCore.m
-TWEAK_SRCS := $(CORE_SRCS) src/SCBLE.m src/SCGameController.m src/SCMotion.m src/SCSynthetic.m src/SCTweak.m
+TWEAK_SRCS := $(CORE_SRCS) src/SCBLE.m src/SCGameController.m src/SCMotion.m src/SCHaptics.m src/SCSynthetic.m src/SCTweak.m
 HEADERS    := $(wildcard src/*.h)
 
 TWEAK_FRAMEWORKS := -framework Foundation -framework UIKit -framework CoreBluetooth \
-                    -framework GameController -framework CoreMotion
+                    -framework GameController -framework CoreMotion -framework CoreHaptics
 APP_FRAMEWORKS   := -framework Foundation -framework UIKit -framework GameController \
                     -framework CoreMotion -framework QuartzCore -framework CoreGraphics
 
@@ -61,7 +61,7 @@ APP_DEPS := $(APP_SRCS) TestApp/SCSettingsViewController.h TestApp/SCTweakSettin
 
 build/ios/SCTestApp.app/SCTestApp: $(APP_DEPS) build/ios/SCTweak.dylib
 	@mkdir -p $(@D)
-	$(IOS_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -o $@ $(APP_SRCS)
+	$(IOS_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -framework CoreHaptics -o $@ $(APP_SRCS)
 	cp TestApp/Info.plist $(@D)/Info.plist
 	cp build/ios/SCTweak.dylib $(@D)/SCTweak.template
 	codesign -f -s - $(@D)
@@ -75,7 +75,7 @@ build/ios/SCTestApp.ipa: build/ios/SCTestApp.app/SCTestApp
 
 build/sim/SCTestApp.app/SCTestApp: $(APP_DEPS) build/sim/SCTweak.dylib
 	@mkdir -p $(@D)
-	$(SIM_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -o $@ $(APP_SRCS)
+	$(SIM_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -framework CoreHaptics -o $@ $(APP_SRCS)
 	cp TestApp/Info.plist $(@D)/Info.plist
 	cp build/sim/SCTweak.dylib $(@D)/SCTweak.template
 	/usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 iPhoneSimulator" $(@D)/Info.plist
@@ -105,9 +105,16 @@ build/mac/settings_tests: tests/settings_tests.m TestApp/SCTweakSettings.m TestA
 	@mkdir -p $(@D)
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -o $@ tests/settings_tests.m TestApp/SCTweakSettings.m
 
-test: build/mac/unit_tests build/mac/core_tests build/mac/settings_tests build/ios/SCTweak.dylib
+# The real SCHaptics.m with real CoreHaptics patterns, the Bluetooth link stubbed out.
+build/mac/haptics_tests: tests/haptics_tests.m src/SCHaptics.m src/SCMath.c src/SCProtocol.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -framework CoreHaptics -framework GameController -o $@ \
+		tests/haptics_tests.m src/SCHaptics.m src/SCMath.c src/SCProtocol.c
+
+test: build/mac/unit_tests build/mac/core_tests build/mac/haptics_tests build/mac/settings_tests build/ios/SCTweak.dylib
 	./build/mac/unit_tests
 	./build/mac/core_tests
+	./build/mac/haptics_tests
 	./build/mac/settings_tests build/ios/SCTweak.dylib
 
 sim-test: sim

@@ -25,6 +25,7 @@
 // its game thread) and read only atomics and values that never change after start-up.
 
 #import "SCGameController.h"
+#import "SCHaptics.h"
 
 #import <GameController/GameController.h>
 #import <dlfcn.h>
@@ -405,6 +406,17 @@ static GCController *hookCurrent(id self, SEL _cmd) {
 
 #pragma mark - Hooks G3, G4: identity, captures, controller.input
 
+// The fake's haptics drive the real controller's rumble motors (SCHaptics.m). A snapshot
+// has none of its own.
+static id (*gOrigHaptics)(id, SEL);
+static id hookHaptics(id self, SEL _cmd) {
+    if (ownershipOf(self) != SCGCNotOurs) {
+        id haptics = SCHapticsDeviceHaptics();
+        if (haptics) return haptics;
+    }
+    return gOrigHaptics ? gOrigHaptics(self, _cmd) : nil;
+}
+
 static NSString *hookVendorName(id self, SEL _cmd) {
     if (ownershipOf(self) != SCGCNotOurs) return gVendorName;
     return gOrigVendorName ? gOrigVendorName(self, _cmd) : nil;
@@ -777,6 +789,7 @@ void SCGCInstallHooks(void) {
     installHook(controller, NO, "productCategory", (IMP)hookProductCategory, &gOrigProductCategory, "@", report);
     installHook(controller, NO, "capture", (IMP)hookCapture, &gOrigCapture, "@", report);
     installHook(controller, NO, "input", (IMP)hookInput, &gOrigInput, "@", report);
+    installHook(controller, NO, "haptics", (IMP)hookHaptics, &gOrigHaptics, "@", report);
     installHook(motion, NO, "hasRotationRate", (IMP)hookHasRotationRate, &gOrigHasRotationRate, "Bc", report);
     installHook(motion, NO, "hasAttitude", (IMP)hookHasAttitude, &gOrigHasAttitude, "Bc", report);
     installHook(motion, NO, "hasGravityAndUserAcceleration", (IMP)hookHasGravityAndUserAcceleration, &gOrigHasGravityAndUserAcceleration, "Bc", report);

@@ -354,6 +354,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 - (void)start;
 - (void)requestMaintenance;
 - (void)setRumbleLow:(uint16_t)low high:(uint16_t)high;
+- (void)padPulse:(SCPadSide)pad on:(uint16_t)onMicros off:(uint16_t)offMicros repeat:(uint16_t)repeat;
 - (NSString *)statusLine;
 @end
 
@@ -375,7 +376,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     NSInteger _featureWriteTypeOverride;    // -1 = from the property bits
 
     // CBUUIDs, built once.
-    CBUUID *_uuidService, *_uuidInputA, *_uuidInputB, *_uuidFeature, *_uuidBattery, *_uuidRumble;
+    CBUUID *_uuidService, *_uuidInputA, *_uuidInputB, *_uuidFeature, *_uuidBattery, *_uuidRumble, *_uuidPulse;
     NSArray<CBUUID *> *_systemConnectedFilter;
 
     // State machine. Touched on _queue only.
@@ -420,7 +421,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     double _firstEarlyWriteAt, _lastEarlyWriteAt;
 
     // Characteristics of the current link.
-    CBCharacteristic *_inputA, *_inputB, *_feature, *_battery, *_rumble;
+    CBCharacteristic *_inputA, *_inputB, *_feature, *_battery, *_rumble, *_pulse;
     CBCharacteristic *_activeInput;
     SCReportKind _activeKind;
     double _inputChoiceDeadline;
@@ -454,6 +455,15 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     CBCharacteristicWriteType _rumbleWriteType;
     dispatch_source_t _rumbleTimer;
     uint64_t _rumbleWrites, _rumbleErrors;
+
+    // Trackpad haptic pulses: short and frequent, so never queued. One with-response write
+    // in flight at a time; a pulse asked for meanwhile replaces any earlier waiting one and
+    // goes out when the write finishes, unless it has gone stale by then.
+    CBCharacteristicWriteType _pulseWriteType;
+    BOOL _pulseInFlight, _pulseWaiting;
+    double _pulseSentAt, _pulseWaitingSince;
+    uint8_t _pulseWaitingBody[SC_PULSE_LEN];
+    uint64_t _pulseWrites, _pulseErrors, _pulseDropped;
 
     // Notification statistics.
     uint64_t _valuesA, _valuesB, _valuesBattery;    // values seen per characteristic on this link
@@ -490,6 +500,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     _uuidFeature = [CBUUID UUIDWithString:@SC_UUID_FEATURE];
     _uuidBattery = [CBUUID UUIDWithString:@SC_UUID_BATTERY];
     _uuidRumble  = [CBUUID UUIDWithString:@SC_UUID_RUMBLE];
+    _uuidPulse   = [CBUUID UUIDWithString:@SC_UUID_PAD_PULSE];
 
     // retrieveConnectedPeripheralsWithServices: returns the union over the list. Valve
     // passes Device Information only; which services iPadOS indexes for this controller
@@ -736,6 +747,10 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
         [line appendFormat:@" rumble=%u/%u writes=%llu err=%llu", _rumbleLow, _rumbleHigh,
          (unsigned long long)_rumbleWrites, (unsigned long long)_rumbleErrors];
     }
+    if (_pulse || _pulseWrites) {
+        [line appendFormat:@" padPulses=%llu err=%llu dropped=%llu", (unsigned long long)_pulseWrites,
+         (unsigned long long)_pulseErrors, (unsigned long long)_pulseDropped];
+    }
     os_unfair_lock_lock(&_statusLock);
     _status = [line copy];
     os_unfair_lock_unlock(&_statusLock);
@@ -764,7 +779,8 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     SCTimerCancel(&_silenceTimer);
 
     // Service and characteristic objects are invalid after a disconnect.
-    _inputA = _inputB = _feature = _battery = _rumble = nil;
+    _inputA = _inputB = _feature = _battery = _rumble = _pulse = nil;
+    _pulseInFlight = _pulseWaiting = NO;
     _activeInput = nil;
     _activeKind = SCReportUnknown;
     _subscriptions = nil;
@@ -1499,6 +1515,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     if ([uuid isEqual:_uuidFeature]) { return @"feature / command channel"; }
     if ([uuid isEqual:_uuidBattery]) { return @"input report 0x43 (battery)"; }
     if ([uuid isEqual:_uuidRumble])  { return @"output report 0x80 (rumble)"; }
+    if ([uuid isEqual:_uuidPulse])   { return @"output report 0x81 (trackpad haptic pulse)"; }
 
     NSString *text = uuid.UUIDString.uppercaseString;
     if (text.length == 36 && [text hasPrefix:@"100F6C"] && [text hasSuffix:@SC_UUID_SUFFIX]) {
@@ -1547,6 +1564,8 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
             _battery = characteristic;
         } else if ([uuid isEqual:_uuidRumble]) {
             _rumble = characteristic;
+        } else if ([uuid isEqual:_uuidPulse]) {
+            _pulse = characteristic;
         } else {
             if ([role hasPrefix:@"2015"]) {
                 sawLegacyInput = YES;
@@ -1573,6 +1592,9 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     }
     if (_rumble) {
         _rumbleWriteType = [self writeTypeForCharacteristic:_rumble override:-1 label:@"rumble"];
+    }
+    if (_pulse) {
+        _pulseWriteType = [self writeTypeForCharacteristic:_pulse override:-1 label:@"trackpad pulse"];
     }
 
     // Which of the two state characteristics a given firmware streams on is unknown:
@@ -2448,6 +2470,8 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
         [self featureWriteFinishedWithError:error];
     } else if ([characteristic.UUID isEqual:_uuidRumble]) {
         [self rumbleWriteFinishedWithError:error];
+    } else if ([characteristic.UUID isEqual:_uuidPulse]) {
+        [self pulseWriteFinishedWithError:error];
     } else {
         SCLog(@"BLE: write result on %@, which this tweak never writes: %@", characteristic.UUID.UUIDString, SCErrorDescription(error));
     }
@@ -2556,6 +2580,71 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     [self applyRumble];
 }
 
+#pragma mark Trackpad pulses
+
+// A pulse that waited longer than this would be felt after the event it belongs to.
+static const double kPulseStaleSeconds = 0.08;
+
+- (void)padPulse:(SCPadSide)pad on:(uint16_t)onMicros off:(uint16_t)offMicros repeat:(uint16_t)repeat
+{
+    uint8_t body[SC_PULSE_LEN];
+    SCBuildPadPulse(pad, onMicros, offMicros, repeat, body);
+    NSData *data = [NSData dataWithBytes:body length:sizeof(body)];
+    dispatch_async(_queue, ^{
+        [self sendPulse:data];
+    });
+}
+
+- (void)sendPulse:(NSData *)data
+{
+    if (_state != SCLinkReady || _shuttingDown) {
+        return;
+    }
+    if (!_pulse) {
+        SCLogOnce(@"ble.pulse.none", @"BLE: trackpad haptics requested but the controller has no pulse characteristic %@ "
+                  @"(see the GATT table above); the pads stay silent", _uuidPulse.UUIDString);
+        return;
+    }
+    double now = SCUptime();
+    if (_pulseInFlight && now - _pulseSentAt < kRumbleAckTimeout) {
+        if (_pulseWaiting) {
+            _pulseDropped++;
+        }
+        memcpy(_pulseWaitingBody, data.bytes, SC_PULSE_LEN);
+        _pulseWaiting = YES;
+        _pulseWaitingSince = now;
+        return;
+    }
+    [_peripheral writeValue:data forCharacteristic:_pulse type:_pulseWriteType];
+    _pulseWrites++;
+    _pulseSentAt = now;
+    _pulseInFlight = (_pulseWriteType == CBCharacteristicWriteWithResponse);
+    if (_pulseWrites <= 3) {
+        SCLog(@"BLE: write %@ <- trackpad pulse %@, %@", SCShortUUID(_uuidPulse), SCHexString(data.bytes, data.length),
+              _pulseInFlight ? @"with response" : @"without response");
+    }
+}
+
+- (void)pulseWriteFinishedWithError:(nullable NSError *)error
+{
+    _pulseInFlight = NO;
+    if (error) {
+        _pulseErrors++;
+        SCLogEvery(@"ble.pulse.error", 10.0, @"BLE: trackpad pulse write FAILED (%llu of %llu): %@",
+                   (unsigned long long)_pulseErrors, (unsigned long long)_pulseWrites, SCErrorDescription(error));
+    } else if (_pulseWrites <= 3) {
+        SCLog(@"BLE: trackpad pulse write ok");
+    }
+    if (_pulseWaiting) {
+        _pulseWaiting = NO;
+        if (SCUptime() - _pulseWaitingSince <= kPulseStaleSeconds) {
+            [self sendPulse:[NSData dataWithBytes:_pulseWaitingBody length:SC_PULSE_LEN]];
+        } else {
+            _pulseDropped++;
+        }
+    }
+}
+
 #pragma mark Requests from other threads
 
 - (void)requestMaintenance
@@ -2619,6 +2708,11 @@ void SCBLERequestMaintenance(void)
 void SCBLESetRumble(uint16_t lowFrequency, uint16_t highFrequency)
 {
     [SCBLESharedLink() setRumbleLow:lowFrequency high:highFrequency];
+}
+
+void SCBLEPadPulse(SCPadSide pad, uint16_t onMicros, uint16_t offMicros, uint16_t repeat)
+{
+    [SCBLESharedLink() padPulse:pad on:onMicros off:offMicros repeat:repeat];
 }
 
 NSString *SCBLEStatusLine(void)

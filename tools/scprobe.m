@@ -43,7 +43,29 @@ void SCGCInstallHooks(void) {}
 void SCGCAppDidFinishLaunching(void) {}
 NSString *SCGCStatusLine(void) { return @""; }
 
+void SCHapticsStopAll(void) { SCBLESetRumble(0, 0); }
+
+// Once the link is up: a short rumble and one pulse on each trackpad, so the haptic
+// writes can be checked from the Mac too (the log says whether each write was accepted).
+static void hapticCheck(void) {
+    printf("Haptics check: rumble for 0.4 s, then a pulse on the left and on the right trackpad.\n");
+    SCBLESetRumble(30000, 30000);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SCBLESetRumble(0, 0);
+        SCBLEPadPulse(SCPadLeft, 450, 0, 1);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SCBLEPadPulse(SCPadRight, 450, 0, 1);
+    });
+}
+
 void SCGCSetLinkReady(BOOL ready) {
+    if (ready) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ hapticCheck(); });
+        });
+    }
     printf("\n*** controller %s ***\n\n", ready ? "READY: first input report received" : "LOST");
 }
 

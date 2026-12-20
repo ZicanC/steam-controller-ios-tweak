@@ -10,9 +10,11 @@ What it does inside the game's process:
 2. parses the controller's raw 45-byte reports;
 3. shows the game a game controller (a fake `GCController`) with sticks, triggers, d-pad,
    face, shoulder and back buttons;
-4. turns the two trackpads into a d-pad and a floating right stick (or other modes), and
-   lets the four back buttons and the trackpad clicks press any button;
-5. gives the game the gyro as motion of its own, separate from the sticks: on the fake
+4. turns the two trackpads into a d-pad and a floating right stick (or other modes), gives
+   them back their haptic clicks and ticks, and lets the four back buttons and the trackpad
+   clicks press any button;
+5. passes the game's rumble (GCDeviceHaptics / CoreHaptics) to the controller's motors;
+6. gives the game the gyro as motion of its own, separate from the sticks: on the fake
    controller's motion profile (`GCMotion`, what games and emulators with controller gyro
    read) and in place of the iPad's own sensors for games that aim with `CMMotionManager`.
    Mapping the gyro onto the right stick is available as an option (`gyroStick`) for

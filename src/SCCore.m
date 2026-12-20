@@ -8,6 +8,7 @@
 #import "SCBLE.h"
 #import "SCConfig.h"
 #import "SCGameController.h"
+#import "SCHaptics.h"
 #import "SCLog.h"
 #import "SCMotion.h"
 
@@ -51,6 +52,8 @@ static struct {
     BOOL gyroStickWorldYaw;     // steer about the vertical instead of the controller's own axis
     SCPadMode padMode[2];           // left, right trackpad
     double padSwipeRadius;
+    BOOL padHaptics;
+    double padHapticStrength, padTickDistance;
     SCButtonRemap remaps[6];
     int remapCount;
     BOOL calibrationLog;
@@ -89,6 +92,8 @@ static SCRawState gState;
 static uint32_t   gEffectiveButtons;    // gState's buttons after remapping, plus trackpad d-pad directions
 static SCPadSwipe gSwipe[2];
 static float      gSwipeX[2], gSwipeY[2];
+static SCPadFeel  gFeel[2];
+static SCPadFeelEvent gFeelEvent[2];    // decided under gLock by the latest report, sent after it
 static uint32_t   gLatchedButtons;      // pressed in any report since the last take
 static uint64_t   gReportCount;
 static uint64_t   gRejectedCount;
@@ -343,7 +348,14 @@ static uint32_t effectiveButtonsLocked(const SCRawState *state) {
         BOOL touching = (state->buttons & (i ? SC_BTN_RPAD_TOUCH : SC_BTN_LPAD_TOUCH)) != 0;
         double x = (i ? state->rpadX : state->lpadX) / 32767.0, y = (i ? state->rpadY : state->lpadY) / 32767.0;
         SCPadMode mode = gSettings.padMode[i];
-        if (mode == SCPadModeDpad) buttons |= SCPadDpad(touching, x, y, kPadDpadThreshold);
+        uint32_t padDpad = mode == SCPadModeDpad ? SCPadDpad(touching, x, y, kPadDpadThreshold) : 0;
+        buttons |= padDpad;
+        if (gSettings.padHaptics) {
+            BOOL clicked = (state->buttons & (i ? SC_BTN_RPAD_CLICK : SC_BTN_LPAD_CLICK)) != 0;
+            BOOL ticks = mode != SCPadModeOff && mode != SCPadModeDpad;
+            SCPadFeelEvent event = SCPadFeelUpdate(&gFeel[i], touching, clicked, x, y, ticks, padDpad, gSettings.padTickDistance);
+            if (event != SCPadFeelNone) gFeelEvent[i] = event;
+        }
         if (mode == SCPadModeLeftSwipe || mode == SCPadModeRightSwipe) {
             SCPadSwipeUpdate(&gSwipe[i], touching, x, y, gSettings.padSwipeRadius, &gSwipeX[i], &gSwipeY[i]);
         } else {
@@ -351,6 +363,25 @@ static uint32_t effectiveButtonsLocked(const SCRawState *state) {
         }
     }
     return buttons;
+}
+
+// The pulses that stand in for the firmware's own trackpad haptics (only given in lizard
+// mode). Lengths in microseconds, scaled by padHapticStrength.
+static void sendPadFeel(SCPadSide pad, SCPadFeelEvent event) {
+    double on;
+    switch (event) {
+        case SCPadFeelTick:    on = 150; break;
+        case SCPadFeelPress:   on = 450; break;
+        case SCPadFeelRelease: on = 250; break;
+        default: return;
+    }
+    on = fmin(fmax(on * gSettings.padHapticStrength, 20), 2000);
+    static _Atomic int logged;
+    if (atomic_fetch_add(&logged, 1) < 5) {
+        SCLog(@"core: trackpad haptic: %@ pad, %@, %.0f us", pad == SCPadLeft ? @"left" : @"right",
+              event == SCPadFeelTick ? @"tick" : event == SCPadFeelPress ? @"press" : @"release", on);
+    }
+    SCBLEPadPulse(pad, (uint16_t)on, 0, 1);
 }
 
 void SCCoreInit(void) {
@@ -409,6 +440,17 @@ void SCCoreInit(void) {
         SCLog(@"core: config padSwipeRadius = %g is outside 0.05..2 (the pad is 2 wide); using 0.35", gSettings.padSwipeRadius);
         gSettings.padSwipeRadius = 0.35;
     }
+    gSettings.padHaptics = SCConfigBool(@"padHaptics", YES);
+    gSettings.padHapticStrength = SCConfigDouble(@"padHapticStrength", 1.0);
+    if (!(gSettings.padHapticStrength >= 0.1 && gSettings.padHapticStrength <= 3.0)) {
+        SCLog(@"core: config padHapticStrength = %g is outside 0.1..3; using 1", gSettings.padHapticStrength);
+        gSettings.padHapticStrength = 1.0;
+    }
+    gSettings.padTickDistance = SCConfigDouble(@"padTickDistance", 0.1);
+    if (!(gSettings.padTickDistance >= 0.02 && gSettings.padTickDistance <= 1.0)) {
+        SCLog(@"core: config padTickDistance = %g is outside 0.02..1; using 0.1", gSettings.padTickDistance);
+        gSettings.padTickDistance = 0.1;
+    }
     gSettings.remapCount = 0;
     addRemap(@"mapL4", SC_BTN_L4, @"paddle");
     addRemap(@"mapL5", SC_BTN_L5, @"paddle");
@@ -416,8 +458,11 @@ void SCCoreInit(void) {
     addRemap(@"mapR5", SC_BTN_R5, @"paddle");
     addRemap(@"mapLPadClick", SC_BTN_LPAD_CLICK, @"none");
     addRemap(@"mapRPadClick", SC_BTN_RPAD_CLICK, @"none");
-    SCLog(@"core: trackpads: left %@, right %@ (swipe radius %.2f of the pad's half-width); extra buttons: %@",
-          padModeName(gSettings.padMode[0]), padModeName(gSettings.padMode[1]), gSettings.padSwipeRadius, remapDescription());
+    SCLog(@"core: trackpads: left %@, right %@ (swipe radius %.2f of the pad's half-width), haptics %@; extra buttons: %@",
+          padModeName(gSettings.padMode[0]), padModeName(gSettings.padMode[1]), gSettings.padSwipeRadius,
+          gSettings.padHaptics ? [NSString stringWithFormat:@"on (strength %.2f, a tick every %.2f)", gSettings.padHapticStrength,
+                                                            gSettings.padTickDistance] : @"off",
+          remapDescription());
 
     gSettings.calibrationLog = SCConfigBool(@"calibrationLog", NO);
     gSettings.rawDump        = SCConfigBool(@"rawDump", NO);
@@ -878,7 +923,11 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     gImuTimestamp = state.imuTimestamp;
     gHasImuTimestamp = YES;
     gLastReportHostTime = hostTime;
+    SCPadFeelEvent feel[2] = { gFeelEvent[0], gFeelEvent[1] };
+    gFeelEvent[0] = gFeelEvent[1] = SCPadFeelNone;
     os_unfair_lock_unlock(&gLock);
+
+    for (int i = 0; i < 2; i++) if (feel[i] != SCPadFeelNone) sendPadFeel(i ? SCPadRight : SCPadLeft, feel[i]);
 
     // (Throttled after the first few: a controller that only reports when something is
     // touched would otherwise write these lines at the rate the player presses buttons.)
@@ -985,6 +1034,8 @@ void SCCoreSetLinkReady(BOOL ready) {
         gEffectiveButtons = 0;
         SCPadSwipeReset(&gSwipe[0]); SCPadSwipeReset(&gSwipe[1]);
         gSwipeX[0] = gSwipeX[1] = gSwipeY[0] = gSwipeY[1] = 0;
+        SCPadFeelReset(&gFeel[0]); SCPadFeelReset(&gFeel[1]);
+        gFeelEvent[0] = gFeelEvent[1] = SCPadFeelNone;
         gHasImuTimestamp = NO;
         gLastFreshImuHostTime = 0;
         gLastReportHostTime = 0;
@@ -1006,6 +1057,8 @@ void SCCoreSetLinkReady(BOOL ready) {
     os_unfair_lock_unlock(&gLock);
 
     SCLog(@"core: link %@", ready ? @"ready" : @"lost");
+    // No rumble survives a lost link: the controller would only stop by its own timeout.
+    if (!ready) SCHapticsStopAll();
     if (wasLive) SCCMSetControllerLive(NO);
     SCGCSetLinkReady(ready);
 }

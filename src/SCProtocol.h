@@ -31,6 +31,7 @@ extern "C" {
 #define SC_UUID_FEATURE         "100F6C34" SC_UUID_SUFFIX   // commands, read + write
 #define SC_UUID_BATTERY         "100F6C78" SC_UUID_SUFFIX   // report 0x43, notify, 14 bytes
 #define SC_UUID_RUMBLE          "100F6CB5" SC_UUID_SUFFIX   // output report 0x80, write
+#define SC_UUID_PAD_PULSE       "100F6CB6" SC_UUID_SUFFIX   // output report 0x81 (trackpad haptic pulse), write
 
 #define SC_BLE_NAME_PREFIX      "Steam"                     // advertised name starts "Steam Ctrl"
 
@@ -156,6 +157,15 @@ size_t SCBuildFeature(SCFeatureMessage message, uint8_t out[SC_FEATURE_LEN]);
 // Rumble output report body for SC_UUID_RUMBLE (9 bytes, no report id).
 #define SC_RUMBLE_LEN 9
 void SCBuildRumble(uint16_t lowFrequency, uint16_t highFrequency, uint8_t out[SC_RUMBLE_LEN]);
+
+// Trackpad haptic pulse body for SC_UUID_PAD_PULSE (7 bytes, no report id): { u8 side,
+// u16 on_us, u16 off_us, u16 repeat_count }, as Linux's steam_haptic_pulse and SDL's
+// MsgHapticPulse write it. The firmware gives the pad's actuator `repeat` pulses of
+// `onMicros`, `offMicros` apart. On this report left and right are swapped "for legacy
+// reasons" (Linux), which SCBuildPadPulse takes care of.
+#define SC_PULSE_LEN 7
+typedef enum { SCPadLeft = 0, SCPadRight = 1, SCPadBoth = 2 } SCPadSide;
+void SCBuildPadPulse(SCPadSide pad, uint16_t onMicros, uint16_t offMicros, uint16_t repeat, uint8_t out[SC_PULSE_LEN]);
 
 #ifdef __cplusplus
 }

@@ -49,6 +49,21 @@
 # mapLPadClick = none
 # mapRPadClick = none
 
+# ---------------------------------------------------------------- Rumble and trackpad haptics
+# Game rumble: what a game sends to the controller's haptics (GCDeviceHaptics / CoreHaptics)
+# drives the controller's two motors; dull patterns go mostly to the left (heavy) motor,
+# sharp ones to the right.
+# rumble = 1
+# rumbleStrength = 1        # 0..2
+#
+# Trackpad haptics: the controller only gives its trackpads their own clicks and ticks in
+# keyboard (lizard) mode, which the tweak switches off, so the tweak sends them: a click
+# when a pad is pressed and let go, a tick each time a thumb slides padTickDistance on a pad
+# used as a stick, and a tick when a pad used as a d-pad presses a new direction.
+# padHaptics = 1
+# padHapticStrength = 1     # 0.1..3, multiplies the pulse lengths (tick 150 us, press 450, release 250)
+# padTickDistance = 0.1     # 0.02..1, as a fraction of the pad's half-width; smaller = denser
+
 # ---------------------------------------------------------------- Gyro -> right stick (optional)
 # The gyro always reaches games as motion of its own (the controller's motion profile and
 # CMMotionManager, below). This optional mapping also turns the controller's rotation into

@@ -171,6 +171,14 @@ def expect_backmap(s):
     check(s.get("paddles") == [False, False, False, False], f"and no paddle is pressed: they were remapped (got {s.get('paddles')})")
 
 
+def expect_rumble(s):
+    # The app rumbled the controller through GCDeviceHaptics and CoreHaptics; sim_test.sh
+    # checks in the tweak's log that it reached the motors.
+    fake_present(s)
+    check(bool(s.get("hasHaptics")), f"the fake controller has haptics (got {s.get('hasHaptics')})")
+    check(s.get("rumbleTests", 0) >= 1, f"the app played its rumble test (got {s.get('rumbleTests')})")
+
+
 def expect_tap(s):
     fake_present(s)
     # A is down for one report (6.7 ms) twice a second; each tap is a press and a release.
@@ -190,7 +198,7 @@ EXPECTATIONS = {
     "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
     "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu, "stall": expect_stall,
     "gyrostick-yaw": expect_gyrostick_yaw, "gyrostick-pitch": expect_gyrostick_pitch,
-    "pads": expect_pads, "back": expect_back, "backmap": expect_backmap, "made": expect_backmap,
+    "pads": expect_pads, "back": expect_back, "backmap": expect_backmap, "made": expect_backmap, "rumble": expect_rumble,
 }
 
 

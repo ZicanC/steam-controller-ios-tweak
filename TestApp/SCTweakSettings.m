@@ -121,6 +121,13 @@ static NSArray<NSArray<NSString *> *> *padModes(void) {
                        @[ @[@"none", @"不按任何键"], @[@"home", @"Home"], @[@"leftBumper", @"LB"], @[@"rightBumper", @"RB"] ]),
                 number(@"stickDeadZone", @"摇杆死区", nil, @"0.08", 0.0, 0.3, 0.01),
             ]),
+            section(@"震动", @"游戏震动：游戏通过手柄震动接口发出的震动，转到手柄的两个马达。触控板震感：关掉键盘模式后手柄不再自己给触控板震感，由插件模拟按下的\"咔嗒\"和滑动时的\"嘀嗒\"。", @[
+                toggle(@"rumble", @"游戏震动", nil, YES),
+                number(@"rumbleStrength", @"游戏震动强度", nil, @"1", 0.0, 2.0, 0.1),
+                toggle(@"padHaptics", @"触控板震感", nil, YES),
+                number(@"padHapticStrength", @"触控板震感强度", nil, @"1", 0.1, 3.0, 0.1),
+                number(@"padTickDistance", @"滑动时\"嘀嗒\"的间距", @"占触控板半宽的比例，越小越密", @"0.1", 0.02, 0.5, 0.01),
+            ]),
             section(@"陀螺仪", @"陀螺仪总是作为体感交给游戏。\"陀螺仪推右摇杆\"只给完全不支持陀螺仪的游戏用；自带陀螺仪瞄准的游戏请保持关闭。", @[
                 choice(@"gyroStick", @"陀螺仪推右摇杆", nil, @"off",
                        @[ @[@"off", @"关闭"], @[@"always", @"始终"], @[@"hold", @"按住下面的键时"], @[@"release", @"松开下面的键时"] ]),

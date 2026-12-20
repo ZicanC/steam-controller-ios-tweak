@@ -5,6 +5,7 @@
 // Reports arrive on a private serial queue and are handed straight to SCCore.
 
 #import <Foundation/Foundation.h>
+#include "SCProtocol.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -17,8 +18,13 @@ void SCBLEStart(void);
 // Any thread.
 void SCBLERequestMaintenance(void);
 
-// Sets rumble strength (0 = off). The link re-sends it while non-zero. Any thread.
+// Sets rumble strength (0 = off): `lowFrequency` is the left (heavy) motor, `highFrequency`
+// the right one, as SDL maps them. The link re-sends it while non-zero. Any thread.
 void SCBLESetRumble(uint16_t lowFrequency, uint16_t highFrequency);
+
+// One trackpad haptic pulse (or `repeat` of them, `offMicros` apart). Dropped when the link
+// is not ready or the controller has no pulse characteristic. Any thread.
+void SCBLEPadPulse(SCPadSide pad, uint16_t onMicros, uint16_t offMicros, uint16_t repeat);
 
 // One-line link summary for the periodic log line. Any thread.
 NSString *SCBLEStatusLine(void);

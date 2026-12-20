@@ -208,3 +208,11 @@ void SCBuildRumble(uint16_t lowFrequency, uint16_t highFrequency, uint8_t out[SC
     wr16(out + 3, lowFrequency);
     wr16(out + 6, highFrequency);
 }
+
+void SCBuildPadPulse(SCPadSide pad, uint16_t onMicros, uint16_t offMicros, uint16_t repeat, uint8_t out[SC_PULSE_LEN]) {
+    memset(out, 0, SC_PULSE_LEN);
+    out[0] = pad == SCPadBoth ? 2 : (uint8_t)(pad ^ 1);     // 0 = right pad, 1 = left pad on the wire
+    wr16(out + 1, onMicros);
+    wr16(out + 3, offMicros);
+    wr16(out + 5, repeat);
+}

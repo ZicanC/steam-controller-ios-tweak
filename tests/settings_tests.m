@@ -109,7 +109,8 @@ int main(int argc, const char *argv[]) {
         NSString *core = [NSString stringWithContentsOfFile:@"src/SCCore.m" encoding:NSUTF8StringEncoding error:nil];
         NSString *gc = [NSString stringWithContentsOfFile:@"src/SCGameController.m" encoding:NSUTF8StringEncoding error:nil];
         NSString *motion = [NSString stringWithContentsOfFile:@"src/SCMotion.m" encoding:NSUTF8StringEncoding error:nil];
-        NSString *sources = [NSString stringWithFormat:@"%@\n%@\n%@", core, gc, motion];
+        NSString *haptics = [NSString stringWithContentsOfFile:@"src/SCHaptics.m" encoding:NSUTF8StringEncoding error:nil];
+        NSString *sources = [NSString stringWithFormat:@"%@\n%@\n%@\n%@", core, gc, motion, haptics];
         for (SCSettingSection *section in [SCTweakSettings sections]) {
             for (SCSetting *setting in section.settings) {
                 check([sources containsString:[NSString stringWithFormat:@"@\"%@\"", setting.key]],

@@ -149,6 +149,18 @@ static void testFeatures(void) {
 }
 
 static void testRumbleAndBattery(void) {
+    // Trackpad pulse: Linux's steam_haptic_pulse(steam, STEAM_PAD_RIGHT, 0x190, 0, 1, 0)
+    // goes out as 81 00 90 01 00 00 01 00 (report id, side 0 = right on the wire).
+    {
+        uint8_t p[SC_PULSE_LEN];
+        SCBuildPadPulse(SCPadRight, 0x190, 0, 1, p);
+        CHECK(p[0] == 0 && p[1] == 0x90 && p[2] == 0x01 && p[3] == 0 && p[4] == 0 && p[5] == 1 && p[6] == 0);
+        SCBuildPadPulse(SCPadLeft, 0x14D, 0x14D, 0x2D, p);
+        CHECK(p[0] == 1 && p[1] == 0x4D && p[2] == 0x01 && p[3] == 0x4D && p[4] == 0x01 && p[5] == 0x2D && p[6] == 0);
+        SCBuildPadPulse(SCPadBoth, 100, 0, 1, p);
+        CHECK(p[0] == 2);
+    }
+
     uint8_t rumble[SC_RUMBLE_LEN];
     SCBuildRumble(0x1234, 0xABCD, rumble);
     const uint8_t expected[] = { 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0xCD, 0xAB, 0x00 };
@@ -454,6 +466,76 @@ static void testRemap(void) {
     CHECK(SCRemapButtons(SC_BTN_L4, chain, 2) == SC_BTN_R4);
 }
 
+#pragma mark - Trackpad feel and haptic patterns
+
+static void testPadFeel(void) {
+    SCPadFeel f;
+    SCPadFeelReset(&f);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.2, 0.2, true, 0, 0.1) == SCPadFeelNone);     // landing: nothing
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.25, 0.2, true, 0, 0.1) == SCPadFeelNone);    // 0.05 travelled
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.32, 0.2, true, 0, 0.1) == SCPadFeelTick);    // 0.12: a tick
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.33, 0.2, true, 0, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0, 0.1) == SCPadFeelTick);     // a long jump: one tick
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0, 0.1) == SCPadFeelNone);     // ...not a burst
+    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.2, true, 0, 0.1) == SCPadFeelPress);
+    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.2, true, 0, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0, 0.1) == SCPadFeelRelease);
+    // No ticks when not wanted, but clicks always.
+    SCPadFeelReset(&f);
+    SCPadFeelUpdate(&f, true, false, 0.0, 0.5, false, 0, 0.1);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.5, false, 0, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.5, false, 0, 0.1) == SCPadFeelPress);
+    // D-pad: a tick on each new direction, none for staying or leaving.
+    SCPadFeelReset(&f);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.7, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.5, 0.5, false, SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP, 0.1) == SCPadFeelTick);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0.1, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelNone);   // diagonal -> right: nothing new
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.1, 0.1, false, 0, 0.1) == SCPadFeelNone);
+    // Lifting forgets the position: the next touch is a landing again.
+    SCPadFeelReset(&f);
+    SCPadFeelUpdate(&f, true, false, 0.0, 0.5, true, 0, 0.1);
+    SCPadFeelUpdate(&f, false, false, 0, 0, true, 0, 0.1);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, -0.5, true, 0, 0.1) == SCPadFeelNone);
+    // A (0, 0) placeholder on touch-down is not a position.
+    SCPadFeelReset(&f);
+    SCPadFeelUpdate(&f, true, false, 0.0, 0.0, true, 0, 0.1);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.8, 0.0, true, 0, 0.1) == SCPadFeelNone);
+}
+
+static void testHapticPatterns(void) {
+    double i, s, l, r;
+    // One continuous event 0.1..0.6 s at 0.8, and a transient at 1.0 s at 0.5.
+    SCHapticEvent e[] = { { 0.1, 0.5, 0.8, 0.3 }, { 1.0, SC_HAPTIC_TRANSIENT_SECONDS, 0.5, 1.0 } };
+    SCHapticSample(e, 2, NULL, 0, NULL, 0, 0.05, &i, &s);
+    CHECK(i == 0);
+    SCHapticSample(e, 2, NULL, 0, NULL, 0, 0.3, &i, &s);
+    CHECK_NEAR(i, 0.8, 1e-12); CHECK_NEAR(s, 0.3, 1e-12);
+    SCHapticSample(e, 2, NULL, 0, NULL, 0, 0.7, &i, &s);
+    CHECK(i == 0);
+    SCHapticSample(e, 2, NULL, 0, NULL, 0, 1.03, &i, &s);
+    CHECK_NEAR(i, 0.5, 1e-12); CHECK_NEAR(s, 1.0, 1e-12);
+    CHECK_NEAR(SCHapticPatternDuration(e, 2), 1.0 + SC_HAPTIC_TRANSIENT_SECONDS, 1e-12);
+    // An intensity control curve fading 1 -> 0 over 0.2..0.4 s, and a sharpness shift.
+    SCHapticPoint fade[] = { { 0.2, 1.0 }, { 0.4, 0.0 } };
+    SCHapticPoint sharper[] = { { 0.0, 0.5 } };
+    SCHapticSample(e, 2, fade, 2, sharper, 1, 0.3, &i, &s);
+    CHECK_NEAR(i, 0.4, 1e-12); CHECK_NEAR(s, 0.8, 1e-12);
+    SCHapticSample(e, 2, fade, 2, NULL, 0, 0.5, &i, &s);
+    CHECK(i == 0);                                          // after the curve's last point it stays at 0
+    SCHapticSample(e, 2, fade, 2, NULL, 0, 0.15, &i, &s);
+    CHECK_NEAR(i, 0.8, 1e-12);                              // before its first point: the default, 1
+    // Overlapping events: the stronger one.
+    SCHapticEvent both[] = { { 0, 1, 0.3, 0 }, { 0.5, 1, 0.9, 1 } };
+    SCHapticSample(both, 2, NULL, 0, NULL, 0, 0.7, &i, &s);
+    CHECK_NEAR(i, 0.9, 1e-12); CHECK_NEAR(s, 1.0, 1e-12);
+    // Motors: dull goes left, sharp goes right, full strength stays within 1.
+    SCHapticMotors(1.0, 0.0, &l, &r); CHECK_NEAR(l, 1.0, 1e-12); CHECK_NEAR(r, 0.5, 1e-12);
+    SCHapticMotors(1.0, 1.0, &l, &r); CHECK_NEAR(l, 0.5, 1e-12); CHECK_NEAR(r, 1.0, 1e-12);
+    SCHapticMotors(0.0, 0.5, &l, &r); CHECK(l == 0 && r == 0);
+    SCHapticMotors(2.0, -1.0, &l, &r); CHECK(l <= 1.0 && r <= 1.0);
+}
+
 #pragma mark - Gyro bias
 
 // What a hand cannot be told apart from: a slow, perfectly steady turn.
@@ -679,6 +761,8 @@ int main(void) {
     testPadSwipe();
     testPadOther();
     testRemap();
+    testPadFeel();
+    testHapticPatterns();
     testGyroBiasSteadyTurn();
     testGyroStick();
     printf("%d checks, %d failed\n", gChecks, gFailures);

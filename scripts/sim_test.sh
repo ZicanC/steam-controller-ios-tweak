@@ -86,6 +86,8 @@ run() {
                          export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN=back ;;
             # The same mapping, built into a copy of the tweak by the test app.
             made)        export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN=back ;;
+            # The app rumbles the fake controller like a game does.
+            rumble)      export SIMCTL_CHILD_SCTEST_RUMBLE=1 SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN=idle ;;
             *)           export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern" ;;
           esac
           xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
@@ -103,6 +105,24 @@ run() {
         sleep "$SETTLE_SECONDS"
     fi
     python3 scripts/check_status.py "$pattern" "$STATUS" || return 1
+    if [ "$pattern" = pads ]; then
+        local log="${dylib%/*}/SCTweak.log"
+        if grep -q "core: trackpad haptic: left pad, tick" "$log" && grep -q "core: trackpad haptic: right pad, tick" "$log"; then
+            echo "  ok    trackpad haptics: a tick for the left d-pad direction and for the right pad's slide"
+        else
+            echo "  FAIL  the tweak's log shows no trackpad haptic ticks ($log)"; return 1
+        fi
+    fi
+    if [ "$pattern" = rumble ]; then
+        local log="${dylib%/*}/SCTweak.log"
+        # Dull (sharpness 0) at 0.8: left 0.80, right 0.40; then sharp (1): left 0.40, right 0.80.
+        if grep -q "haptics: rumble left 0.80 right 0.40" "$log" && grep -q "haptics: rumble left 0.40 right 0.80" "$log" &&
+           grep -q "haptics: rumble left 0.00 right 0.00" "$log"; then
+            echo "  ok    the rumble reached the motors: dull, then sharp, then off"
+        else
+            echo "  FAIL  the tweak's log does not show the expected rumble ($log)"; return 1
+        fi
+    fi
     if [ "$pattern" = made ]; then
         local log="${dylib%/*}/SCTweak.log"
         if grep -q "built into this dylib" "$log" && grep -q "mapL4 = a" "$log"; then
@@ -114,7 +134,7 @@ run() {
 }
 
 PATTERNS=("$@")
-[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall gyrostick-yaw gyrostick-pitch pads back backmap made)
+[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall gyrostick-yaw gyrostick-pitch pads back backmap made rumble)
 
 failed=0
 for pattern in "${PATTERNS[@]}"; do

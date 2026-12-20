@@ -17,6 +17,7 @@
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <CoreMotion/CoreMotion.h>
+#import <CoreHaptics/CoreHaptics.h>
 
 #import "SCSettingsViewController.h"
 #import "SCTweakSettings.h"
@@ -77,6 +78,8 @@
     CMRotationRate _lastGyroPush, _lastDMPush;
 
     CGPoint _gyroAim;
+    CHHapticEngine *_rumbleEngine;
+    NSUInteger _rumbleTests;
     CFTimeInterval _lastFrame, _lastStatusWrite, _lastTextUpdate;
     NSUInteger _frames;
 }
@@ -102,6 +105,16 @@
     filled.title = @"按键映射 / 生成插件";
     filled.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
     filled.imagePadding = 6;
+    UIButtonConfiguration *tinted = [UIButtonConfiguration tintedButtonConfiguration];
+    tinted.title = @"震动测试";
+    tinted.image = [UIImage systemImageNamed:@"waveform"];
+    tinted.imagePadding = 6;
+    UIButton *rumble = [UIButton buttonWithConfiguration:tinted primaryAction:nil];
+    [rumble addTarget:self action:@selector(testRumble) forControlEvents:UIControlEventTouchUpInside];
+    rumble.accessibilityIdentifier = @"testRumble";
+    rumble.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:rumble];
+
     UIButton *settings = [UIButton buttonWithConfiguration:filled primaryAction:nil];
     [settings addTarget:self action:@selector(showSettings) forControlEvents:UIControlEventTouchUpInside];
     settings.accessibilityIdentifier = @"showSettings";
@@ -128,6 +141,8 @@
         [reset.topAnchor constraintEqualToAnchor:_aim.topAnchor],
         [settings.leadingAnchor constraintEqualToAnchor:reset.leadingAnchor],
         [settings.topAnchor constraintEqualToAnchor:reset.bottomAnchor constant:12],
+        [rumble.leadingAnchor constraintEqualToAnchor:reset.leadingAnchor],
+        [rumble.topAnchor constraintEqualToAnchor:settings.bottomAnchor constant:12],
         [_scroll.topAnchor constraintEqualToAnchor:_aim.bottomAnchor constant:8],
         [_scroll.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
         [_scroll.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12],
@@ -153,11 +168,47 @@
 
     [self startMotion];
 
+    // For the simulator tests: SCTEST_RUMBLE=1 plays the rumble test 2.5 s after launch,
+    // when the fake controller is there.
+    if (getenv("SCTEST_RUMBLE")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self testRumble]; });
+    }
+
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(frame:)];
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
 - (void)recenter { _gyroAim = CGPointZero; }
+
+// Rumbles the current controller the way games do: GCDeviceHaptics -> CoreHaptics engine ->
+// pattern player. 0.4 s of a dull rumble, a pause, then 0.4 s of a sharp one.
+- (void)testRumble {
+    GCController *c = [GCController current] ?: [GCController controllers].firstObject;
+    GCDeviceHaptics *haptics = c.haptics;
+    if (!haptics) { [self event:[NSString stringWithFormat:@"rumble: %@ has no haptics", c.vendorName ?: @"no controller"]]; return; }
+    _rumbleEngine = [haptics createEngineWithLocality:GCHapticsLocalityDefault];
+    NSError *error = nil;
+    if (!_rumbleEngine || ![_rumbleEngine startAndReturnError:&error]) {
+        [self event:[NSString stringWithFormat:@"rumble: no engine (%@)", error.localizedDescription]];
+        return;
+    }
+    NSArray *events = @[
+        [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[
+            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:0.8],
+            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.0]] relativeTime:0 duration:0.4],
+        [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[
+            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:0.8],
+            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:1.0]] relativeTime:0.7 duration:0.4],
+    ];
+    CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
+    id<CHHapticPatternPlayer> player = pattern ? [_rumbleEngine createPlayerWithPattern:pattern error:&error] : nil;
+    if (![player startAtTime:CHHapticTimeImmediate error:&error]) {
+        [self event:[NSString stringWithFormat:@"rumble: could not play (%@)", error.localizedDescription]];
+        return;
+    }
+    _rumbleTests++;
+    [self event:[NSString stringWithFormat:@"rumble: playing on %@", c.vendorName]];
+}
 
 - (void)showSettings {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[SCSettingsViewController new]];
@@ -372,6 +423,8 @@ static NSString *Btn(GCControllerButtonInput *b) {
     d[@"productCategory"] = c.productCategory ?: [NSNull null];
     d[@"hasExtendedGamepad"] = @(pad != nil);
     d[@"hasGCMotion"] = @(c.motion != nil);
+    d[@"hasHaptics"] = @(c.haptics != nil);
+    d[@"rumbleTests"] = @(_rumbleTests);
     d[@"connectNotes"] = @(_connectNotes);
     d[@"disconnectNotes"] = @(_disconnectNotes);
     d[@"currentNotes"] = @(_currentNotes);

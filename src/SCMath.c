@@ -383,6 +383,91 @@ uint32_t SCPadDpad(bool touching, double x, double y, double threshold) {
 
 float SCStronger(float a, float b) { return fabsf(b) > fabsf(a) ? b : a; }
 
+#pragma mark - Trackpad feel
+
+void SCPadFeelReset(SCPadFeel *state) { memset(state, 0, sizeof(*state)); }
+
+SCPadFeelEvent SCPadFeelUpdate(SCPadFeel *state, bool touching, bool clicked, double x, double y,
+                               bool ticks, uint32_t dpad, double tickDistance) {
+    SCPadFeelEvent event = SCPadFeelNone;
+    // A click is what the thumb feels most: it wins over a tick in the same report.
+    if (clicked != state->clicked) {
+        event = clicked ? SCPadFeelPress : SCPadFeelRelease;
+        state->clicked = clicked;
+    }
+    if (!touching || !isfinite(x) || !isfinite(y)) {
+        state->touching = false;
+        state->hasPosition = false;
+        state->travelled = 0;
+        state->dpad = 0;
+        return event;
+    }
+    // A tick when a direction is newly pressed, as Steam ties the d-pad's haptic to each
+    // direction's press: moving into a diagonal ticks, leaving one (up-right to right) does not.
+    if ((dpad & ~state->dpad) && event == SCPadFeelNone) event = SCPadFeelTick;
+    state->dpad = dpad;
+    // (0, 0) on a touch-down is the placeholder some reports carry (see SCPadSwipeUpdate).
+    bool placeholder = !state->hasPosition && x == 0.0 && y == 0.0;
+    if (state->hasPosition && ticks && tickDistance > 0) {
+        double dx = x - state->lastX, dy = y - state->lastY;
+        state->travelled += sqrt(dx * dx + dy * dy);
+        if (state->travelled >= tickDistance) {
+            if (event == SCPadFeelNone) event = SCPadFeelTick;
+            // One tick per report at most; a fast swipe does not queue a burst.
+            state->travelled = fmod(state->travelled, tickDistance);
+        }
+    }
+    if (!placeholder) {
+        state->lastX = x; state->lastY = y;
+        state->hasPosition = true;
+    }
+    state->touching = true;
+    return event;
+}
+
+#pragma mark - Haptic patterns
+
+static double controlAt(const SCHapticPoint *points, int count, double t, double fallback) {
+    if (count <= 0 || t < points[0].time) return fallback;
+    for (int i = 1; i < count; i++) {
+        if (t < points[i].time) {
+            double span = points[i].time - points[i - 1].time;
+            double f = span > 0 ? (t - points[i - 1].time) / span : 1.0;
+            return points[i - 1].value + (points[i].value - points[i - 1].value) * f;
+        }
+    }
+    return points[count - 1].value;
+}
+
+void SCHapticSample(const SCHapticEvent *events, int eventCount,
+                    const SCHapticPoint *intensityControl, int intensityCount,
+                    const SCHapticPoint *sharpnessControl, int sharpnessCount,
+                    double t, double *intensity, double *sharpness) {
+    double best = 0, bestSharpness = 0;
+    for (int i = 0; i < eventCount; i++) {
+        const SCHapticEvent *e = &events[i];
+        if (t < e->time || t >= e->time + e->duration) continue;
+        if (e->intensity > best) { best = e->intensity; bestSharpness = e->sharpness; }
+    }
+    double scale = clampd(controlAt(intensityControl, intensityCount, t, 1.0), 0.0, 1.0);
+    double shift = controlAt(sharpnessControl, sharpnessCount, t, 0.0);
+    *intensity = clampd(best * scale, 0.0, 1.0);
+    *sharpness = clampd(bestSharpness + shift, 0.0, 1.0);
+}
+
+double SCHapticPatternDuration(const SCHapticEvent *events, int eventCount) {
+    double end = 0;
+    for (int i = 0; i < eventCount; i++) end = fmax(end, events[i].time + events[i].duration);
+    return end;
+}
+
+void SCHapticMotors(double intensity, double sharpness, double *left, double *right) {
+    intensity = clampd(intensity, 0.0, 1.0);
+    sharpness = clampd(sharpness, 0.0, 1.0);
+    *left  = intensity * (1.0 - 0.5 * sharpness);
+    *right = intensity * (0.5 + 0.5 * sharpness);
+}
+
 #pragma mark - Button remapping
 
 uint32_t SCRemapButtons(uint32_t buttons, const SCButtonRemap *remaps, int count) {

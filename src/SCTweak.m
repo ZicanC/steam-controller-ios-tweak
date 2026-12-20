@@ -19,6 +19,7 @@
 #import "SCGameController.h"
 #import "SCLog.h"
 #import "SCMotion.h"
+#import "SCHaptics.h"
 #import "SCSynthetic.h"
 
 #define SC_VERSION "0.1.0"
@@ -292,7 +293,8 @@ static void startAfterLaunch(NSString *reason) {
     dispatch_source_set_event_handler(gStatusTimer, ^{
         ticks++;
         if (ticks > 20 && ticks % 10 != 0) return;   // every 3 s for a minute, then every 30 s
-        SCLog(@"status | %@ | %@ | %@ | %@", SCBLEStatusLine(), SCCoreStatusLine(), SCGCStatusLine(), SCCMStatusLine());
+        SCLog(@"status | %@ | %@ | %@ | %@ | %@", SCBLEStatusLine(), SCCoreStatusLine(), SCGCStatusLine(), SCCMStatusLine(),
+              SCHapticsStatusLine());
     });
     dispatch_resume(gStatusTimer);
 }
@@ -393,6 +395,8 @@ static void SCTweakInit(void) {
         SCGCInstallHooks();
         SCLog(@"init: CoreMotion hooks");
         SCCMInstallHooks();
+        SCLog(@"init: rumble");
+        SCHapticsInit();
 
         // If the app is already up (the dylib was loaded late) there will be no launch
         // notification to wait for.

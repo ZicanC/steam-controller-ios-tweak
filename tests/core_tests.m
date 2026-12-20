@@ -63,6 +63,11 @@ NSInteger SCConfigInteger(NSString *key, NSInteger defaultValue) { return gConfi
 BOOL SCConfigBool(NSString *key, BOOL defaultValue) { return gConfig[key] ? gConfig[key].boolValue : defaultValue; }
 
 void SCBLERequestMaintenance(void) { gMaintenanceRequests++; }
+void SCHapticsStopAll(void) {}
+static NSMutableArray<NSString *> *gPulses;
+void SCBLEPadPulse(SCPadSide pad, uint16_t onMicros, uint16_t offMicros, uint16_t repeat) {
+    [gPulses addObject:[NSString stringWithFormat:@"%@ %u", pad == SCPadLeft ? @"L" : @"R", onMicros]];
+}
 void SCGCSetLinkReady(BOOL ready) { [gEvents addObject:ready ? @"gc ready" : @"gc lost"]; }
 void SCGCFrameAvailable(void) { gFramesAvailable++; }
 void SCCMSetControllerLive(BOOL live) { [gEvents addObject:live ? @"cm live" : @"cm not live"]; }
@@ -180,6 +185,7 @@ static void begin(const char *name, NSDictionary<NSString *, NSString *> *config
     SCCoreSetLinkReady(NO);
     gLog = [NSMutableArray array];
     gEvents = [NSMutableArray array];
+    gPulses = [NSMutableArray array];
     gLogEveryLast = [NSMutableDictionary dictionary];
     gConfig = [config mutableCopy] ?: [NSMutableDictionary dictionary];
     gPushedSamples = gMaintenanceRequests = gFramesAvailable = 0;
@@ -815,6 +821,47 @@ static void testExtraButtons(void) {
     check(logHas(@"mapLPadClick = 'paddle' is not understood") && !(f.buttons & SC_BTN_LPAD_CLICK), @"a pad click has no paddle of its own");
 }
 
+// The trackpads' own haptics, which the firmware only gives in lizard mode.
+static void testPadHaptics(void) {
+    begin("pad haptics", @{});
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.1, 250);
+    // Right pad (a swipe stick by default): ticks while sliding, a click when pressed.
+    s.buttons = SC_BTN_RPAD_TOUCH; s.rpad[0] = -0.5; s.rpad[1] = 0.1;
+    simRun(&s, 0.02, 250);
+    check(gPulses.count == 0, @"a landing thumb is not ticked (%@)", gPulses);
+    for (int i = 0; i < 50; i++) { s.rpad[0] += 0.02; simStep(&s, 0.004); }   // 1.0 of travel
+    NSUInteger ticks = [gPulses filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF == 'R 150'"]].count;
+    check(ticks >= 9 && ticks <= 11, @"sliding 1.0 across the right pad gives about ten ticks of 150 us (%lu: %@)", (unsigned long)ticks, gPulses);
+    [gPulses removeAllObjects];
+    s.buttons |= SC_BTN_RPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    s.buttons &= ~SC_BTN_RPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    check([gPulses isEqualToArray:@[@"R 450", @"R 250"]], @"a click is felt going down and coming up (%@)", gPulses);
+    // Left pad (a d-pad by default): a tick for each new direction.
+    [gPulses removeAllObjects];
+    s.buttons = SC_BTN_LPAD_TOUCH; s.lpad[0] = 0.1; s.lpad[1] = 0.0;
+    simRun(&s, 0.02, 250);
+    s.lpad[0] = 0.7; simRun(&s, 0.02, 250);
+    s.lpad[0] = 0.8; simRun(&s, 0.02, 250);
+    s.lpad[1] = 0.6; simRun(&s, 0.02, 250);
+    check([gPulses isEqualToArray:@[@"L 150", @"L 150"]], @"the left d-pad ticks on right, then on up-right, and not in between (%@)", gPulses);
+
+    begin("pad haptics off", @{ @"padHaptics": @"0" });
+    s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_RPAD_TOUCH | SC_BTN_RPAD_CLICK; s.rpad[0] = -0.5;
+    simRun(&s, 0.05, 250);
+    for (int i = 0; i < 50; i++) { s.rpad[0] += 0.02; simStep(&s, 0.004); }
+    check(gPulses.count == 0, @"padHaptics = 0 sends nothing (%@)", gPulses);
+
+    begin("pad haptics strong", @{ @"padHapticStrength": @"2" });
+    s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_LPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    check([gPulses containsObject:@"L 900"], @"padHapticStrength = 2 doubles the pulse (%@)", gPulses);
+}
+
 // An accelerometer whose scale is off: nothing reads 1 G.
 static void testAccelScaleHint(void) {
     begin("accel-scale", @{ @"gyroAutoCalibrate": @"1" });
@@ -905,6 +952,7 @@ int main(void) {
         testLeftPadDpad();
         testPadModes();
         testExtraButtons();
+        testPadHaptics();
         testAccelScaleHint();
         testBiasLogging();
         testDpadTap();

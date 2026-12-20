@@ -194,6 +194,62 @@ uint32_t SCPadDpad(bool touching, double x, double y, double threshold);
 // Of a stick's own value and a second source, per axis the one further from centre.
 float SCStronger(float a, float b);
 
+#pragma mark - Trackpad feel
+
+// The firmware gives the trackpads their own haptics (a click when pressed, ticks while a
+// thumb slides) only in lizard mode, which the tweak switches off. This decides when to
+// send those pulses instead, from one trackpad's reports.
+typedef enum {
+    SCPadFeelNone,
+    SCPadFeelTick,          // the thumb slid another `tickDistance`, or the d-pad changed direction
+    SCPadFeelPress,         // the pad was clicked down
+    SCPadFeelRelease,       // and let go
+} SCPadFeelEvent;
+
+typedef struct {
+    bool   touching, clicked, hasPosition;
+    double lastX, lastY;
+    double travelled;       // since the last tick
+    uint32_t dpad;          // the d-pad directions last reported for this pad
+} SCPadFeel;
+
+void SCPadFeelReset(SCPadFeel *state);
+
+// One report for one pad. `ticks` is whether movement ticks are wanted (the pad is a stick
+// or a swipe stick); `dpad` the directions this pad presses in d-pad mode (0 otherwise).
+SCPadFeelEvent SCPadFeelUpdate(SCPadFeel *state, bool touching, bool clicked, double x, double y,
+                               bool ticks, uint32_t dpad, double tickDistance);
+
+#pragma mark - Haptic patterns
+
+// What a CoreHaptics pattern asks for, reduced to what two rumble motors can do. Times in
+// seconds from the pattern's start; intensity and sharpness 0..1.
+typedef struct {
+    double time, duration;  // a transient's duration is SC_HAPTIC_TRANSIENT_SECONDS
+    double intensity, sharpness;
+} SCHapticEvent;
+
+#define SC_HAPTIC_TRANSIENT_SECONDS 0.06
+
+typedef struct { double time, value; } SCHapticPoint;
+
+// Intensity and sharpness at `t`: the strongest event playing then, scaled by the intensity
+// control (a step or curve of multipliers, default 1) and shifted by the sharpness control
+// (default 0). `intensityControl` and `sharpnessControl` are sorted by time and may be
+// empty; between points the value is interpolated linearly, before the first point it is
+// the default and after the last point it stays.
+void SCHapticSample(const SCHapticEvent *events, int eventCount,
+                    const SCHapticPoint *intensityControl, int intensityCount,
+                    const SCHapticPoint *sharpnessControl, int sharpnessCount,
+                    double t, double *intensity, double *sharpness);
+
+// When the last event has ended.
+double SCHapticPatternDuration(const SCHapticEvent *events, int eventCount);
+
+// Two motor strengths 0..1 for an intensity and sharpness: the left motor is the heavy
+// one and takes the dull part, the right the sharp part.
+void SCHapticMotors(double intensity, double sharpness, double *left, double *right);
+
 #pragma mark - Button remapping
 
 // One extra control (a back button, a trackpad click) and what it presses instead.
