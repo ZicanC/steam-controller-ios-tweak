@@ -124,8 +124,10 @@ def expect_stall(s):
 def expect_tap(s):
     fake_present(s)
     # A is down for one report (6.7 ms) twice a second; each tap is a press and a release.
-    check(s["pressHandlerCalls"] >= 6 and s["pressHandlerCalls"] % 2 == 0,
-          f"every one-report tap of A was seen as press + release ({s['pressHandlerCalls']} handler calls)")
+    # (An odd count is right when the snapshot was taken while A was down.)
+    calls, down = s["pressHandlerCalls"], bool(s["buttons"]["a"])
+    check(calls >= 6 and (calls % 2 == 1) == down,
+          f"every one-report tap of A was seen as press + release ({calls} handler calls, A {'down' if down else 'up'} at the snapshot)")
 
 
 def expect_noimu(s):

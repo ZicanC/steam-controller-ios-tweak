@@ -56,6 +56,9 @@ static const double kUnitSnap              = 0.05;  // a ratio this close to 1 o
 static const double kUnitDeliveryGap       = 0.001; // an arrival this long after the previous one starts a delivery
 static const double kUnitCheckPatience     = 10.0;  // say so if no verdict after this long
 static const double kImplausibleStepSeconds = 0.25; // a device step this long is a jump of the counter
+static const double kImplausibleLeadSeconds = 0.06; // ... and so is one this much longer than the wait for the report
+static const int    kFreezeReports         = 8;     // this many reports in a row repeating the timestamp, over more than kIdleAfterSeconds, is a freeze
+static const int    kUnitOtherWindows      = 4;     // agreeing windows needed to adopt another unit than the documented one
 static const double kNoRotationRepeatSeconds = 0.1; // how often "not rotating" is repeated while the IMU is silent
 static const double kIdleAfterSeconds      = 0.05;  // IMU samples this late count as missing
 static const double kAccelScaleHintSeconds = 2.0;
@@ -83,8 +86,8 @@ static uint64_t gImuFreshCount;         // real samples only, for the rate in th
 // Device-clock calibration. The IMU timestamp unit is documented as 1 us (layout A) and
 // 32 us (layout B) but was never confirmed on hardware, so the first seconds of data are
 // compared with the host clock and the measured ratio is used from then on.
-static BOOL   gUnitChecked;         // a verdict was reached for this link and layout
-static BOOL   gUseDeviceClock;      // ... and it was "the device clock can be used"
+static BOOL   gUnitChecked;         // the documented unit was confirmed for this link and layout: measuring is over
+static BOOL   gUseDeviceClock;      // device-clock steps are in use (confirmed, or another unit adopted for now)
 static double gUnitCheckStartHostTime;      // when measuring began, for the patience line
 static double gUnitWindowStartHost;         // arrival time of the sample the current window starts at (0 = none yet)
 static double gUnitWindowDeviceSeconds;     // device clock elapsed since then, in documented units
@@ -92,7 +95,12 @@ static int    gUnitWindowSamples;
 static double gUnitPreviousRatio;           // result of the window before (0 = none)
 static int    gUnitWindowsMeasured;
 static BOOL   gUnitOddLogged;               // "does not behave like a clock" was said for this link
+static int    gUnitAgreeStreak;             // consecutive windows that agreed with the one before
+static double gUnitLastRatio;               // the last window's result, kept across restarts, for the log
+static int    gUnitInterruptions;
 static double gFrozenSince;                 // arrival time of the first report that repeated the timestamp (0 = none)
+static double gFrozenLast;                  // ... and of the latest one
+static int    gFrozenReports;               // how many in a row
 static BOOL   gUnitCheckPatienceLogged;
 static double gDeviceClockScale = 1.0;
 
@@ -106,6 +114,15 @@ static BOOL   gAccelScaleHintLogged, gAccelZeroLogged;
 static int    gBiasLearnCountLogged, gBiasRejectedLogged;
 static SCVec3 gBiasLogged;
 static _Atomic int gReportsLoggedThisLink;
+static _Atomic int gLinkEventLines;
+
+// Stalls, returns and IMU restarts: each one matters when reading a log, so the first
+// thirty of a link are written as they happen and only then at most one per kind every
+// ten seconds.
+#define LOG_LINK_EVENT(key, ...) do { \
+        if (atomic_fetch_add(&gLinkEventLines, 1) < 30) SCLog(__VA_ARGS__); \
+        else SCLogEvery(key, 10.0, __VA_ARGS__); \
+    } while (0)
 
 static SCGyroBias  gBias;
 static SCFusion    gGCFusion, gCMFusion;
@@ -292,6 +309,8 @@ static void restartUnitWindows(void) {
     gUnitWindowDeviceSeconds = 0;
     gUnitWindowSamples = 0;
     gUnitPreviousRatio = 0;
+    gUnitAgreeStreak = 0;
+    gUnitInterruptions++;
 }
 
 static void resetUnitCheck(void) {
@@ -299,43 +318,50 @@ static void resetUnitCheck(void) {
     gUseDeviceClock = NO;
     gUnitCheckStartHostTime = 0;
     gUnitWindowsMeasured = 0;
+    gUnitLastRatio = 0;
     gUnitOddLogged = NO;
     gUnitCheckPatienceLogged = NO;
     gDeviceClockScale = 1.0;
     restartUnitWindows();
+    gUnitInterruptions = 0;
 }
 
-// Two consecutive windows agreed on `ratio` (device clock elapsed, in documented units,
-// over host clock elapsed): decide whether the device clock can be used for integration
-// steps and in which unit it counts.
-static void concludeUnitCheck(SCReportKind kind, double ratio) {
-    gUnitChecked = YES;
+// `agreeing` consecutive windows (two or more) read `ratio` (device clock elapsed, in
+// documented units, over host clock elapsed). Decides whether the device clock can be used
+// for integration steps and in which unit it counts.
+//
+// The documented unit is believed on two windows and is final. Anything else needs four,
+// and stays open to revision: a backlog that drains at a steady multiple of real time
+// looks exactly like another unit for as long as it lasts, and it cannot last.
+static void concludeUnitCheck(SCReportKind kind, double ratio, int agreeing) {
     if (fabs(ratio - 1.0) <= kUnitSnap) {
+        BOOL revised = gUseDeviceClock && gDeviceClockScale != 1.0;
+        gUnitChecked = YES;
         gUseDeviceClock = YES;
         gDeviceClockScale = 1.0;
-        SCLog(@"core: IMU timestamp unit confirmed for report 0x%02x (device/host clock ratio %.3f, measured over %d windows of %.0f s)",
-              (unsigned)kind, ratio, gUnitWindowsMeasured, kUnitWindowSeconds);
+        SCLog(@"core: IMU timestamp unit confirmed for report 0x%02x (device/host clock ratio %.3f, measured over %d windows of %.0f s)%@",
+              (unsigned)kind, ratio, gUnitWindowsMeasured, kUnitWindowSeconds,
+              revised ? @"; the different unit reported earlier was a passing state of the link" : @"");
         return;
     }
+    if (agreeing < kUnitOtherWindows) return;
+
     // A different unit shows up as a clean power of two. Anything else that is steady is a
     // counter that is not a clock, and is not used.
     for (int exponent = -6; exponent <= 6; exponent++) {
         double candidate = ldexp(1.0, exponent);
-        if (exponent != 0 && fabs(ratio / candidate - 1.0) <= kUnitSnap) {
-            gUseDeviceClock = YES;
-            gDeviceClockScale = 1.0 / candidate;
-            SCLog(@"core: IMU timestamp of report 0x%02x counts in a different unit than documented: device/host clock "
-                  @"ratio %.4f (measured over %d windows of %.0f s), i.e. one tick is %g times the documented one. Steps "
-                  @"are scaled accordingly. Nothing needs changing, but please report this line.",
-                  (unsigned)kind, ratio, gUnitWindowsMeasured, kUnitWindowSeconds, gDeviceClockScale);
-            return;
-        }
+        if (exponent == 0 || fabs(ratio / candidate - 1.0) > kUnitSnap) continue;
+        double scale = 1.0 / candidate;
+        if (gUseDeviceClock && gDeviceClockScale == scale) return;      // known already
+        gUseDeviceClock = YES;
+        gDeviceClockScale = scale;
+        SCLog(@"core: IMU timestamp of report 0x%02x counts in a different unit than documented: device/host clock "
+              @"ratio %.4f in %d consecutive windows of %.0f s, i.e. one tick is %g times the documented one. Steps "
+              @"are scaled accordingly and the check goes on. Nothing needs changing, but please report this line.",
+              (unsigned)kind, ratio, agreeing, kUnitWindowSeconds, scale);
+        return;
     }
-    // Not final: arrival times stay in use and the measuring goes on, in case this was a
-    // passing state of the link or of the controller.
-    gUnitChecked = NO;
     gUseDeviceClock = NO;
-    gUnitPreviousRatio = 0;
     if (!gUnitOddLogged) {
         gUnitOddLogged = YES;
         SCLog(@"core: IMU timestamp of report 0x%02x does not behave like a clock: it steadily advances %.4f s (in "
@@ -355,8 +381,8 @@ static void concludeUnitCheck(SCReportKind kind, double ratio) {
 // leaving out one side of a hold-up is exactly what skews the result. Instead whole
 // windows are measured from end to end (the device clock's total against ours), windows
 // start and end at the first report of a delivery so that the two ends are comparable,
-// and a verdict needs two consecutive windows that agree. A window that contains a
-// hold-up or its catch-up simply disagrees with its neighbours and is ignored.
+// and a verdict needs consecutive windows that agree. A window that contains a hold-up
+// or its catch-up simply disagrees with its neighbours and is ignored.
 static void measureUnit(const SCRawState *state, double hostTime, double hostStep, double deviceStep) {
     if (gUnitCheckStartHostTime == 0) gUnitCheckStartHostTime = hostTime;
     BOOL startsDelivery = hostStep > kUnitDeliveryGap;
@@ -371,22 +397,29 @@ static void measureUnit(const SCRawState *state, double hostTime, double hostSte
             double ratio = gUnitWindowDeviceSeconds / hostElapsed;
             double previous = gUnitPreviousRatio;
             gUnitWindowsMeasured++;
+            gUnitLastRatio = ratio;
             // The next window starts where this one ends.
             gUnitWindowStartHost = hostTime;
             gUnitWindowDeviceSeconds = 0;
             gUnitWindowSamples = 0;
             gUnitPreviousRatio = ratio;
             if (ratio > 0 && previous > 0 && fabs(ratio / previous - 1.0) <= kUnitWindowsAgree) {
-                concludeUnitCheck(state->kind, (ratio + previous) / 2.0);
-                return;
+                gUnitAgreeStreak++;
+                concludeUnitCheck(state->kind, (ratio + previous) / 2.0, gUnitAgreeStreak + 1);
+                if (gUnitChecked) return;
+            } else {
+                gUnitAgreeStreak = 0;
             }
         }
     }
-    if (!gUnitCheckPatienceLogged && hostTime - gUnitCheckStartHostTime > kUnitCheckPatience) {
+    if (!gUnitCheckPatienceLogged && !gUseDeviceClock && hostTime - gUnitCheckStartHostTime > kUnitCheckPatience) {
         gUnitCheckPatienceLogged = YES;
-        SCLog(@"core: the IMU timestamp unit could not be settled in %.0f s (%d windows measured, the last one read ratio "
-              @"%.3f); arrival times are used for motion meanwhile, and the check goes on",
-              kUnitCheckPatience, gUnitWindowsMeasured, gUnitPreviousRatio);
+        NSString *last = gUnitWindowsMeasured > 0
+            ? [NSString stringWithFormat:@"%d windows measured, the last one read ratio %.3f", gUnitWindowsMeasured, gUnitLastRatio]
+            : @"no window could be completed";
+        SCLog(@"core: the IMU timestamp unit could not be settled in %.0f s (%@; the measurement was interrupted %d times "
+              @"by a pause of the IMU or of delivery); arrival times are used for motion meanwhile, and the check goes on",
+              kUnitCheckPatience, last, gUnitInterruptions);
     }
 }
 
@@ -413,17 +446,27 @@ static double stepSeconds(const SCRawState *state, double hostTime, BOOL wasLive
     BOOL counterJumped = deviceStep > 30.0;
     // Reports kept arriving with the same timestamp for a while before this one: the IMU,
     // and perhaps its clock, stood still. Whatever the counter did meanwhile is not time.
-    BOOL afterFreeze = gFrozenSince > 0 && hostTime - gFrozenSince > kIdleAfterSeconds;
+    // (Measured between the first and the last repeating report, not up to this one, and
+    // only for a real run of them: when reports outpace the IMU, the few repeats around a
+    // delivery gap or a lost delivery are not a freeze.)
+    BOOL afterFreeze = gFrozenReports >= kFreezeReports && gFrozenLast - gFrozenSince > kIdleAfterSeconds;
+    // Nothing arrived for a long time. What follows is either a backlog or a fresh start,
+    // and a window that straddles the gap can pair up with the next one to agree on half
+    // or double the truth.
+    BOOL afterGap = hostStep > kImuDeadAfterSeconds;
     if (!gUnitChecked) {
-        if (counterJumped || afterFreeze) restartUnitWindows();
+        if (counterJumped || afterFreeze || afterGap) restartUnitWindows();
         else measureUnit(state, hostTime, hostStep, deviceStep);
     }
 
-    if (gUnitChecked && gUseDeviceClock) {
+    if (gUseDeviceClock) {
         double step = deviceStep * gDeviceClockScale;
-        // Longer than this is a jump of the counter, not a tick; the arrival time is the
-        // better guess for that one sample.
-        if (counterJumped || step >= kImplausibleStepSeconds) return fmin(hostStep, kMaxStepSeconds);
+        // A step that long, or much longer than the time since the previous report without
+        // a delivery gap to explain it, is a jump of the counter and not a tick; the
+        // arrival time is the better guess for that one sample.
+        if (counterJumped || step >= kImplausibleStepSeconds || step > hostStep + kImplausibleLeadSeconds) {
+            return fmin(hostStep, kMaxStepSeconds);
+        }
         return fmin(fmax(step, kMinStepSeconds), kMaxStepSeconds);
     }
     // Arrival times: several reports delivered together have steps of nearly zero, and a
@@ -474,7 +517,8 @@ static void processImu(const SCRawState *state, double hostTime, BOOL wasLive) {
     // The accelerometer scale is taken from another Valve device, not from this one's data
     // sheet. If it is wrong nothing reads 1 G, the zero offset is never learned and gravity
     // is never corrected, so say what to set.
-    if (accelMagnitude > 0.05 && (accelMagnitude < 0.7 || accelMagnitude > 1.3)) {
+    // (The limits are the zero-offset learner's: outside them it never learns.)
+    if (accelMagnitude > 0.05 && fabs(accelMagnitude - 1.0) > 0.15) {
         gAccelOffScaleSeconds += dt;
         if (!gAccelScaleHintLogged && gAccelOffScaleSeconds > kAccelScaleHintSeconds) {
             gAccelScaleHintLogged = YES;
@@ -483,7 +527,7 @@ static void processImu(const SCRawState *state, double hostTime, BOOL wasLive) {
                   @"please report this line.",
                   accelMagnitude, kAccelScaleHintSeconds, gSettings.accelScale / accelMagnitude, gSettings.accelScale);
         }
-    } else if (accelMagnitude >= 0.7) {
+    } else if (accelMagnitude > 0.05) {
         gAccelOffScaleSeconds = 0;
     } else {
         gAccelZeroSeconds += dt;
@@ -635,6 +679,7 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     if (gHasImuTimestamp && state.kind != gImuKind) {
         gHasImuTimestamp = NO;
         gFrozenSince = 0;
+        gFrozenReports = 0;
         resetUnitCheck();
     }
     gImuKind = state.kind;
@@ -648,11 +693,16 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
         liveHostStep = hostTime - gLastFreshImuHostTime;
         processImu(&state, hostTime, gImuLive);
         gFrozenSince = 0;
+        gFrozenReports = 0;
         sample = gMotion;
         if (!gImuLive) { gImuLive = YES; becameLive = YES; }
     } else {
         freshImu = NO;
-        if (gHasImuTimestamp && gFrozenSince == 0) gFrozenSince = hostTime;
+        if (gHasImuTimestamp) {
+            if (gFrozenSince == 0) gFrozenSince = hostTime;
+            gFrozenLast = hostTime;
+            gFrozenReports++;
+        }
         // No new IMU data in this report. A report or two without a new sample is normal
         // when reports outpace the IMU, and the next sample's step covers that time. Only
         // when samples are really missing is the time counted as "no rotation", so that
@@ -684,13 +734,13 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     gLastReportHostTime = hostTime;
     os_unfair_lock_unlock(&gLock);
 
-    // (Throttled: a controller that only reports when something is touched would otherwise
-    // write these lines at the rate the player presses buttons.)
-    if (resumed) SCLogEvery(@"core.resumed", 2.0, @"core: reports are arriving again after %.1f s of silence", silentFor);
+    // (Throttled after the first few: a controller that only reports when something is
+    // touched would otherwise write these lines at the rate the player presses buttons.)
+    if (resumed) LOG_LINK_EVENT(@"core.resumed", @"core: reports are arriving again after %.1f s of silence", silentFor);
     if (becameLive) {
         // The numbers show what the timestamp field held before the IMU was switched on
         // (zero, a frozen value, or already running), which nobody has seen on hardware.
-        SCLogEvery(@"core.live", 2.0, @"core: IMU is live (timestamp advancing): report 0x%02x, timestamp %u -> %u, %.3f s "
+        LOG_LINK_EVENT(@"core.live", @"core: IMU is live (timestamp advancing): report 0x%02x, timestamp %u -> %u, %.3f s "
                    @"after the previous change; this report: %@", (unsigned)kind, previousTimestamp, state.imuTimestamp,
                    liveHostStep, SCHexString(bytes, length));
         SCCMSetControllerLive(YES);
@@ -754,7 +804,7 @@ void SCCoreNoteSilence(double hostTime) {
     if (repeat) SCCMSampleAvailable(&sample);
     if (!stalled) return;
 
-    SCLogEvery(@"core.silent", 2.0, @"core: no report for %.1f s although the link is up; the gyro is taken off the stick "
+    LOG_LINK_EVENT(@"core.silent", @"core: no report for %.1f s although the link is up; the gyro is taken off the stick "
                @"and motion reads 'not rotating' until reports return (buttons and sticks are left as they were)",
                kSilenceAfterSeconds);
     if (hadMotion) SCCMSampleAvailable(&sample);
@@ -787,10 +837,12 @@ void SCCoreSetLinkReady(BOOL ready) {
         gMotion.live = NO;
         gSilent = NO;
         gFrozenSince = 0;
+        gFrozenReports = 0;
         // The next controller (or the same one after a firmware change) may count time
         // differently, and its first reports are worth seeing in full again.
         resetUnitCheck();
         atomic_store(&gReportsLoggedThisLink, 0);
+        atomic_store(&gLinkEventLines, 0);
         SCFusionReset(&gGCFusion);
         SCFusionReset(&gCMFusion);
         SCGyroStickReset(&gGyroStick);

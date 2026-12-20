@@ -221,17 +221,23 @@ SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, SCVec3 accel, double dt) {
             bool tooLarge = fabs(mean.x) >= kMaxPlausibleBiasDps || fabs(mean.y) >= kMaxPlausibleBiasDps ||
                             fabs(mean.z) >= kMaxPlausibleBiasDps;
             // How much proof a window needs depends on what it claims. A small first value,
-            // a small change, or a move back towards zero is what drift looks like. A large
-            // first value or a jump away from the known one is what a slow steady turn
-            // looks like, and is believed only if the next window says the same.
-            bool plausible = state->hasBias
-                ? (distance(mean, state->bias) < kBiasAgreeDps || SCVec3Length(mean) < SCVec3Length(state->bias))
-                : SCVec3Length(mean) < kBiasAgreeDps;
+            // a small change, or a return to the value that was in force before the last
+            // jump is what drift and correction look like. A large first value or a jump
+            // away from the known one is what a slow steady turn looks like, and is
+            // believed only if the next window says the same.
+            bool nearCurrent = state->hasBias && distance(mean, state->bias) < kBiasAgreeDps;
+            bool nearPrevious = distance(mean, state->previous) < kBiasAgreeDps;
             if (tooLarge) {
                 state->rejectedCount++;
                 state->lastRejected = mean;
                 state->hasCandidate = false;
-            } else if (plausible || (state->hasCandidate && distance(mean, state->candidate) < kBiasAgreeDps)) {
+            } else if (nearCurrent || nearPrevious) {
+                state->bias = mean;
+                state->hasBias = true;
+                state->hasCandidate = false;
+                state->learnCount++;
+            } else if (state->hasCandidate && distance(mean, state->candidate) < kBiasAgreeDps) {
+                if (state->hasBias) state->previous = state->bias;
                 state->bias = mean;
                 state->hasBias = true;
                 state->hasCandidate = false;

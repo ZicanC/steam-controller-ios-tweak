@@ -233,7 +233,9 @@ static void testOtherUnit(void) {
     begin("unit16", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
     Sim s = simMake(SCReportStateA);
     s.tickMicros = 16.0;
-    simRun(&s, 5.0, 250);
+    simRun(&s, 3.0, 250);
+    check(!logHas(@"different unit"), @"another unit is not adopted on two windows");
+    simRun(&s, 8.0, 250);
     check(logHas(@"different unit"), @"a 16 us tick on layout A is recognised");
     check(!logHas(@"confirmed"), @"and not reported as confirmed");
     double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
@@ -244,7 +246,7 @@ static void testNotAClock(void) {
     begin("notclock", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
     Sim s = simMake(SCReportStateA);
     s.tickMicros = 0.3;         // ratio 3.33: no power of two
-    simRun(&s, 5.0, 250);
+    simRun(&s, 11.0, 250);
     check(logHas(@"does not behave like a clock"), @"an odd ratio is reported, not adopted");
     double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
     check(near(pitched, 90, 2.5), @"arrival times are used instead: 90 degrees read as 90 (got %.1f)", pitched);
@@ -387,6 +389,59 @@ static void testHoldUps(void) {
         double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
         check(near(pitched, 90, 2.5), @"90 degrees read as 90 afterwards (got %.1f)", pitched);
     }
+}
+
+// Two hold-ups in a row, the second about twice the first: two windows that each straddle
+// one of them used to agree on half the true ratio.
+static void testTwoHoldUps(void) {
+    begin("two hold-ups", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.32, 250);
+    simHoldUp(&s, 1.22, 250);
+    simRun(&s, 0.25, 250);
+    simHoldUp(&s, 2.60, 250);
+    simRun(&s, 12.0, 250);
+    check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"no wrong unit and no false alarm");
+    check(logHas(@"timestamp unit confirmed"), @"confirmed in the end");
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
+    check(near(pitched, 90, 2.5), @"90 degrees read as 90 afterwards (got %.1f)", pitched);
+}
+
+// The radio is blocked for 5 s; the controller keeps every report and then sends them at
+// twice the rate it makes them until it has caught up. For those seconds the timestamps
+// advance at exactly twice real time, which looks like another unit.
+static void testSlowDrain(void) {
+    begin("slow drain", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 200);
+    gNow += 5.0;                                    // nothing arrives; 1000 reports pile up
+    int backlog = 1000;
+    while (backlog > 0) {                           // 6 per 15 ms event: 3 old ones gone, 3 new ones made
+        gNow += 0.015;
+        for (int i = 0; i < 6; i++) { s.clockMicros += 5000; simStep(&s, 0.0); }
+        backlog -= 3;
+    }
+    simRun(&s, 12.0, 200);
+    check(logHas(@"timestamp unit confirmed"), @"confirmed once the backlog is gone");
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, 200, NO);
+    check(near(pitched, 90, 2.5), @"90 degrees read as 90 afterwards, whatever was thought meanwhile (got %.1f)", pitched);
+}
+
+// Reports at twice the IMU rate, delivered every 60 ms: every delivery ends on a repeated
+// timestamp, which is not a freeze of the IMU.
+static void testReportsOutpaceImu(void) {
+    begin("outpace", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    int report = 0;
+    for (int delivery = 0; delivery < 120; delivery++) {
+        gNow += 0.060;
+        for (int i = 0; i < 15; i++, report++) {    // 15 reports of 4 ms, the IMU ticks every 8 ms
+            if (report % 2 == 0) s.clockMicros += 8000;
+            simStep(&s, 0.0);
+        }
+    }
+    check(logHas(@"timestamp unit confirmed"), @"confirmed although every delivery ends on a repeated timestamp");
+    check(!logHas(@"could not be settled"), @"and without the 'could not be settled' line");
 }
 
 // A lossy start: deliveries 60 ms apart of which three in ten are missed, so the gaps are
@@ -641,6 +696,9 @@ int main(void) {
         testGravityWithOtherMaps();
         testShortFreezes();
         testHoldUps();
+        testTwoHoldUps();
+        testSlowDrain();
+        testReportsOutpaceImu();
         testLossyLink();
         testSparseDeliveries();
         testImuStops();

@@ -103,6 +103,9 @@ typedef struct {
     // window says the same: a slow steady turn rarely lasts two windows.
     SCVec3 candidate;
     bool   hasCandidate;
+    // The value in force before the last such change (zero before the first). Going back
+    // to it needs one window only: that is how a wrongly learned pan is undone.
+    SCVec3 previous;
     // For the log.
     int    learnCount;      // times `bias` was set or changed
     int    rejectedCount;   // still windows whose mean was too large to be a zero offset
