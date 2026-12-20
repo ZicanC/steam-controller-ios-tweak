@@ -168,12 +168,18 @@ void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, floa
 typedef struct {
     bool   active;          // a touch is being followed
     double cx, cy;          // the stick's centre, in pad units
+    double lastX, lastY;    // the thumb's last position
+    int    lostReports;     // reports since the touch was lost (0 while touching)
 } SCPadSwipe;
 
 void SCPadSwipeReset(SCPadSwipe *state);
 
 // One trackpad report. `x`, `y` in -1..1 (+y up), meaningful only while `touching`.
 // `radius` in the same units (the pad is 2 wide). Outputs -1..1, +y up; 0 when not touching.
+// A touch that disappears for one or two reports and comes back near where it was is the
+// same touch (the sensor can drop a report): the stick reads 0 meanwhile and then carries
+// on from its old centre instead of landing anew. A first touching report at exactly
+// (0, 0) is taken for a placeholder and the next one becomes the landing point.
 void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, double radius,
                       float *outX, float *outY);
 
@@ -181,8 +187,8 @@ void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, doub
 // Positions within `deadZone` of the centre on both axes read 0.
 void SCPadAbsolute(bool touching, double x, double y, double deadZone, float *outX, float *outY);
 
-// A trackpad used as a d-pad: a direction counts once the thumb is more than `threshold`
-// from the centre along it, so diagonals work. Returns SC_BTN_DPAD_* bits.
+// A trackpad used as a d-pad: nothing within `threshold` of the centre, beyond it one of
+// eight 45-degree sectors (four directions, four diagonals). Returns SC_BTN_DPAD_* bits.
 uint32_t SCPadDpad(bool touching, double x, double y, double threshold);
 
 // Of a stick's own value and a second source, per axis the one further from centre.

@@ -315,26 +315,45 @@ void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, floa
 
 static const double kSwipeDeadFraction = 0.1;   // of the radius
 static const double kSwipeFullFraction = 0.8;   // full tilt here; the thumb may still go to the radius
+static const double kSwipeDeadFloor    = 0.03;  // pad units: never smaller than this
 
 void SCPadSwipeReset(SCPadSwipe *state) { memset(state, 0, sizeof(*state)); }
+
+static const int kSwipeLostReportsKept = 2;     // a touch gone for this many reports may still be the same one
 
 void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, double radius,
                       float *outX, float *outY) {
     *outX = 0; *outY = 0;
-    if (!touching || !isfinite(x) || !isfinite(y)) { state->active = false; return; }
     if (!(radius > 1e-6)) radius = 1e-6;
-    if (!state->active) {                       // the thumb just landed: that is the centre
-        state->active = true;
-        state->cx = x; state->cy = y;
+    if (touching && (!isfinite(x) || !isfinite(y))) { SCPadSwipeReset(state); return; }
+    if (!touching) {
+        if (state->active && ++state->lostReports > kSwipeLostReportsKept) SCPadSwipeReset(state);
         return;
     }
+    if (state->active && state->lostReports > 0) {
+        // Back after a short gap: the same touch only if the thumb is still near.
+        double gx = x - state->lastX, gy = y - state->lastY;
+        if (sqrt(gx * gx + gy * gy) > radius) SCPadSwipeReset(state);
+        else state->lostReports = 0;
+    }
+    if (!state->active) {                       // the thumb just landed: that is the centre
+        if (x == 0.0 && y == 0.0) return;       // ...unless this is a placeholder before the first real sample
+        state->active = true;
+        state->cx = x; state->cy = y;
+        state->lastX = x; state->lastY = y;
+        state->lostReports = 0;
+        return;
+    }
+    state->lastX = x; state->lastY = y;
     double dx = x - state->cx, dy = y - state->cy, d = sqrt(dx * dx + dy * dy);
     if (d > radius) {                           // drag the centre along behind the thumb
         state->cx = x - dx * radius / d;
         state->cy = y - dy * radius / d;
         dx = x - state->cx; dy = y - state->cy; d = radius;
     }
-    double dz = radius * kSwipeDeadFraction, full = radius * kSwipeFullFraction;
+    // The dead zone has a floor, so that a small radius does not turn a resting thumb's
+    // jitter into flicks of the stick.
+    double dz = fmax(radius * kSwipeDeadFraction, kSwipeDeadFloor), full = fmax(radius * kSwipeFullFraction, dz * 2);
     if (d <= dz) return;
     double m = fmin((d - dz) / (full - dz), 1.0) / d;
     *outX = (float)clampd(dx * m, -1.0, 1.0);
@@ -351,12 +370,15 @@ void SCPadAbsolute(bool touching, double x, double y, double deadZone, float *ou
 
 uint32_t SCPadDpad(bool touching, double x, double y, double threshold) {
     if (!touching || !isfinite(x) || !isfinite(y)) return 0;
-    uint32_t bits = 0;
-    if (x < -threshold) bits |= SC_BTN_DPAD_LEFT;
-    if (x >  threshold) bits |= SC_BTN_DPAD_RIGHT;
-    if (y < -threshold) bits |= SC_BTN_DPAD_DOWN;
-    if (y >  threshold) bits |= SC_BTN_DPAD_UP;
-    return bits;
+    if (sqrt(x * x + y * y) <= threshold) return 0;
+    // Eight sectors of 45 degrees, as nxnative's touch d-pad does: a direction is pressed
+    // within 22.5 degrees of its axis, a diagonal in between, at any distance from the centre.
+    static const uint32_t sectors[8] = {
+        SC_BTN_DPAD_RIGHT, SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP, SC_BTN_DPAD_UP, SC_BTN_DPAD_UP | SC_BTN_DPAD_LEFT,
+        SC_BTN_DPAD_LEFT, SC_BTN_DPAD_LEFT | SC_BTN_DPAD_DOWN, SC_BTN_DPAD_DOWN, SC_BTN_DPAD_DOWN | SC_BTN_DPAD_RIGHT,
+    };
+    int sector = (int)lround(atan2(y, x) / (M_PI / 4.0));
+    return sectors[((sector % 8) + 8) % 8];
 }
 
 float SCStronger(float a, float b) { return fabsf(b) > fabsf(a) ? b : a; }

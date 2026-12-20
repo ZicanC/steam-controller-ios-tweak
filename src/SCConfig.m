@@ -24,6 +24,9 @@ static NSMutableDictionary<NSString *, NSString *> *gReportNames; // lower-cased
 static NSMutableSet<NSString *> *gAsked;                         // lower-cased keys some module read
 static NSMutableSet<NSString *> *gWarned;                        // lower-cased keys already warned about
 static NSString *gFilePath;                                      // the file in use, nil when there is none
+static NSString *gEmbeddedText;                                  // settings built into the dylib
+static NSDictionary<NSString *, NSString *> *gEmbeddedValues;    // lower-cased key -> text
+static NSDictionary<NSString *, NSNumber *> *gEmbeddedLines;
 static NSString *gLoadReport;
 
 static NSString *trim(NSString *s) {
@@ -204,6 +207,12 @@ static void describeLookalikes(NSString *directory, NSMutableArray<NSString *> *
     }
 }
 
+void SCConfigSetEmbedded(NSString *text) {
+    os_unfair_lock_lock(&gLock);
+    gEmbeddedText = text.length ? [text copy] : nil;
+    os_unfair_lock_unlock(&gLock);
+}
+
 void SCConfigLoad(NSString *directory) {
     SCConfigLoadFromDirectories(directory ? @[directory] : @[]);
 }
@@ -250,7 +259,28 @@ void SCConfigLoadFromDirectories(NSArray<NSString *> *directories) {
         break;
     }
     if (seen.count == 0) [report addObject:@"config: no folder to look for SCTweak.conf in."];
-    if (!used) [report addObject:@"config: no config file is in use; every setting has its default unless an SCTWEAK_<KEY> environment variable sets it."];
+
+    // Settings built into this copy of the dylib: under the file, over the defaults.
+    os_unfair_lock_lock(&gLock);
+    NSString *embedded = gEmbeddedText;
+    os_unfair_lock_unlock(&gLock);
+    NSMutableDictionary<NSString *, NSString *> *embeddedValues = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *embeddedLines = [NSMutableDictionary dictionary];
+    if (embedded.length) {
+        NSMutableDictionary<NSString *, NSString *> *embeddedNames = [NSMutableDictionary dictionary];
+        NSMutableArray<NSString *> *problems = [NSMutableArray array];
+        parse(embedded, embeddedValues, embeddedNames, embeddedLines, problems);
+        NSMutableArray<NSString *> *listed = [NSMutableArray array];
+        for (NSString *key in [embeddedNames.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            [listed addObject:[NSString stringWithFormat:@"%@ = %@", embeddedNames[key], embeddedValues[key]]];
+        }
+        [report addObject:[NSString stringWithFormat:@"config: %lu setting%s built into this dylib (an SCTweak.conf or an "
+                                                     @"environment variable overrides them): %@",
+                                                     (unsigned long)embeddedValues.count, embeddedValues.count == 1 ? "" : "s",
+                                                     listed.count ? [listed componentsJoinedByString:@", "] : @"(none)"]];
+        for (NSString *problem in problems) [report addObject:[@"config: WARNING: built-in settings: " stringByAppendingString:problem]];
+    }
+    if (!used && !embeddedValues.count) [report addObject:@"config: no config file is in use; every setting has its default unless an SCTWEAK_<KEY> environment variable sets it."];
 
     os_unfair_lock_lock(&gLock);
     gFileValues = [values copy];
@@ -261,6 +291,8 @@ void SCConfigLoadFromDirectories(NSArray<NSString *> *directories) {
     gAsked = [NSMutableSet set];
     gWarned = [NSMutableSet set];
     gFilePath = [used copy];
+    gEmbeddedValues = [embeddedValues copy];
+    gEmbeddedLines = [embeddedLines copy];
     gLoadReport = [report componentsJoinedByString:@"\n"];
     os_unfair_lock_unlock(&gLock);
 }
@@ -292,6 +324,8 @@ static NSString *configured(NSString *key, NSString **origin, NSString **place, 
     [gAsked addObject:lower];
     NSString *fileValue = gFileValues[lower];
     NSNumber *line = gFileLines[lower];
+    NSString *embeddedValue = gEmbeddedValues[lower];
+    NSNumber *embeddedLine = gEmbeddedLines[lower];
     os_unfair_lock_unlock(&gLock);
 
     *shadowed = nil;
@@ -299,12 +333,19 @@ static NSString *configured(NSString *key, NSString **origin, NSString **place, 
         *origin = [@"env " stringByAppendingString:envName];
         *place = [@"environment variable " stringByAppendingString:envName];
         if (fileValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" on line %@ of the file", shortened(fileValue), line];
+        else if (embeddedValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" built into the dylib", shortened(embeddedValue)];
         return envValue;
     }
     if (fileValue) {
         *origin = [NSString stringWithFormat:@"file, line %@", line];
         *place = [NSString stringWithFormat:@"%@ line %@", kConfigFileName, line];
+        if (embeddedValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" built into the dylib", shortened(embeddedValue)];
         return fileValue;
+    }
+    if (embeddedValue) {
+        *origin = @"built into the dylib";
+        *place = [NSString stringWithFormat:@"the settings built into the dylib, line %@", embeddedLine];
+        return embeddedValue;
     }
     *origin = *place = nil;
     return nil;
@@ -407,12 +448,13 @@ NSString *SCConfigDescription(void) {
     NSMutableDictionary<NSString *, NSString *> *report = [NSMutableDictionary dictionary];
     for (NSString *lower in gReport) report[gReportNames[lower] ?: lower] = gReport[lower];
     NSString *path = gFilePath;
-    NSUInteger settings = gFileValues.count;
+    NSUInteger settings = gFileValues.count, builtIn = gEmbeddedValues.count;
     os_unfair_lock_unlock(&gLock);
 
     NSMutableString *text = [NSMutableString string];
     if (path) [text appendFormat:@"config file: %@ (%lu setting%s)", path, (unsigned long)settings, settings == 1 ? "" : "s"];
     else [text appendString:@"config file: (none found)"];
+    if (builtIn) [text appendFormat:@", plus %lu setting%s built into the dylib", (unsigned long)builtIn, builtIn == 1 ? "" : "s"];
     [text appendString:@"; the value in effect for every key that was read:"];
     for (NSString *key in [report.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]) {
         [text appendFormat:@"\n  %@ = %@", key, report[key]];

@@ -34,7 +34,7 @@ Needs a Mac with Xcode (the iOS SDK). No other dependencies.
 make ios        # build/ios/SCTweak.dylib   - the tweak, arm64, iOS 15+
 make testapp    # build/ios/SCTestApp.ipa   - the stand-in game (unsigned)
 make probe      # build/mac/scprobe         - try the real controller from the Mac
-make test       # unit tests, and the core driven by a simulated controller
+make test       # unit tests, the core driven by a simulated controller, the settings maker
 make sim-test   # end-to-end test in the booted iOS Simulator
 ```
 
@@ -54,6 +54,10 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
    "Don't Inject TweakLoader" must be off.
 4. Pair the controller in iPadOS Settings > Bluetooth, start the game from LiveContainer,
    and allow Bluetooth when asked.
+
+To change the mapping without writing a config file, open the test app and tap
+**按键映射 / 生成插件** (button mapping / make the tweak): it saves a copy of `SCTweak.dylib`
+with the chosen settings built in, straight into a LiveContainer tweak folder if you like.
 
 The log `SCTweak.log` is written next to the dylib (Files > On My iPad > LiveContainer >
 Tweaks > your folder; if that folder cannot be written, in the game's own Documents folder
@@ -84,7 +88,7 @@ Pair the controller with the Mac first. The full log goes to `./SCTweak.log`.
   (`CMMotionManager` redirection), `SCSynthetic` (generated or replayed reports),
   `SCTweak` (entry point), `SCLog`, `SCConfig`.
 - `TestApp/` — a stand-in game that reads input only through public GameController and
-  CoreMotion API.
+  CoreMotion API, with a settings screen that makes configured copies of the tweak.
 - `tests/`, `scripts/` — unit tests and the simulator end-to-end test.
 - `tools/scprobe.m` — the macOS probe.
 - `docs/spec/` — protocol and API notes; `00-consolidated.md` is the one the code follows.
@@ -107,3 +111,7 @@ No third-party code is included. The protocol and behaviour were worked out by r
 
 Not affiliated with Valve or Apple. Steam and Steam Controller are trademarks of Valve
 Corporation.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

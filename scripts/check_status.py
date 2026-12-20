@@ -190,7 +190,7 @@ EXPECTATIONS = {
     "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
     "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu, "stall": expect_stall,
     "gyrostick-yaw": expect_gyrostick_yaw, "gyrostick-pitch": expect_gyrostick_pitch,
-    "pads": expect_pads, "back": expect_back, "backmap": expect_backmap,
+    "pads": expect_pads, "back": expect_back, "backmap": expect_backmap, "made": expect_backmap,
 }
 
 

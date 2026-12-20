@@ -3,7 +3,9 @@
 // Sources, highest priority first:
 //   1. environment variable SCTWEAK_<KEY> (key upper-cased), used by the simulator tests
 //   2. SCTweak.conf next to the dylib, "key = value" lines, '#' starts a comment
-//   3. the default passed by the caller
+//   3. settings built into the dylib (SCConfigSetEmbedded; the test app writes them when it
+//      makes a configured copy of the dylib), in the same format
+//   4. the default passed by the caller
 // Keys are case-insensitive. Safe to call from any thread after SCConfigLoad.
 //
 // A setting that is silently not applied costs a whole test session on the iPad, so this
@@ -15,6 +17,10 @@
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
+// Settings built into the dylib, in SCTweak.conf format. Call before SCConfigLoad*; nil or
+// empty for none.
+void SCConfigSetEmbedded(NSString *_Nullable text);
 
 // Reads SCTweak.conf from `directory`. Logs nothing itself; see SCConfigLoadReport.
 void SCConfigLoad(NSString *_Nullable directory);

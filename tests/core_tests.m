@@ -696,12 +696,24 @@ static void testRightPadSwipe(void) {
     simRun(&s, 0.05, 250);
     f = take();
     check(f.rx > 0.1, @"the real right stick works alongside (got %.3f)", f.rx);
-    s.buttons = SC_BTN_RPAD_TOUCH; s.rpad[0] = 0; s.rpad[1] = 0;
+    s.buttons = SC_BTN_RPAD_TOUCH; s.rpad[0] = 0.02; s.rpad[1] = 0;
     simRun(&s, 0.02, 250);
     s.rpad[1] = 0.3;
     simRun(&s, 0.05, 250);
     f = take();
     check(f.rx > 0.1 && f.ry > 0.9, @"stick on x and pad on y at once (got %.3f %.3f)", f.rx, f.ry);
+
+    // Reports stop: the pad stick lets go, and the next touch after them is a new landing.
+    s.rx = 0;
+    simRun(&s, 0.05, 250);
+    SCCoreNoteSilence(gNow + 0.6);
+    f = take();
+    check(f.ry == 0, @"a stall lets go of the pad stick (got %.3f)", f.ry);
+    gNow += 1.0;
+    s.rpad[0] = -0.6; s.rpad[1] = -0.2;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx == 0 && f.ry == 0, @"and the thumb seen after it lands anew instead of lurching (got %.3f %.3f)", f.rx, f.ry);
 }
 
 // The left trackpad, by default, is a d-pad.
@@ -746,6 +758,7 @@ static void testPadModes(void) {
     begin("pad modes 2", @{ @"leftPad": @"rightSwipe", @"rightPad": @"leftSwipe" });
     s = simMake(SCReportStateA);
     s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
+    s.lpad[1] = 0.02; s.rpad[0] = 0.02;
     simRun(&s, 0.05, 250);
     s.lpad[0] = -0.3; s.rpad[1] = 0.3;
     simRun(&s, 0.05, 250);

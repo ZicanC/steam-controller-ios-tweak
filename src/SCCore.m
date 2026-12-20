@@ -302,12 +302,13 @@ static NSString *remapTargetNames(uint32_t target, BOOL keepSource) {
 // One extra control: `mapL4 = a`, `mapR5 = lb+rb`, `mapL5 = none`, `mapR4 = paddle`.
 static void addRemap(NSString *key, uint32_t source, NSString *defaultText) {
     BOOL hasPaddle = (source & (SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5)) != 0;
-    NSString *text = [SCConfigString(key, defaultText) lowercaseString];
+    NSString *original = SCConfigString(key, defaultText);
+    NSString *text = original.lowercaseString;
     uint32_t target = 0;
     BOOL keep = NO, ok = YES;
     for (NSString *raw in [text componentsSeparatedByString:@"+"]) {
         NSString *name = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if ([name isEqualToString:@"none"]) continue;
+        if (name.length == 0 || [name isEqualToString:@"none"]) continue;
         if ([name isEqualToString:@"paddle"] && hasPaddle) { keep = YES; continue; }
         NSNumber *bit = remapTargets()[name];
         if (!bit) { ok = NO; break; }
@@ -315,7 +316,7 @@ static void addRemap(NSString *key, uint32_t source, NSString *defaultText) {
     }
     if (!ok) {
         SCLog(@"core: config %@ = '%@' is not understood (a b x y lb rb lt rt l3 r3 up down left right menu view steam%@ "
-              @"none, several joined with +); using %@", key, text, hasPaddle ? @" paddle" : @"", defaultText);
+              @"none, several joined with +); using %@", key, original, hasPaddle ? @" paddle" : @"", defaultText);
         target = 0;
         keep = hasPaddle && [defaultText isEqualToString:@"paddle"];
     }
@@ -937,8 +938,15 @@ void SCCoreNoteSilence(double hostTime) {
         gImuLive = NO;
         // Buttons and sticks stay: a controller that only reports changes looks exactly
         // like this while nothing is touched. The rotation must go, because a rate is
-        // only true for the moment it was measured.
+        // only true for the moment it was measured. So must a trackpad stick, if the IMU
+        // was streaming: the controller then reports all the time, so this is a gap and not
+        // a thumb at rest, and the touch it showed may have ended in it. (Without the IMU a
+        // still thumb may simply send nothing, like a still stick.)
         SCGyroStickReset(&gGyroStick);
+        if (wasLive) {
+            SCPadSwipeReset(&gSwipe[0]); SCPadSwipeReset(&gSwipe[1]);
+            gSwipeX[0] = gSwipeX[1] = gSwipeY[0] = gSwipeY[1] = 0;
+        }
         hadMotion = gHasMotion;
         if (hadMotion) {
             publishNoRotation(hostTime);

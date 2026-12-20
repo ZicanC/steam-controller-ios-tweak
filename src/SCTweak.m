@@ -15,12 +15,34 @@
 #import "SCBLE.h"
 #import "SCConfig.h"
 #import "SCCore.h"
+#import "SCEmbeddedSettings.h"
 #import "SCGameController.h"
 #import "SCLog.h"
 #import "SCMotion.h"
 #import "SCSynthetic.h"
 
 #define SC_VERSION "0.1.0"
+
+#pragma mark - Settings built into this copy
+
+// See SCEmbeddedSettings.h. Not static and not const, so that the compiler cannot assume
+// the block keeps its initial contents and fold reads of it away; read through a volatile
+// pointer for the same reason.
+__attribute__((used, visibility("hidden"), section("__DATA,__sct_settings")))
+char SCEmbeddedSettingsBlock[SC_EMBEDDED_CAPACITY] = SC_EMBEDDED_MAGIC;
+
+static NSString *embeddedSettings(void) {
+    const size_t start = sizeof(SC_EMBEDDED_MAGIC) - 1;
+    const volatile char *block = SCEmbeddedSettingsBlock;
+    char text[SC_EMBEDDED_CAPACITY];
+    size_t length = 0;
+    while (start + length < SC_EMBEDDED_CAPACITY - 1 && block[start + length] != 0) {
+        text[length] = block[start + length];
+        length++;
+    }
+    if (length == 0) return nil;
+    return [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
+}
 #define SC_BUILD SC_VERSION " (built " __DATE__ " " __TIME__ ")"
 
 static NSString *const kDidFinishLaunching = @"UIApplicationDidFinishLaunchingNotification";
@@ -344,6 +366,7 @@ static void SCTweakInit(void) {
         if (directory.length) [configDirectories addObject:directory];
         NSString *logDirectory = SCLogDirectory();
         if (logDirectory.length && ![configDirectories containsObject:logDirectory]) [configDirectories addObject:logDirectory];
+        SCConfigSetEmbedded(embeddedSettings());
         SCConfigLoadFromDirectories(configDirectories);
 
         logEnvironment(dylibPath);

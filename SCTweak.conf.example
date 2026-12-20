@@ -1,6 +1,7 @@
 # SCTweak settings.
 #
 # Copy this file as "SCTweak.conf" into the same folder as SCTweak.dylib
+# (or let the test app's settings screen build the settings into a copy of the dylib)
 # (Files > On My iPad > LiveContainer > Tweaks > <your folder>) and restart the game.
 # Every line is "key = value"; text after # is ignored; keys are not case sensitive.
 # A missing file or a missing key means the default shown here. The log (SCTweak.log,
@@ -13,8 +14,9 @@
 # ---------------------------------------------------------------- Trackpads
 # What each trackpad does while the thumb is on it:
 #   off
-#   dpad        the four directions, by where the thumb is (past a quarter of the way to the
-#               edge, so a resting thumb presses nothing; diagonals work)
+#   dpad        the d-pad, by where the thumb is: nothing within a quarter of the way to the
+#               edge (a resting thumb), beyond that eight 45-degree sectors (four directions,
+#               four diagonals)
 #   leftStick   the left stick, by where the thumb is: the pad's centre is the stick's centre
 #   rightStick  the same for the right stick
 #   leftSwipe   the left stick, floating: centred wherever the thumb lands, deflected by
@@ -25,8 +27,8 @@
 
 # leftPad = dpad
 # rightPad = rightSwipe
-# padSwipeRadius = 0.35     # how far to slide for full deflection, as a fraction of the pad's
-#                           # half-width (full tilt at 0.8 of it); smaller = more sensitive
+# padSwipeRadius = 0.35     # 0.05..2: how far to slide for full deflection, as a fraction of
+#                           # the pad's half-width (full tilt at 0.8 of it); smaller = more sensitive
 
 # ---------------------------------------------------------------- Back buttons and pad clicks
 # What the four back buttons (L4 L5 R4 R5) and the two trackpad clicks press:
@@ -35,8 +37,10 @@
 #           one of the following instead.
 #   a b x y lb rb lt rt l3 r3 up down left right menu view steam
 #   none    nothing
-# Several can be joined with +, e.g. mapR4 = lb+rb. A remapped button no longer shows as its
-# paddle.
+# Several can be joined with +, e.g. mapR4 = lb+rb, and a back button can keep its paddle
+# as well: mapR4 = paddle+rb. A button mapped without "paddle" no longer shows as its paddle.
+# (The test app's settings screen writes these for you into a copy of the dylib; a value
+# here overrides what such a copy carries.)
 
 # mapL4 = paddle
 # mapL5 = paddle
@@ -51,6 +55,9 @@
 # right-stick movement, for games that have no gyro support at all. Leave it off for games
 # that do: they take a moving right stick for the player taking over and stop gyro aiming.
 
+# Note: the default gyroStickButton is the right trackpad, which by default is also the
+# floating right stick; if the two get in each other's way, set rightPad = off or pick
+# another gyroStickButton.
 # gyroStick = off           # off | always | hold | release
 #                           #   hold:    only while gyroStickButton is held
 #                           #   release: always, except while gyroStickButton is held

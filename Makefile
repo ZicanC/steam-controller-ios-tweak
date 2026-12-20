@@ -54,10 +54,16 @@ build/sim/SCTweak.dylib: $(TWEAK_SRCS) $(HEADERS)
 	$(SIM_CC) $(CFLAGS_COMMON) $(DYLIB_LDFLAGS) $(TWEAK_FRAMEWORKS) -o $@ $(TWEAK_SRCS)
 	codesign -f -s - $@
 
-build/ios/SCTestApp.app/SCTestApp: TestApp/main.m TestApp/Info.plist
+# The app carries the tweak as built (SCTweak.template), which its settings screen copies
+# with the chosen settings written into it.
+APP_SRCS := TestApp/main.m TestApp/SCSettingsViewController.m TestApp/SCTweakSettings.m
+APP_DEPS := $(APP_SRCS) TestApp/SCSettingsViewController.h TestApp/SCTweakSettings.h src/SCEmbeddedSettings.h TestApp/Info.plist
+
+build/ios/SCTestApp.app/SCTestApp: $(APP_DEPS) build/ios/SCTweak.dylib
 	@mkdir -p $(@D)
-	$(IOS_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -o $@ TestApp/main.m
+	$(IOS_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -o $@ $(APP_SRCS)
 	cp TestApp/Info.plist $(@D)/Info.plist
+	cp build/ios/SCTweak.dylib $(@D)/SCTweak.template
 	codesign -f -s - $(@D)
 
 # Unsigned on purpose: LiveContainer and SideStore sign what they install.
@@ -67,10 +73,11 @@ build/ios/SCTestApp.ipa: build/ios/SCTestApp.app/SCTestApp
 	cp -R build/ios/SCTestApp.app build/ios/Payload/
 	cd build/ios && zip -qry SCTestApp.ipa Payload && rm -rf Payload
 
-build/sim/SCTestApp.app/SCTestApp: TestApp/main.m TestApp/Info.plist
+build/sim/SCTestApp.app/SCTestApp: $(APP_DEPS) build/sim/SCTweak.dylib
 	@mkdir -p $(@D)
-	$(SIM_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -o $@ TestApp/main.m
+	$(SIM_CC) -fobjc-arc $(WARNINGS) -O2 $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -o $@ $(APP_SRCS)
 	cp TestApp/Info.plist $(@D)/Info.plist
+	cp build/sim/SCTweak.dylib $(@D)/SCTweak.template
 	/usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 iPhoneSimulator" $(@D)/Info.plist
 	codesign -f -s - $(@D)
 
@@ -93,9 +100,15 @@ build/mac/core_tests: tests/core_tests.m src/SCCore.m src/SCProtocol.c src/SCMat
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -o $@ \
 		tests/core_tests.m src/SCCore.m src/SCProtocol.c src/SCMath.c
 
-test: build/mac/unit_tests build/mac/core_tests
+# The test app's settings model and the configured copy of the tweak, against the device build.
+build/mac/settings_tests: tests/settings_tests.m TestApp/SCTweakSettings.m TestApp/SCTweakSettings.h src/SCEmbeddedSettings.h
+	@mkdir -p $(@D)
+	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -o $@ tests/settings_tests.m TestApp/SCTweakSettings.m
+
+test: build/mac/unit_tests build/mac/core_tests build/mac/settings_tests build/ios/SCTweak.dylib
 	./build/mac/unit_tests
 	./build/mac/core_tests
+	./build/mac/settings_tests build/ios/SCTweak.dylib
 
 sim-test: sim
 	./scripts/sim_test.sh

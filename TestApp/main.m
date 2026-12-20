@@ -9,10 +9,17 @@
 //
 // What it sees is shown on screen and mirrored to Documents/sctest_status.json once a
 // second, so a test script can check the result without looking at the screen.
+//
+// It also carries a copy of the tweak and a settings screen (SCSettingsViewController)
+// where the player chooses the button mapping and the rest, and saves a copy of the tweak
+// that carries those settings.
 
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <CoreMotion/CoreMotion.h>
+
+#import "SCSettingsViewController.h"
+#import "SCTweakSettings.h"
 
 #pragma mark - Aim view
 
@@ -91,6 +98,16 @@
     reset.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:reset];
 
+    UIButtonConfiguration *filled = [UIButtonConfiguration filledButtonConfiguration];
+    filled.title = @"按键映射 / 生成插件";
+    filled.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+    filled.imagePadding = 6;
+    UIButton *settings = [UIButton buttonWithConfiguration:filled primaryAction:nil];
+    [settings addTarget:self action:@selector(showSettings) forControlEvents:UIControlEventTouchUpInside];
+    settings.accessibilityIdentifier = @"showSettings";
+    settings.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:settings];
+
     _scroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
     _scroll.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_scroll];
@@ -109,6 +126,8 @@
         [_aim.heightAnchor constraintEqualToConstant:200],
         [reset.leadingAnchor constraintEqualToAnchor:_aim.trailingAnchor constant:16],
         [reset.topAnchor constraintEqualToAnchor:_aim.topAnchor],
+        [settings.leadingAnchor constraintEqualToAnchor:reset.leadingAnchor],
+        [settings.topAnchor constraintEqualToAnchor:reset.bottomAnchor constant:12],
         [_scroll.topAnchor constraintEqualToAnchor:_aim.bottomAnchor constant:8],
         [_scroll.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
         [_scroll.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12],
@@ -139,6 +158,12 @@
 }
 
 - (void)recenter { _gyroAim = CGPointZero; }
+
+- (void)showSettings {
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[SCSettingsViewController new]];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
 
 - (void)event:(NSString *)text {
     NSLog(@"[SCTestApp] %@", text);
@@ -417,7 +442,28 @@ static NSString *Btn(GCControllerButtonInput *b) {
 
 @implementation SCTestAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    [self makeTweakForTestIfAsked];
     return YES;
+}
+
+// For the simulator tests: SCTEST_MAKE_DYLIB=<folder> makes a configured copy of the bundled
+// tweak there, with the settings in SCTEST_SETTINGS ("key=value;key=value") or else the
+// saved ones, and writes what happened to <folder>/result.txt.
+- (void)makeTweakForTestIfAsked {
+    const char *folder = getenv("SCTEST_MAKE_DYLIB");
+    if (!folder || !*folder) return;
+    SCTweakSettings *settings = [SCTweakSettings new];
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    const char *text = getenv("SCTEST_SETTINGS");
+    if (text) [settings applyConfigurationText:@(text) problems:problems];
+    else [settings loadFromUserDefaults:[NSUserDefaults standardUserDefaults]];
+    NSURL *directory = [NSURL fileURLWithPath:@(folder) isDirectory:YES];
+    NSString *error = nil;
+    NSURL *made = SCWriteConfiguredTweak(settings, directory, &error);
+    NSString *result = made ? [NSString stringWithFormat:@"ok %@\nproblems: %@\n%@", made.path, problems, settings.configurationText]
+                            : [NSString stringWithFormat:@"error %@\n", error];
+    [[NSFileManager defaultManager] createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    [result writeToURL:[directory URLByAppendingPathComponent:@"result.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 - (UISceneConfiguration *)application:(UIApplication *)application
     configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {

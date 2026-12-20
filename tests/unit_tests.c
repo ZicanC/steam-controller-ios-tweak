@@ -363,18 +363,49 @@ static void testPadSwipe(void) {
     CHECK_NEAR(p.cx, 0.6 + 0.9 - R, 1e-9);
     SCPadSwipeUpdate(&p, true, 0.6 + 0.9 - R - full, -0.4, R, &x, &y);    // back past the centre
     CHECK_NEAR(x, -1, 1e-6);
-    // Lifting the thumb: zero, and the next touch is a new centre.
+    // Lifting the thumb: zero, and after a few reports without it the next touch is a new centre.
     SCPadSwipeUpdate(&p, false, 0, 0, R, &x, &y);
-    CHECK(x == 0 && y == 0 && !p.active);
+    CHECK(x == 0 && y == 0);
+    SCPadSwipeUpdate(&p, false, 0, 0, R, &x, &y);
+    SCPadSwipeUpdate(&p, false, 0, 0, R, &x, &y);
+    CHECK(!p.active);
     SCPadSwipeUpdate(&p, true, -0.8, 0.8, R, &x, &y);
     CHECK(x == 0 && y == 0 && p.cx == -0.8);
+
+    // A touch lost for one report and back where it was is the same touch: the deflection
+    // returns instead of the stick landing anew at the thumb.
+    SCPadSwipeUpdate(&p, true, -0.8 + full, 0.8, R, &x, &y);
+    CHECK_NEAR(x, 1, 1e-6);
+    SCPadSwipeUpdate(&p, false, 0, 0, R, &x, &y);
+    CHECK(x == 0 && p.active);
+    SCPadSwipeUpdate(&p, true, -0.8 + full, 0.8, R, &x, &y);
+    CHECK_NEAR(x, 1, 1e-6);
+    // ...but not when it comes back somewhere else: that is a new landing.
+    SCPadSwipeUpdate(&p, false, 0, 0, R, &x, &y);
+    SCPadSwipeUpdate(&p, true, 0.5, -0.5, R, &x, &y);
+    CHECK(x == 0 && y == 0 && p.cx == 0.5);
+
+    // With a small radius, a resting thumb's jitter stays inside the dead zone's floor.
+    SCPadSwipeReset(&p);
+    SCPadSwipeUpdate(&p, true, 0.4, 0.4, 0.05, &x, &y);
+    SCPadSwipeUpdate(&p, true, 0.42, 0.39, 0.05, &x, &y);
+    CHECK(x == 0 && y == 0);
+    SCPadSwipeUpdate(&p, true, 0.48, 0.4, 0.05, &x, &y);
+    CHECK(x > 0.5);
+
+    // A first touching report at exactly (0, 0) is a placeholder: the next one lands.
+    SCPadSwipeReset(&p);
+    SCPadSwipeUpdate(&p, true, 0, 0, R, &x, &y);
+    CHECK(!p.active);
+    SCPadSwipeUpdate(&p, true, 0.6, 0.4, R, &x, &y);
+    CHECK(x == 0 && y == 0 && p.active && p.cx == 0.6);
     // Garbage does not stick.
     SCPadSwipeUpdate(&p, true, NAN, 0, R, &x, &y);
     CHECK(x == 0 && y == 0 && !p.active);
     // A diagonal keeps its direction and saturates on the circle, not the square.
     SCPadSwipeReset(&p);
-    SCPadSwipeUpdate(&p, true, 0, 0, R, &x, &y);
-    SCPadSwipeUpdate(&p, true, 0.3, 0.3, R, &x, &y);
+    SCPadSwipeUpdate(&p, true, 0.01, 0, R, &x, &y);
+    SCPadSwipeUpdate(&p, true, 0.31, 0.3, R, &x, &y);
     CHECK_NEAR(x, sqrt(0.5), 1e-6); CHECK_NEAR(y, sqrt(0.5), 1e-6);
 }
 
@@ -387,11 +418,18 @@ static void testPadOther(void) {
     SCPadAbsolute(false, 0.9, 0.9, 0.125, &x, &y);
     CHECK(x == 0 && y == 0);
 
-    CHECK(SCPadDpad(true, 0.1, 0.2, 0.25) == 0);
+    CHECK(SCPadDpad(true, 0.1, 0.2, 0.24) == 0);
     CHECK(SCPadDpad(true, 0.5, 0.0, 0.25) == SC_BTN_DPAD_RIGHT);
     CHECK(SCPadDpad(true, -0.5, 0.6, 0.25) == (SC_BTN_DPAD_LEFT | SC_BTN_DPAD_UP));
     CHECK(SCPadDpad(true, 0.0, -0.9, 0.25) == SC_BTN_DPAD_DOWN);
     CHECK(SCPadDpad(false, 0.9, 0.9, 0.25) == 0);
+    // Sectors, not a square: pressing right near the rim a little off axis is still right,
+    // and a diagonal is a diagonal near the middle too.
+    CHECK(SCPadDpad(true, 0.89, 0.32, 0.25) == SC_BTN_DPAD_RIGHT);           // 20 degrees
+    CHECK(SCPadDpad(true, 0.3, 0.3, 0.25) == (SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP));
+    CHECK(SCPadDpad(true, -0.2, -0.2, 0.25) == (SC_BTN_DPAD_LEFT | SC_BTN_DPAD_DOWN));
+    CHECK(SCPadDpad(true, -0.9, 0.0, 0.25) == SC_BTN_DPAD_LEFT);
+    CHECK(SCPadDpad(true, 0.1, 0.1, 0.25) == 0);
 
     CHECK(SCStronger(0.2f, -0.5f) == -0.5f);
     CHECK(SCStronger(-0.7f, 0.5f) == -0.7f);

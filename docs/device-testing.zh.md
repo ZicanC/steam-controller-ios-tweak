@@ -152,6 +152,27 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 - 如果第 1 步里系统已经原生列出了手柄：日志里会有一行 `native=…` 说明插件做了什么选择。
   默认是 `preferNative`（让位给系统的手柄）。想强制用插件的假手柄就设 `native = preferFake`。
 
+## 用测试 App 设置映射并生成插件
+
+不想手写配置文件的话，可以直接在 SCTestApp 里设置：
+
+1. 打开 SCTestApp，点右上方的 **按键映射 / 生成插件**。
+2. 设置背键、触控板、手柄身份、陀螺仪等；改过的项会显示成蓝色。
+3. 点 **生成 SCTweak.dylib…** → **保存到"文件"…**，在"文件"里找到
+   我的 iPad > LiveContainer > Tweaks > 你的插件文件夹，保存并替换原来的 `SCTweak.dylib`。
+   （也可以先存到别处，再在 LiveContainer 的 Tweaks 里删掉旧的、导入新的。）
+   保存时如果问"替换"还是"保留两者"，选**替换**：同一文件夹里有两个插件会互相冲突。
+4. 从 LiveContainer 重新启动游戏。生成的文件故意不带签名，LiveContainer 启动游戏前会自动给它签名。
+   如果 LiveContainer 提示加载插件失败，到 Tweaks 里打开这个文件夹，点签名按钮手动签一次。
+
+生成的 dylib 把设置写在了自己里面，不需要额外的配置文件；日志开头会有一行
+`config: N settings built into this dylib …` 列出这些设置。规则：
+
+- 同一文件夹里如果有 `SCTweak.conf`，它的设置**优先**于 dylib 里的设置。
+- 不同游戏想用不同映射，就在 LiveContainer 里建不同的插件文件夹，各放一个生成的 dylib。
+- 设置会保存在 SCTestApp 里，下次打开还在；"全部恢复默认"可以清空。
+- 也可以只导出 `SCTweak.conf`（**只导出 SCTweak.conf…**），放到插件文件夹里。
+
 ## 触控板和背键
 
 ### 触控板
@@ -161,7 +182,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 - 右触控板：拇指落在哪里，哪里就是摇杆中心；从落点往外滑就推动摇杆，滑出一定距离后中心会
   跟着拇指走，所以往回滑能立刻反向；拇指抬起摇杆回中。用法和手机上"在屏幕右侧拖动转视角"
   一样（参考了 NX2Apple 所基于的 nxnative 触屏右摇杆的做法）。
-- 左触控板：拇指偏离中心超过四分之一时按下对应方向，斜方向也可以；拇指放在中间附近不触发。
+- 左触控板：拇指离中心超过四分之一时，按所在方向（8 个方向，每个 45°）按下十字键；拇指放在中间附近不触发。
 - 触控板和真实摇杆同时有效，每个轴取偏得更远的那个。
 
 在 SCTestApp 里检查：右触控板上落指不动时 `R stick` 为 0，向右滑变正、向上滑变正，抬起回 0；
@@ -169,12 +190,13 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
 可选模式（配置里的 `leftPad` / `rightPad`）：`off`、`dpad`、`leftStick` / `rightStick`（按位置，
 触控板中心就是摇杆中心）、`leftSwipe` / `rightSwipe`（浮动）。浮动摇杆太灵敏或太迟钝就调
-`padSwipeRadius`（默认 0.35，越小越灵敏）。
+`padSwipeRadius`（默认 0.35，可设 0.05–2，越小越灵敏）。
 
 ### 背键 L4 / L5 / R4 / R5
 
 默认每个背键是自己的"拨片"（相当于 Xbox Elite 手柄的 Paddle 1–4）。SCTestApp 里看 `paddles`
-一行：按 R4、R5、L4、L5 分别对应 P1、P2、P3、P4。
+一行：按 R4、R5、L4、L5 分别对应 P1、P2、P3、P4。认识拨片的游戏里，按键提示可能显示成
+M1–M4：R4 = M1，L4 = M2，R5 = M3，L5 = M4。
 
 **注意**：大多数游戏不认识拨片，背键在游戏里会没有反应。这时在配置里把它们映射到普通按键，
 例如：
@@ -187,7 +209,7 @@ mapR5 = lb+rb
 ```
 
 可用的目标：`a b x y lb rb lt rt l3 r3 up down left right menu view steam none`，也可以用 `+`
-连起来同时按几个。两个触控板的按下（click）也能这样映射：`mapLPadClick`、`mapRPadClick`
+连起来同时按几个；背键还可以写 `paddle+rb` 这样，既保留拨片又按 RB。两个触控板的按下（click）也能这样映射：`mapLPadClick`、`mapRPadClick`
 （默认不按任何键）。日志里的 `core: trackpads: …; extra buttons: …` 一行会写出当前的设置。
 
 ## 第 4 步：陀螺仪（对应文档第 4 步）
@@ -225,6 +247,9 @@ SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
 
 ### 可选：陀螺仪 → 右摇杆
 
+（注意：`hold` / `release` 默认的控制键是"触摸右触控板"，而右触控板默认又是浮动右摇杆，
+拇指在上面晃动也会推动摇杆。两者打架时，把 `rightPad` 设成 `off`，或换一个 `gyroStickButton`。）
+
 只给**完全不支持陀螺仪**的游戏用，默认关闭。原因是自带陀螺仪瞄准的游戏一看到右摇杆在动，
 就会认为玩家接管了镜头，反而压制陀螺仪瞄准。需要时在配置里设 `gyroStick = always`
 （或 `hold` / `release` 配合 `gyroStickButton`，只在按住或松开某个键时生效）。
@@ -247,7 +272,7 @@ SCTestApp 屏幕上有一个瞄准点和 `cm` 一栏：
 
 - 只在普通 Run 模式下设计和测试；Multitask（LiveProcess）模式未验证。
 - 只读 `controller.input`（iOS 17 新接口）而不读 `extendedGamepad` 的游戏看不到假手柄的输入。
-- 触控板目前不映射到任何手柄元件（只有触摸和按下可以作为陀螺仪开关）。
+- 触控板还不能当鼠标或触摸屏用，按压力度也没有用上。
 - 震动的字节格式已实现，但没有接到游戏的震动接口上。
 - 自带 SDL 蓝牙 Steam Controller 驱动的游戏里，两套蓝牙代码可能互相干扰；日志会提示，
   必要时设 `standDownIfSDLBLE = 1`。
