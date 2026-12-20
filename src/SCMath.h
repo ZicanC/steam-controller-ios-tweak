@@ -61,6 +61,7 @@ float SCNormalizeTrigger(int16_t raw, bool fullyPulled, double floor);
 typedef struct {
     SCQuat q;           // body-to-reference rotation
     bool   initialised;
+    double waited;      // seconds spent waiting for a usable accelerometer reading
 } SCFusion;
 
 void SCFusionReset(SCFusion *fusion);
@@ -68,6 +69,10 @@ void SCFusionReset(SCFusion *fusion);
 // `rate` in rad/s and `accel` in G, both in the body frame the caller wants results in.
 // `accel` follows the CoreMotion sign convention: a device at rest reads -gravity direction
 // times 1 G, i.e. the vector points DOWN. `kp` is the accelerometer correction gain.
+//
+// The filter starts from the first accelerometer reading of about 1 G. If none comes within
+// half a second (a mis-scaled accelerometer), it starts from the direction of whatever the
+// accelerometer reads, or level if that is nearly zero, and integrates the gyro alone.
 void SCFusionUpdate(SCFusion *fusion, SCVec3 rate, SCVec3 accel, double dt, double kp);
 
 // Unit vector pointing down, in the body frame. (0, 0, -1) before the first update.
@@ -81,15 +86,27 @@ typedef struct {
     bool   hasBias;
     // Window of consecutive "still" samples being averaged.
     SCVec3 reference;       // first sample of the window
+    SCVec3 referenceAccel;  // and the accelerometer reading that went with it
     SCVec3 sum;
     double stillSeconds;
     int    samples;
+    // A later window that disagrees with the learned bias is only believed when the next
+    // window says the same: a slow steady turn rarely lasts two windows.
+    SCVec3 candidate;
+    bool   hasCandidate;
+    // For the log.
+    int    learnCount;      // times `bias` was set or changed
+    int    rejectedCount;   // still windows whose mean was too large to be a zero offset
+    SCVec3 lastRejected;
 } SCGyroBias;
 
 void SCGyroBiasReset(SCGyroBias *state);
 
-// Feed every sample (deg/s, |accel| in G). Returns the bias-corrected rate.
-SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 rateDps, double accelMagnitudeG, double dt);
+// Feed every sample (deg/s, accelerometer in G in the same frame). Returns the
+// bias-corrected rate. "Still" means the rate is steady, the accelerometer reads about 1 G
+// and its direction does not move: a slow tilt changes the direction even when the gyro
+// reading stays perfectly constant.
+SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 rateDps, SCVec3 accelG, double dt);
 
 #pragma mark - Gyro to right stick
 
@@ -98,8 +115,9 @@ SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 rateDps, double accelMagnitude
 typedef struct {
     double fullScaleDps;    // rate that produces full deflection
     double deadZoneDps;     // rates below this produce nothing
-    double minOutput;       // deflection added as soon as the rate leaves the dead zone,
-                            // to get past the game's own stick dead zone (0..1)
+    double minOutput;       // deflection added once the rate is past the dead zone, to get
+                            // past the game's own stick dead zone (0..1). It is ramped in
+                            // over the first few deg/s so a trembling hand does not twitch.
     double curve;           // exponent applied to the normalised rate (1 = linear)
     double smoothing;       // 0 = none .. <1, exponential smoothing factor per output
     bool   invertX, invertY;

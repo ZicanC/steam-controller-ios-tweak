@@ -100,10 +100,14 @@ static SCQuat quatFromUp(SCVec3 up) {
     return normalizeQuat(q);
 }
 
+static const double kFusionStartGraceSeconds = 0.5;
+static const double kFusionMinDirectionG     = 0.2;
+
 void SCFusionReset(SCFusion *fusion) {
     SCQuat identity = { 0, 0, 0, 1 };
     fusion->q = identity;
     fusion->initialised = false;
+    fusion->waited = 0.0;
 }
 
 SCVec3 SCFusionGravity(const SCFusion *fusion) {
@@ -118,7 +122,17 @@ void SCFusionUpdate(SCFusion *fusion, SCVec3 rate, SCVec3 accel, double dt, doub
     bool accelUsable = accelMagnitude > 0.7 && accelMagnitude < 1.3;
 
     if (!fusion->initialised) {
-        if (!accelUsable) return;
+        if (!accelUsable) {
+            // Do not wait for ever: with a mis-scaled accelerometer no reading would ever
+            // qualify and the orientation would stay frozen. Its direction is still right
+            // whatever its scale, so start from that.
+            fusion->waited += dt > 0.0 ? dt : 0.0;
+            if (fusion->waited < kFusionStartGraceSeconds) return;
+            if (accelMagnitude < kFusionMinDirectionG) {
+                fusion->initialised = true;     // nothing to go by: level, gyro only
+                return;
+            }
+        }
         SCVec3 down = SCVec3Make(accel.x / accelMagnitude, accel.y / accelMagnitude, accel.z / accelMagnitude);
         fusion->q = quatFromUp(SCVec3Make(-down.x, -down.y, -down.z));
         fusion->initialised = true;
@@ -152,25 +166,37 @@ void SCFusionUpdate(SCFusion *fusion, SCVec3 rate, SCVec3 accel, double dt, doub
 static const double kStillRateToleranceDps = 1.0;
 static const double kStillAccelToleranceG  = 0.06;
 static const double kStillWindowSeconds    = 1.5;
+// ... and its direction stays within this of the window's first reading. A tilt of 2 deg/s
+// moves it by 0.05 G over a window; sensor noise is a few thousandths.
+static const double kStillAccelDriftG      = 0.03;
 // A real zero offset is a few deg/s at most; anything larger is a steady rotation.
-static const double kMaxPlausibleBiasDps   = 12.0;
+static const double kMaxPlausibleBiasDps   = 5.0;
+// A new estimate this close to the current one is accepted at once (ordinary drift).
+static const double kBiasAgreeDps          = 1.0;
 
 void SCGyroBiasReset(SCGyroBias *state) { memset(state, 0, sizeof(*state)); }
 
-SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, double accelMagnitudeG, double dt) {
-    bool still = fabs(accelMagnitudeG - 1.0) < kStillAccelToleranceG;
+static double distance(SCVec3 a, SCVec3 b) {
+    return SCVec3Length(SCVec3Make(a.x - b.x, a.y - b.y, a.z - b.z));
+}
+
+SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, SCVec3 accel, double dt) {
+    bool still = fabs(SCVec3Length(accel) - 1.0) < kStillAccelToleranceG;
     if (still && state->samples > 0) {
         still = fabs(r.x - state->reference.x) < kStillRateToleranceDps &&
                 fabs(r.y - state->reference.y) < kStillRateToleranceDps &&
-                fabs(r.z - state->reference.z) < kStillRateToleranceDps;
+                fabs(r.z - state->reference.z) < kStillRateToleranceDps &&
+                distance(accel, state->referenceAccel) < kStillAccelDriftG;
     }
 
     if (!still) {
         state->samples = 0;
         state->stillSeconds = 0;
+        state->hasCandidate = false;    // "two windows in a row" means without movement between
     } else {
         if (state->samples == 0) {
             state->reference = r;
+            state->referenceAccel = accel;
             state->sum = SCVec3Make(0, 0, 0);
         }
         state->sum.x += r.x; state->sum.y += r.y; state->sum.z += r.z;
@@ -180,9 +206,23 @@ SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, double accelMagnitudeG, dou
         if (state->stillSeconds >= kStillWindowSeconds) {
             SCVec3 mean = SCVec3Make(state->sum.x / state->samples, state->sum.y / state->samples,
                                      state->sum.z / state->samples);
-            if (SCVec3Length(mean) < kMaxPlausibleBiasDps) {
+            if (SCVec3Length(mean) >= kMaxPlausibleBiasDps) {
+                state->rejectedCount++;
+                state->lastRejected = mean;
+                state->hasCandidate = false;
+            } else if (!state->hasBias || distance(mean, state->bias) < kBiasAgreeDps) {
                 state->bias = mean;
                 state->hasBias = true;
+                state->hasCandidate = false;
+                state->learnCount++;
+            } else if (state->hasCandidate && distance(mean, state->candidate) < kBiasAgreeDps) {
+                // Two windows in a row agree with each other and not with the old value.
+                state->bias = mean;
+                state->hasCandidate = false;
+                state->learnCount++;
+            } else {
+                state->candidate = mean;
+                state->hasCandidate = true;
             }
             state->samples = 0;     // start the next window so the estimate keeps tracking
             state->stillSeconds = 0;
@@ -192,6 +232,9 @@ SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, double accelMagnitudeG, dou
 }
 
 #pragma mark - Gyro to right stick
+
+// The minimum output reaches its full value this many deg/s above the dead zone.
+static const double kMinOutputRampDps = 4.0;
 
 void SCGyroStickReset(SCGyroStick *state) { memset(state, 0, sizeof(*state)); }
 
@@ -225,7 +268,8 @@ void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, floa
         double n = clampd((magnitude - deadZone) / fullScale, 0.0, 1.0);
         if (config->curve > 0.0 && config->curve != 1.0) n = pow(n, config->curve);
         double minOutput = clampd(config->minOutput, 0.0, 0.95);
-        double deflection = minOutput + (1.0 - minOutput) * n;
+        double ramp = clampd((magnitude - deadZone) / kMinOutputRampDps, 0.0, 1.0);
+        double deflection = minOutput * ramp + (1.0 - minOutput) * n;
         // Turning left (positive yaw) pushes the stick left; raising the far edge pushes it up.
         x = -yawRate / magnitude * deflection;
         y =  pitchRate / magnitude * deflection;

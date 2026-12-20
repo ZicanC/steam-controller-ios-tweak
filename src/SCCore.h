@@ -4,7 +4,10 @@
 //   SCBLE / SCSynthetic ──raw bytes──▶ SCCore ──▶ SCGameController (fake GCController)
 //                                             └─▶ SCMotion        (CMMotionManager)
 //
-// Everything here is callable from any thread.
+// The "In" functions (SCCoreHandleNotification, SCCoreSetLinkReady, SCCoreNoteSilence) must
+// all be called from ONE serial queue, the transport's: the core passes link and IMU state
+// changes on to the other layers in the order it is told about them. Everything under
+// "Out" is callable from any thread.
 
 #import <Foundation/Foundation.h>
 #include "SCMath.h"
@@ -23,6 +26,14 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
 
 // The link reached READY (first state report seen) or was lost.
 void SCCoreSetLinkReady(BOOL ready);
+
+// Tells the core what time it is when no report arrives. A transport calls this about
+// every 200 ms while its link is ready (more often does no harm), so that reports which
+// stop without a disconnect do not leave the last rotation acting on the game: after half
+// a second of silence the gyro contribution is taken off the stick and the motion data
+// reads "no rotation". Buttons and sticks are left as they are, because a controller that
+// only reports changes looks the same as a stall.
+void SCCoreNoteSilence(double hostTime);
 
 #pragma mark - Out: gamepad
 

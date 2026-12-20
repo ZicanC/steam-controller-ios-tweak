@@ -36,6 +36,7 @@ static struct {
     SCGyroStickMode gyroStickMode;
     SCGate gyroStickGate;
     SCGyroStickConfig gyroStick;
+    BOOL gyroStickWorldYaw;     // steer about the vertical instead of the controller's own axis
     BOOL calibrationLog;
     BOOL rawDump;
 } gSettings;
@@ -43,9 +44,15 @@ static struct {
 // Rates and thresholds that are not worth exposing.
 static const double kImuDeadAfterSeconds   = 0.5;   // no fresh IMU timestamp for this long = not live
 static const double kTriggerGateThreshold  = 0.3;   // a trigger counts as "held" for gating past this
-static const double kMinStepSeconds        = 0.0002;
+static const double kSilenceAfterSeconds   = 0.5;   // no report at all for this long = stalled
+static const double kMinStepSeconds        = 0.0002; // floor for device-clock steps only
 static const double kMaxStepSeconds        = 0.05;
-static const double kUnitCheckSeconds      = 2.0;   // how long to compare device and host clocks
+static const double kUnitCheckSeconds      = 2.0;   // how much clock time to compare
+static const int    kUnitCheckMinSamples   = 50;
+static const double kUnitCheckStepLimit    = 0.25;  // steps longer than this are gaps, not ticks
+static const double kUnitCheckPatience     = 10.0;  // say so if no verdict after this long
+static const double kIdleAfterSeconds      = 0.05;  // IMU samples this late count as missing
+static const double kAccelScaleHintSeconds = 2.0;
 static const unsigned long long kMaxRawDumpBytes = 20ull * 1024 * 1024;
 
 #pragma mark - State (guarded by gLock)
@@ -69,9 +76,23 @@ static uint64_t gImuSampleCount;
 // Device-clock calibration. The IMU timestamp unit is documented as 1 us (layout A) and
 // 32 us (layout B) but was never confirmed on hardware, so the first seconds of data are
 // compared with the host clock and the measured ratio is used from then on.
-static BOOL   gUnitChecked;
+static BOOL   gUnitChecked;         // a verdict was reached for this link and layout
+static BOOL   gUseDeviceClock;      // ... and it was "the device clock can be used"
 static double gUnitCheckDeviceSeconds, gUnitCheckHostSeconds, gUnitCheckStartHostTime;
+static int    gUnitCheckSamples;
+static BOOL   gUnitCheckPatienceLogged;
 static double gDeviceClockScale = 1.0;
+
+// Reports stopped arriving although the link is up (see SCCoreNoteSilence).
+static BOOL   gSilent;
+static double gSilentSince;
+
+// Time the accelerometer has read something other than about 1 G, for the scale hint.
+static double gAccelOffScaleSeconds;
+static BOOL   gAccelScaleHintLogged;
+static int    gBiasLearnCountLogged, gBiasRejectedLogged;
+static SCVec3 gBiasLogged;
+static _Atomic int gReportsLoggedThisLink;
 
 static SCGyroBias  gBias;
 static SCFusion    gGCFusion, gCMFusion;
@@ -98,7 +119,11 @@ static void rawDump(SCReportKind kind, const uint8_t *bytes, size_t length, doub
     if (!gDumpQueue) return;
     NSData *copy = [NSData dataWithBytes:bytes length:length];
     dispatch_async(gDumpQueue, ^{
-        if (gDumpBytes > kMaxRawDumpBytes) return;
+        if (gDumpBytes > kMaxRawDumpBytes) {
+            SCLogOnce(@"core.rawdump.full", @"core: the raw dump reached %llu MB and stops here; the log continues",
+                      kMaxRawDumpBytes / (1024 * 1024));
+            return;
+        }
         NSMutableString *line = [NSMutableString stringWithFormat:@"%.6f %02x ", hostTime, (unsigned)kind];
         const uint8_t *p = copy.bytes;
         for (NSUInteger i = 0; i < copy.length; i++) [line appendFormat:@"%02x", p[i]];
@@ -112,7 +137,24 @@ static void openRawDump(void) {
     NSString *directory = SCLogDirectory();
     if (!directory) return;
     NSString *path = [directory stringByAppendingPathComponent:@"SCTweak.raw.log"];
-    [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+    NSFileManager *files = [NSFileManager defaultManager];
+    // Recording while a recording is being played back would overwrite the file being read
+    // (or produce a copy of it), so a replay run never dumps.
+    if ([SCConfigString(@"source", @"ble").lowercaseString isEqualToString:@"replay"]) {
+        SCLog(@"core: rawDump is ignored while source = replay");
+        return;
+    }
+    // Keep the previous session: the usual sequence is "reproduce, quit, relaunch to try a
+    // setting", and the relaunch must not erase the recording of the failing run.
+    NSDictionary *existing = [files attributesOfItemAtPath:path error:nil];
+    if (existing && existing.fileSize > 0) {
+        NSString *previous = [path stringByAppendingString:@".1"];
+        [files removeItemAtPath:previous error:nil];
+        if ([files moveItemAtPath:path toPath:previous error:nil]) {
+            SCLog(@"core: the previous raw dump was kept as %@", previous.lastPathComponent);
+        }
+    }
+    [files createFileAtPath:path contents:nil attributes:nil];
     gDumpHandle = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!gDumpHandle) return;
     gDumpQueue = dispatch_queue_create("dev.sctweak.rawdump", DISPATCH_QUEUE_SERIAL);
@@ -185,13 +227,22 @@ void SCCoreInit(void) {
     gSettings.gyroStick.smoothing     = SCConfigDouble(@"gyroStickSmoothing", 0.3);
     gSettings.gyroStick.invertX       = SCConfigBool(@"gyroStickInvertX", NO);
     gSettings.gyroStick.invertY       = SCConfigBool(@"gyroStickInvertY", NO);
-    gSettings.gyroStick.useRollForYaw = [SCConfigString(@"gyroStickSteer", @"yaw").lowercaseString isEqualToString:@"roll"];
+    NSString *steer = SCConfigString(@"gyroStickSteer", @"yaw").lowercaseString;
+    gSettings.gyroStick.useRollForYaw = [steer isEqualToString:@"roll"];
+    gSettings.gyroStickWorldYaw = [steer isEqualToString:@"world"];
+    if (![@[@"yaw", @"roll", @"world"] containsObject:steer]) {
+        SCLog(@"core: config gyroStickSteer = '%@' unknown (yaw|roll|world); using yaw", steer);
+    }
 
     gSettings.calibrationLog = SCConfigBool(@"calibrationLog", NO);
     gSettings.rawDump        = SCConfigBool(@"rawDump", NO);
     if (gSettings.rawDump) openRawDump();
 
     SCGyroBiasReset(&gBias);
+    gBiasLearnCountLogged = gBiasRejectedLogged = 0;
+    gBiasLogged = SCVec3Make(0, 0, 0);
+    gAccelOffScaleSeconds = 0;
+    gAccelScaleHintLogged = NO;
     SCFusionReset(&gGCFusion);
     SCFusionReset(&gCMFusion);
     SCGyroStickReset(&gGyroStick);
@@ -213,42 +264,94 @@ static BOOL gyroStickActive(const SCRawState *state) {
     return gSettings.gyroStickMode == SCGyroStickWhileHeld ? held : !held;
 }
 
-// Step length for one fresh IMU sample. Notifications arrive in bursts over BLE, so the
-// device clock gives much steadier steps than arrival times; the host clock is used until
-// the device clock's unit has been measured.
-static double stepSeconds(const SCRawState *state, double hostTime) {
-    double hostStep = gLastFreshImuHostTime > 0 ? hostTime - gLastFreshImuHostTime : 0.004;
-    double deviceStep = gHasImuTimestamp
-        ? SCImuTimestampDeltaMicros(state->kind, gImuTimestamp, state->imuTimestamp) / 1e6 : 0.0;
+static void resetUnitCheck(void) {
+    gUnitChecked = NO;
+    gUseDeviceClock = NO;
+    gUnitCheckDeviceSeconds = gUnitCheckHostSeconds = gUnitCheckStartHostTime = 0;
+    gUnitCheckSamples = 0;
+    gUnitCheckPatienceLogged = NO;
+    gDeviceClockScale = 1.0;
+}
 
-    if (!gUnitChecked && gHasImuTimestamp) {
+// Decides, once enough clock time has been compared, whether the device clock can be used
+// for integration steps and in which unit it counts.
+static void concludeUnitCheck(SCReportKind kind) {
+    double ratio = gUnitCheckDeviceSeconds / gUnitCheckHostSeconds;
+    gUnitChecked = YES;
+    if (ratio > 0.8 && ratio < 1.25) {
+        gUseDeviceClock = YES;
+        gDeviceClockScale = 1.0;
+        SCLog(@"core: IMU timestamp unit confirmed for report 0x%02x (device/host clock ratio %.3f over %.1f s, %d samples)",
+              (unsigned)kind, ratio, gUnitCheckHostSeconds, gUnitCheckSamples);
+        return;
+    }
+    // A different unit shows up as a clean power-of-two ratio. Anything else is not a unit
+    // at all (a counter that is not a clock, or one that jumps), and is not used.
+    static const double candidates[] = { 1.0 / 32, 1.0 / 16, 1.0 / 8, 1.0 / 4, 1.0 / 2, 2, 4, 8, 16, 32 };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (ratio > candidates[i] * 0.85 && ratio < candidates[i] * 1.15) {
+            gUseDeviceClock = YES;
+            gDeviceClockScale = 1.0 / candidates[i];
+            SCLog(@"core: IMU timestamp of report 0x%02x counts in a different unit than documented: device/host clock "
+                  @"ratio %.4f over %.1f s (%d samples), i.e. one tick is %g times the documented one. Steps are scaled "
+                  @"accordingly. Nothing needs changing, but please report this line.",
+                  (unsigned)kind, ratio, gUnitCheckHostSeconds, gUnitCheckSamples, gDeviceClockScale);
+            return;
+        }
+    }
+    gUseDeviceClock = NO;
+    SCLog(@"core: IMU timestamp of report 0x%02x does not behave like a clock: it advanced %.3f s (in documented units) "
+          @"while %.3f s passed here (%d samples, ratio %.4f). Arrival times are used for motion instead, which is "
+          @"slightly less smooth. Please report this line together with a rawDump recording.",
+          (unsigned)kind, gUnitCheckDeviceSeconds, gUnitCheckHostSeconds, gUnitCheckSamples, ratio);
+}
+
+// Step length for one fresh IMU sample. Notifications arrive in bursts over BLE, so the
+// device clock gives much steadier steps than arrival times; arrival times are used until
+// the device clock's unit has been measured against the host clock.
+//
+// `wasLive` is whether the previous fresh sample was recent. When it is NO this sample is
+// the first after the IMU was off or frozen: the timestamp field then jumps from whatever
+// constant it held to the controller's running clock, which says nothing about how much
+// time passed, so that step is neither measured nor used.
+static double stepSeconds(const SCRawState *state, double hostTime, BOOL wasLive) {
+    double hostStep = gLastFreshImuHostTime > 0 ? hostTime - gLastFreshImuHostTime : 0.004;
+    if (hostStep < 0) hostStep = 0;
+    if (!wasLive) return fmin(hostStep, 0.01);
+
+    double deviceStep = SCImuTimestampDeltaMicros(state->kind, gImuTimestamp, state->imuTimestamp) / 1e6;
+
+    if (!gUnitChecked) {
         if (gUnitCheckStartHostTime == 0) gUnitCheckStartHostTime = hostTime;
-        gUnitCheckDeviceSeconds += deviceStep;
-        gUnitCheckHostSeconds += hostStep;
-        if (hostTime - gUnitCheckStartHostTime >= kUnitCheckSeconds && gUnitCheckDeviceSeconds > 0) {
-            double ratio = gUnitCheckDeviceSeconds / gUnitCheckHostSeconds;
-            gUnitChecked = YES;
-            if (ratio > 0.8 && ratio < 1.25) {
-                gDeviceClockScale = 1.0;
-                SCLog(@"core: IMU timestamp unit confirmed (device/host clock ratio %.3f over %.1f s)", ratio, gUnitCheckHostSeconds);
-            } else {
-                gDeviceClockScale = 1.0 / ratio;
-                SCLog(@"core: IMU timestamp unit is NOT as documented: device/host clock ratio %.4f "
-                      @"(1/16 = 0.0625 would mean 16 us ticks, 1/32 = 0.031 would mean 32 us). "
-                      @"Scaling device steps by %.3f from now on.", ratio, gDeviceClockScale);
-            }
+        // Only ordinary consecutive ticks are compared; a long step is a gap in delivery.
+        if (hostStep < kUnitCheckStepLimit && deviceStep > 0 && deviceStep < kUnitCheckStepLimit) {
+            gUnitCheckDeviceSeconds += deviceStep;
+            gUnitCheckHostSeconds += hostStep;
+            gUnitCheckSamples++;
+        }
+        if (gUnitCheckHostSeconds >= kUnitCheckSeconds && gUnitCheckSamples >= kUnitCheckMinSamples) {
+            concludeUnitCheck(state->kind);
+        } else if (!gUnitCheckPatienceLogged && hostTime - gUnitCheckStartHostTime > kUnitCheckPatience) {
+            gUnitCheckPatienceLogged = YES;
+            SCLog(@"core: the IMU timestamp unit could not be checked in %.0f s (usable so far: %d samples, device %.3f s, "
+                  @"host %.3f s); arrival times are used for motion meanwhile",
+                  kUnitCheckPatience, gUnitCheckSamples, gUnitCheckDeviceSeconds, gUnitCheckHostSeconds);
         }
     }
 
-    double step = gUnitChecked ? deviceStep * gDeviceClockScale : hostStep;
-    if (step < kMinStepSeconds) step = kMinStepSeconds;
-    if (step > kMaxStepSeconds) step = kMaxStepSeconds;
-    return step;
+    if (gUnitChecked && gUseDeviceClock) {
+        double step = deviceStep * gDeviceClockScale;
+        if (step < kMinStepSeconds) step = kMinStepSeconds;
+        return fmin(step, kMaxStepSeconds);
+    }
+    // Arrival times: several reports delivered together have steps of nearly zero, and a
+    // floor would count that time twice.
+    return fmin(hostStep, kMaxStepSeconds);
 }
 
 // Processes one fresh IMU sample. Caller holds gLock.
-static void processImu(const SCRawState *state, double hostTime) {
-    double dt = stepSeconds(state, hostTime);
+static void processImu(const SCRawState *state, double hostTime, BOOL wasLive) {
+    double dt = stepSeconds(state, hostTime, wasLive);
 
     SCVec3 rawGyroDps = scaled(SCVec3Make(state->gyro[0], state->gyro[1], state->gyro[2]),
                                SC_GYRO_DPS_PER_LSB * gSettings.gyroScale);
@@ -257,23 +360,70 @@ static void processImu(const SCRawState *state, double hostTime) {
     double accelMagnitude = SCVec3Length(rawAccelG);
 
     if (gSettings.gyroAutoCalibrate) {
-        BOOL hadBias = gBias.hasBias;
-        rawGyroDps = SCGyroBiasUpdate(&gBias, rawGyroDps, accelMagnitude, dt);
-        if (!hadBias && gBias.hasBias) {
-            SCLog(@"core: gyro zero offset learned: %.2f %.2f %.2f deg/s; |accel| at rest %.3f G (expect 1.000)",
-                  gBias.bias.x, gBias.bias.y, gBias.bias.z, accelMagnitude);
+        rawGyroDps = SCGyroBiasUpdate(&gBias, rawGyroDps, rawAccelG, dt);
+        // Every change is logged, not only the first: a slow steady turn can be mistaken
+        // for an offset, and the log is the only place that shows it.
+        if (gBias.learnCount != gBiasLearnCountLogged) {
+            BOOL first = gBiasLearnCountLogged == 0;
+            SCVec3 change = minus(gBias.bias, gBiasLogged);
+            gBiasLearnCountLogged = gBias.learnCount;
+            if (first) {
+                gBiasLogged = gBias.bias;
+                SCLog(@"core: gyro zero offset learned: %.2f %.2f %.2f deg/s; |accel| at rest %.3f G (expect 1.000)",
+                      gBias.bias.x, gBias.bias.y, gBias.bias.z, accelMagnitude);
+            } else if (SCVec3Length(change) > 0.5) {
+                gBiasLogged = gBias.bias;
+                SCLogEvery(@"core.bias.change", 5.0, @"core: gyro zero offset changed to %.2f %.2f %.2f deg/s (by %.2f)",
+                           gBias.bias.x, gBias.bias.y, gBias.bias.z, SCVec3Length(change));
+            }
+        }
+        if (gBias.rejectedCount != gBiasRejectedLogged) {
+            gBiasRejectedLogged = gBias.rejectedCount;
+            SCLogEvery(@"core.bias.rejected", 30.0, @"core: the controller was steady for a while but its gyro read %.2f %.2f %.2f deg/s, "
+                       @"too much to be a zero offset, so it was not learned. If the controller really was lying still, the gyro "
+                       @"scale is off (gyroScale) or this unit has a large offset; please report this line.",
+                       gBias.lastRejected.x, gBias.lastRejected.y, gBias.lastRejected.z);
         }
     }
 
-    SCGyroStickAccumulate(&gGyroStick, &gSettings.gyroStick, rawGyroDps, dt, gyroStickActive(state));
+    // The accelerometer scale is taken from another Valve device, not from this one's data
+    // sheet. If it is wrong nothing reads 1 G, the zero offset is never learned and gravity
+    // is never corrected, so say what to set.
+    if (accelMagnitude > 0.05 && (accelMagnitude < 0.7 || accelMagnitude > 1.3)) {
+        gAccelOffScaleSeconds += dt;
+        if (!gAccelScaleHintLogged && gAccelOffScaleSeconds > kAccelScaleHintSeconds) {
+            gAccelScaleHintLogged = YES;
+            SCLog(@"core: the accelerometer has read %.2f G rather than about 1 G for %.0f s. If the controller was at rest, "
+                  @"its scale is not what was assumed: set accelScale = %.3f in SCTweak.conf (it is %.3f now) and "
+                  @"please report this line.",
+                  accelMagnitude, kAccelScaleHintSeconds, gSettings.accelScale / accelMagnitude, gSettings.accelScale);
+        }
+    } else if (accelMagnitude >= 0.7) {
+        gAccelOffScaleSeconds = 0;
+    }
 
     SCVec3 gyroRad = scaled(rawGyroDps, M_PI / 180.0);
 
-    // GCMotion: controller frame.
+    // GCMotion: controller frame. Apple reports a controller's rotation rate and its
+    // acceleration in two different frames (the rate frame has z up for a controller lying
+    // flat, the acceleration frame has y up; SDL's GameController backend undoes exactly
+    // this). Gravity and attitude belong to the acceleration frame, so the filter gets the
+    // rate turned into that frame: x stays, y is the rate frame's z, z is minus its y.
     SCVec3 gcRate = SCAxisMapApply(gSettings.gcGyroMap, gyroRad);
     SCVec3 gcAccel = SCAxisMapApply(gSettings.gcAccelMap, rawAccelG);
-    SCFusionUpdate(&gGCFusion, gcRate, gcAccel, dt, gSettings.fusionKp);
+    SCVec3 gcRateInAccelFrame = SCVec3Make(gcRate.x, gcRate.z, -gcRate.y);
+    SCFusionUpdate(&gGCFusion, gcRateInAccelFrame, gcAccel, dt, gSettings.fusionKp);
     SCVec3 gcGravity = SCFusionGravity(&gGCFusion);
+
+    // Gyro to stick. Steering normally follows the controller's own yaw axis; "world"
+    // follows the vertical instead, so that turning left turns left however far the
+    // controller is tilted. That needs gravity, hence the order.
+    SCVec3 stickRate = rawGyroDps;
+    if (gSettings.gyroStickWorldYaw && gGCFusion.initialised) {
+        SCVec3 rateDps = scaled(gcRateInAccelFrame, 180.0 / M_PI);
+        stickRate.z = -(rateDps.x * gcGravity.x + rateDps.y * gcGravity.y + rateDps.z * gcGravity.z);
+    }
+    SCGyroStickAccumulate(&gGyroStick, &gSettings.gyroStick, stickRate, dt, gyroStickActive(state));
 
     // CoreMotion: the controller stands in for the tablet, so its vectors are first put in
     // the frame of the screen as the player sees it and then into the device frame, which
@@ -304,6 +454,20 @@ static void processImu(const SCRawState *state, double hostTime) {
     gMotion.rawGyroDps = rawGyroDps;
     gMotion.rawAccelG = rawAccelG;
     gHasMotion = YES;
+}
+
+// The IMU stopped delivering: what the game last saw must not go on acting. Publishes a
+// sample with a new index (consumers only write new ones) that says "not rotating, not
+// accelerating" and keeps the orientation. Caller holds gLock.
+static void publishNoRotation(double hostTime) {
+    SCVec3 zero = SCVec3Make(0, 0, 0);
+    gMotion.index = ++gImuSampleCount;
+    gMotion.hostTime = hostTime;
+    gMotion.live = NO;
+    gMotion.gcRotationRate = gMotion.cmRotationRate = gMotion.rawGyroDps = zero;
+    gMotion.gcUserAcceleration = gMotion.cmUserAcceleration = zero;
+    gMotion.gcAcceleration = gMotion.gcGravity;
+    gMotion.cmAcceleration = gMotion.cmGravity;
 }
 
 #pragma mark - In
@@ -339,9 +503,8 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     // The first few reports of each kind in full, then one every ten seconds: enough to
     // check the layout by hand without flooding the log.
     NSString *kindKey = [NSString stringWithFormat:@"core.raw.%02x", (unsigned)kind];
-    static _Atomic int firstReportsLogged;
-    if (atomic_load(&firstReportsLogged) < 5) {
-        atomic_fetch_add(&firstReportsLogged, 1);
+    if (atomic_load(&gReportsLoggedThisLink) < 5) {
+        atomic_fetch_add(&gReportsLoggedThisLink, 1);
         SCLogHex([NSString stringWithFormat:@"core: report 0x%02x", (unsigned)kind], bytes, length);
     } else {
         SCLogEvery(kindKey, 10, @"core: report 0x%02x: %@", (unsigned)kind, SCHexString(bytes, length));
@@ -350,42 +513,60 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     SCRawState state;
     if (!SCParseState(kind, bytes, length, &state)) { logRejected(kind, bytes, length); return; }
 
-    BOOL freshImu = NO, becameLive = NO, wentDead = NO, askMaintenance = NO;
+    BOOL freshImu = NO, becameLive = NO, wentDead = NO, askMaintenance = NO, resumed = NO;
     SCMotionSample sample;
+    uint32_t previousTimestamp = 0;
+    double liveHostStep = 0, silentFor = 0;
 
     os_unfair_lock_lock(&gLock);
     gState = state;
     gHasState = YES;
     gLatchedButtons |= state.buttons;
     gReportCount++;
+    if (gSilent) {
+        gSilent = NO;
+        resumed = YES;
+        silentFor = hostTime - gSilentSince;
+    }
 
     // The two layouts count time in different units and widths. If the stream moves from
     // one characteristic to the other, the stored timestamp means nothing to the new one,
     // and a unit measured (or half measured) on the old one does not apply.
     if (gHasImuTimestamp && state.kind != gImuKind) {
         gHasImuTimestamp = NO;
-        gUnitChecked = NO;
-        gUnitCheckDeviceSeconds = gUnitCheckHostSeconds = gUnitCheckStartHostTime = 0;
-        gDeviceClockScale = 1.0;
+        resetUnitCheck();
     }
     gImuKind = state.kind;
 
     freshImu = !gHasImuTimestamp || state.imuTimestamp != gImuTimestamp;
     // The very first report only establishes the timestamp; a sample needs a step.
     if (freshImu && gHasImuTimestamp) {
-        processImu(&state, hostTime);
+        // gImuLive still describes the time before this sample: NO means the timestamp
+        // was frozen (IMU off) until now, and stepSeconds must not read a step from it.
+        previousTimestamp = gImuTimestamp;
+        liveHostStep = hostTime - gLastFreshImuHostTime;
+        processImu(&state, hostTime, gImuLive);
         sample = gMotion;
         if (!gImuLive) { gImuLive = YES; becameLive = YES; }
     } else {
         freshImu = NO;
-        // No new IMU data in this report: count the time as "no rotation" so the gyro
-        // stick returns to centre instead of holding its last deflection.
-        double idle = gLastReportHostTime > 0 ? hostTime - gLastReportHostTime : 0.0;
-        if (idle > kMaxStepSeconds) idle = kMaxStepSeconds;
-        SCGyroStickAccumulate(&gGyroStick, &gSettings.gyroStick, SCVec3Make(0, 0, 0), idle, NO);
+        // No new IMU data in this report. A report or two without a new sample is normal
+        // when reports outpace the IMU, and the next sample's step covers that time. Only
+        // when samples are really missing is the time counted as "no rotation", so that
+        // the gyro stick returns to centre instead of holding its last deflection.
+        if (gHasImuTimestamp && hostTime - gLastFreshImuHostTime > kIdleAfterSeconds) {
+            double idle = gLastReportHostTime > 0 ? hostTime - gLastReportHostTime : 0.0;
+            if (idle > kMaxStepSeconds) idle = kMaxStepSeconds;
+            SCGyroStickAccumulate(&gGyroStick, &gSettings.gyroStick, SCVec3Make(0, 0, 0), idle, NO);
+        }
         if (gHasImuTimestamp && hostTime - gLastFreshImuHostTime > kImuDeadAfterSeconds) {
             askMaintenance = YES;
-            if (gImuLive) { gImuLive = NO; gMotion.live = NO; wentDead = YES; }
+            if (gImuLive) {
+                gImuLive = NO;
+                wentDead = YES;
+                publishNoRotation(hostTime);
+                sample = gMotion;
+            }
         }
     }
     if (freshImu || !gHasImuTimestamp) gLastFreshImuHostTime = hostTime;
@@ -394,12 +575,19 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     gLastReportHostTime = hostTime;
     os_unfair_lock_unlock(&gLock);
 
+    if (resumed) SCLog(@"core: reports are arriving again after %.1f s of silence", silentFor);
     if (becameLive) {
-        SCLog(@"core: IMU is live (timestamp advancing)");
+        // The numbers show what the timestamp field held before the IMU was switched on
+        // (zero, a frozen value, or already running), which nobody has seen on hardware.
+        SCLog(@"core: IMU is live (timestamp advancing): report 0x%02x, timestamp %u -> %u, %.3f s after the previous "
+              @"change; this report: %@", (unsigned)kind, previousTimestamp, state.imuTimestamp, liveHostStep,
+              SCHexString(bytes, length));
         SCCMSetControllerLive(YES);
     }
     if (wentDead) {
         SCLog(@"core: IMU stopped (reports still arriving, timestamp frozen for %.1f s); asking for the enable command again", kImuDeadAfterSeconds);
+        // Push clients get the "no rotation" sample before the hand-back.
+        SCCMSampleAvailable(&sample);
         SCCMSetControllerLive(NO);
     }
     // Reports without a moving IMU timestamp mean the enable setting is not in effect
@@ -424,10 +612,48 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
     SCGCFrameAvailable();
 }
 
+void SCCoreNoteSilence(double hostTime) {
+    BOOL stalled = NO, wasLive = NO, hadMotion = NO;
+    SCMotionSample sample;
+    os_unfair_lock_lock(&gLock);
+    if (atomic_load(&gLinkReady) && gHasState && !gSilent && gLastReportHostTime > 0 &&
+        hostTime - gLastReportHostTime > kSilenceAfterSeconds) {
+        gSilent = YES;
+        gSilentSince = gLastReportHostTime;
+        stalled = YES;
+        wasLive = gImuLive;
+        gImuLive = NO;
+        // Buttons and sticks stay: a controller that only reports changes looks exactly
+        // like this while nothing is touched. The rotation must go, because a rate is
+        // only true for the moment it was measured.
+        SCGyroStickReset(&gGyroStick);
+        hadMotion = gHasMotion;
+        if (hadMotion) {
+            publishNoRotation(hostTime);
+            sample = gMotion;
+        }
+    }
+    os_unfair_lock_unlock(&gLock);
+    if (!stalled) return;
+
+    SCLog(@"core: no report for %.1f s although the link is up; the gyro is taken off the stick and motion reads "
+          @"'not rotating' until reports return (buttons and sticks are left as they were)", kSilenceAfterSeconds);
+    if (hadMotion) SCCMSampleAvailable(&sample);
+    if (wasLive) SCCMSetControllerLive(NO);
+    SCGCFrameAvailable();
+}
+
 void SCCoreSetLinkReady(BOOL ready) {
     BOOL wasLive = NO;
     os_unfair_lock_lock(&gLock);
     atomic_store(&gLinkReady, ready);
+    if (ready) {
+        // Rates in the status line are measured from here, so the first line after a
+        // connection does not read "0/s" for a stream that is running.
+        gStatusLastTime = SCUptime();
+        gStatusLastReports = gReportCount;
+        gStatusLastImu = gImuSampleCount;
+    }
     if (!ready) {
         // Start from scratch on the next connection: stale orientation or a stale
         // timestamp would produce one wild sample.
@@ -440,6 +666,11 @@ void SCCoreSetLinkReady(BOOL ready) {
         gImuLive = NO;
         gHasMotion = NO;
         gMotion.live = NO;
+        gSilent = NO;
+        // The next controller (or the same one after a firmware change) may count time
+        // differently, and its first reports are worth seeing in full again.
+        resetUnitCheck();
+        atomic_store(&gReportsLoggedThisLink, 0);
         SCFusionReset(&gGCFusion);
         SCFusionReset(&gCMFusion);
         SCGyroStickReset(&gGyroStick);

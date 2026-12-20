@@ -280,6 +280,27 @@ static void testFusion(void) {
     SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, -3), 0.004, 1.0);
     CHECK(!f.initialised);
 
+    // ... but not for ever: an accelerometer with the wrong scale never reads 1 G, and its
+    // direction is right all the same. After half a second the filter starts from that.
+    SCFusionReset(&f);
+    for (int i = 0; i < 100; i++) SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, -0.5, 0), 0.004, 1.0);
+    CHECK(!f.initialised);                                      // 0.4 s: still waiting
+    for (int i = 0; i < 50; i++) SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, -0.5, 0), 0.004, 1.0);
+    CHECK(f.initialised);
+    g = SCFusionGravity(&f);
+    CHECK_NEAR(g.x, 0, 1e-9); CHECK_NEAR(g.y, -1, 1e-9); CHECK_NEAR(g.z, 0, 1e-9);
+    // ... and the gyro is integrated from there although the accelerometer is never trusted.
+    for (int i = 0; i < 1571; i++) SCFusionUpdate(&f, SCVec3Make(0, 0, 1), SCVec3Make(0, -0.5, 0), 0.001, 1.0);
+    g = SCFusionGravity(&f);
+    CHECK_NEAR(g.x, -1, 2e-3); CHECK_NEAR(g.y, 0, 2e-3);
+
+    // No accelerometer at all: level, gyro only.
+    SCFusionReset(&f);
+    for (int i = 0; i < 200; i++) SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, 0), 0.004, 1.0);
+    CHECK(f.initialised);
+    g = SCFusionGravity(&f);
+    CHECK_NEAR(g.z, -1, 1e-9);
+
     // The quaternion stays normalised under long integration.
     SCFusionReset(&f);
     SCFusionUpdate(&f, SCVec3Make(0, 0, 0), SCVec3Make(0, 0, -1), 0.004, 1.0);
@@ -289,31 +310,83 @@ static void testFusion(void) {
 
 #pragma mark - Gyro bias
 
+// What a hand cannot be told apart from: a slow, perfectly steady turn.
+static void testGyroBiasSteadyTurn(void) {
+    SCGyroBias b;
+    SCVec3 out;
+
+    // 8 deg/s is more than any zero offset: never learned, and counted for the log.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 2000; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0, 0, 8), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(!b.hasBias);
+    CHECK(b.rejectedCount >= 4);
+    CHECK_NEAR(out.z, 8, 1e-9);
+
+    // 2 deg/s could be an offset. With nothing learned yet it is taken at once ...
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(b.hasBias && b.learnCount == 1);
+
+    // ... but once an offset is known, a different one must persist for two windows.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK(b.hasBias && b.learnCount == 1);
+    for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);    // 1.6 s: one window
+    CHECK_NEAR(b.bias.z, 0, 1e-9);
+    CHECK_NEAR(out.z, 2, 1e-9);
+    for (int i = 0; i < 400; i++) out = SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);    // the second
+    CHECK_NEAR(b.bias.z, 2, 1e-6);
+    CHECK(b.learnCount == 2);
+
+    // Movement between the two windows starts the count again.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
+    for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);
+    SCGyroBiasUpdate(&b, SCVec3Make(60, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
+    for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 2), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK_NEAR(b.bias.z, 0, 1e-9);
+
+    // A slow tilt keeps the gyro reading constant but moves the accelerometer's direction:
+    // not still, whatever the rate.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 1000; i++) {
+        double angle = 2.0 * (M_PI / 180.0) * i * 0.004;      // 2 deg/s about x
+        SCGyroBiasUpdate(&b, SCVec3Make(2, 0, 0), SCVec3Make(0, sin(angle), cos(angle)), 0.004);
+    }
+    CHECK(!b.hasBias);
+
+    // Ordinary drift (within 1 deg/s of the known value) is followed at once.
+    SCGyroBiasReset(&b);
+    for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.3, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
+    for (int i = 0; i < 400; i++) SCGyroBiasUpdate(&b, SCVec3Make(0.9, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
+    CHECK_NEAR(b.bias.x, 0.9, 0.05);    // the window that was open at the change averages both
+}
+
 static void testGyroBias(void) {
     SCGyroBias b;
     SCGyroBiasReset(&b);
     SCVec3 offset = SCVec3Make(0.5, -0.3, 0.2), out = offset;
-    for (int i = 0; i < 500; i++) out = SCGyroBiasUpdate(&b, offset, 1.0, 0.004);   // 2 s still
+    for (int i = 0; i < 500; i++) out = SCGyroBiasUpdate(&b, offset, SCVec3Make(0, 0, 1.0), 0.004);   // 2 s still
     CHECK(b.hasBias);
     CHECK_NEAR(out.x, 0, 1e-9); CHECK_NEAR(out.y, 0, 1e-9); CHECK_NEAR(out.z, 0, 1e-9);
 
     // Real motion is passed through with only the offset removed.
-    out = SCGyroBiasUpdate(&b, SCVec3Make(100.5, -0.3, 0.2), 1.0, 0.004);
+    out = SCGyroBiasUpdate(&b, SCVec3Make(100.5, -0.3, 0.2), SCVec3Make(0, 0, 1.0), 0.004);
     CHECK_NEAR(out.x, 100, 1e-9);
 
     // Steady rotation is not mistaken for an offset.
     SCGyroBiasReset(&b);
-    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, SCVec3Make(50, 0, 0), 1.0, 0.004);
+    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, SCVec3Make(50, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
     CHECK(!b.hasBias);
 
     // Nor is a still gyro while the accelerometer says the controller is being moved.
     SCGyroBiasReset(&b);
-    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, offset, 1.4, 0.004);
+    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, offset, SCVec3Make(0, 0, 1.4), 0.004);
     CHECK(!b.hasBias);
 
     // Jitter larger than the tolerance keeps restarting the window.
     SCGyroBiasReset(&b);
-    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, SCVec3Make(i % 2 ? 3.0 : 0.0, 0, 0), 1.0, 0.004);
+    for (int i = 0; i < 1000; i++) SCGyroBiasUpdate(&b, SCVec3Make(i % 2 ? 3.0 : 0.0, 0, 0), SCVec3Make(0, 0, 1.0), 0.004);
     CHECK(!b.hasBias);
 }
 
@@ -383,6 +456,18 @@ static void testGyroStick(void) {
     SCGyroStickOutput(&s, &c, &x, &y);
     CHECK_NEAR(x, -0.28, 1e-6);
 
+    // The minimum output is ramped in over the first 4 deg/s past the dead zone, so a hand
+    // that is barely moving does not jump to it.
+    c = plainStick(); c.minOutput = 0.2; c.deadZoneDps = 2;
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(0, 0, 3), 4, true);         // 1 deg/s past: a quarter of it
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK_NEAR(x, -(0.2 * 0.25 + 0.8 * (1.0 / 200)), 1e-6);
+    SCGyroStickReset(&s);
+    runStick(&s, &c, SCVec3Make(0, 0, 2.001), 4, true);     // just past: nearly nothing
+    SCGyroStickOutput(&s, &c, &x, &y);
+    CHECK(x <= 0 && x > -0.001);
+
     c = plainStick(); c.invertX = true; c.invertY = true;
     SCGyroStickReset(&s);
     runStick(&s, &c, SCVec3Make(100, 0, 100), 4, true);
@@ -423,6 +508,7 @@ int main(void) {
     testTriggers();
     testFusion();
     testGyroBias();
+    testGyroBiasSteadyTurn();
     testGyroStick();
     printf("%d checks, %d failed\n", gChecks, gFailures);
     return gFailures ? 1 : 0;

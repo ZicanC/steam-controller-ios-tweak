@@ -87,8 +87,15 @@ build/mac/unit_tests: tests/unit_tests.c src/SCProtocol.c src/SCMath.c src/SCPro
 	@mkdir -p $(@D)
 	$(MAC_CC) $(WARNINGS) -Werror -O1 -Isrc -o $@ tests/unit_tests.c src/SCProtocol.c src/SCMath.c
 
-test: build/mac/unit_tests
+# The real SCCore.m with the log, the config and the neighbouring modules stubbed out.
+build/mac/core_tests: tests/core_tests.m src/SCCore.m src/SCProtocol.c src/SCMath.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -o $@ \
+		tests/core_tests.m src/SCCore.m src/SCProtocol.c src/SCMath.c
+
+test: build/mac/unit_tests build/mac/core_tests
 	./build/mac/unit_tests
+	./build/mac/core_tests
 
 sim-test: sim
 	./scripts/sim_test.sh

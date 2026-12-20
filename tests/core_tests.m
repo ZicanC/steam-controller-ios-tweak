@@ -1,0 +1,516 @@
+// Tests for SCCore: the real SCCore.m, SCProtocol.c and SCMath.c, with the log, the config
+// and the three neighbouring modules replaced by recorders. Reports are built with
+// SCEncodeState from a controller simulated in its raw frame:
+//
+//   raw gyro  x = pitch (far edge rising +), y = roll, z = yaw (turning left +)
+//   raw accel reads +1 G on z when the controller lies flat (it reports the support force)
+//
+//   make test
+
+#import <Foundation/Foundation.h>
+
+#import "SCBLE.h"
+#import "SCConfig.h"
+#import "SCCore.h"
+#import "SCGameController.h"
+#import "SCLog.h"
+#import "SCMotion.h"
+
+#pragma mark - Recorders standing in for the other modules
+
+static NSMutableArray<NSString *> *gLog;
+static NSMutableDictionary<NSString *, NSString *> *gConfig;
+static NSMutableDictionary<NSString *, NSNumber *> *gLogEveryLast;
+static NSMutableArray<NSString *> *gEvents;         // order of calls into the other modules
+static SCMotionSample gLastPushed;
+static int gPushedSamples, gMaintenanceRequests, gFramesAvailable;
+static double gNow;
+
+static void record(NSString *line) { [gLog addObject:line]; if (getenv("VERBOSE")) printf("    | %s\n", line.UTF8String); }
+
+void SCLog(NSString *format, ...) {
+    va_list args; va_start(args, format);
+    record([[NSString alloc] initWithFormat:format arguments:args]);
+    va_end(args);
+}
+void SCLogOnce(NSString *key, NSString *format, ...) {
+    if (gLogEveryLast[key]) return;
+    gLogEveryLast[key] = @(gNow);
+    va_list args; va_start(args, format);
+    record([[NSString alloc] initWithFormat:format arguments:args]);
+    va_end(args);
+}
+void SCLogEvery(NSString *key, NSTimeInterval seconds, NSString *format, ...) {
+    NSNumber *last = gLogEveryLast[key];
+    if (last && gNow - last.doubleValue < seconds) return;
+    gLogEveryLast[key] = @(gNow);
+    va_list args; va_start(args, format);
+    record([[NSString alloc] initWithFormat:format arguments:args]);
+    va_end(args);
+}
+NSString *SCHexString(const uint8_t *bytes, size_t length) {
+    NSMutableString *s = [NSMutableString string];
+    for (size_t i = 0; i < length; i++) [s appendFormat:@"%02x", bytes[i]];
+    return s;
+}
+void SCLogHex(NSString *prefix, const uint8_t *bytes, size_t length) { record([NSString stringWithFormat:@"%@: %@", prefix, SCHexString(bytes, length)]); }
+NSString *SCLogDirectory(void) { return nil; }
+double SCUptime(void) { return gNow; }
+
+NSString *SCConfigString(NSString *key, NSString *defaultValue) { return gConfig[key] ?: defaultValue; }
+double SCConfigDouble(NSString *key, double defaultValue) { return gConfig[key] ? gConfig[key].doubleValue : defaultValue; }
+NSInteger SCConfigInteger(NSString *key, NSInteger defaultValue) { return gConfig[key] ? gConfig[key].integerValue : defaultValue; }
+BOOL SCConfigBool(NSString *key, BOOL defaultValue) { return gConfig[key] ? gConfig[key].boolValue : defaultValue; }
+
+void SCBLERequestMaintenance(void) { gMaintenanceRequests++; }
+void SCGCSetLinkReady(BOOL ready) { [gEvents addObject:ready ? @"gc ready" : @"gc lost"]; }
+void SCGCFrameAvailable(void) { gFramesAvailable++; }
+void SCCMSetControllerLive(BOOL live) { [gEvents addObject:live ? @"cm live" : @"cm not live"]; }
+void SCCMSampleAvailable(const SCMotionSample *sample) {
+    gLastPushed = *sample;
+    gPushedSamples++;
+    [gEvents addObject:sample->live ? @"cm sample" : @"cm zero sample"];
+}
+
+#pragma mark - Checks
+
+static int gChecks, gFailed;
+static const char *gScenario = "";
+
+static void check(BOOL ok, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
+static void check(BOOL ok, NSString *format, ...) {
+    va_list args; va_start(args, format);
+    NSString *what = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    gChecks++;
+    if (!ok) { gFailed++; printf("FAIL  [%s] %s\n", gScenario, what.UTF8String); }
+    else if (getenv("VERBOSE")) printf("ok    [%s] %s\n", gScenario, what.UTF8String);
+}
+
+static BOOL logHas(NSString *text) {
+    for (NSString *line in gLog) if ([line containsString:text]) return YES;
+    return NO;
+}
+static BOOL near(double a, double b, double tolerance) { return fabs(a - b) <= tolerance; }
+static double angleDegrees(SCVec3 a, SCVec3 b) {
+    double dot = a.x * b.x + a.y * b.y + a.z * b.z;
+    double la = SCVec3Length(a), lb = SCVec3Length(b);
+    if (la < 1e-9 || lb < 1e-9) return 999;
+    double c = dot / (la * lb);
+    return acos(fmax(-1.0, fmin(1.0, c))) * 180.0 / M_PI;
+}
+
+#pragma mark - The simulated controller
+
+typedef struct {
+    SCReportKind kind;
+    BOOL   imuOn;           // off: the IMU block is whatever `frozen*` says and never changes
+    double tickMicros;      // how many microseconds one timestamp tick really is
+    uint64_t clockMicros;   // the controller's own running clock
+    uint32_t frozenTimestamp;
+    SCVec3 rateDps;         // raw frame
+    SCVec3 accelG;          // raw frame
+    uint32_t buttons;
+    uint8_t seq;
+} Sim;
+
+static Sim simMake(SCReportKind kind) {
+    Sim s = { 0 };
+    s.kind = kind;
+    s.imuOn = YES;
+    s.tickMicros = kind == SCReportStateA ? 1.0 : 32.0;
+    s.clockMicros = 600ull * 1000 * 1000;       // the controller has been on for ten minutes
+    s.accelG = SCVec3Make(0, 0, 1);
+    return s;
+}
+
+static int16_t clamp16(double v) { return (int16_t)fmax(-32768, fmin(32767, lround(v))); }
+
+// Sends one report after `stepSeconds` of host (and controller) time.
+static void simStep(Sim *s, double stepSeconds) {
+    gNow += stepSeconds;
+    s->clockMicros += (uint64_t)llround(stepSeconds * 1e6);
+
+    SCRawState state = { 0 };
+    state.kind = s->kind;
+    state.seq = s->seq++;
+    state.buttons = s->buttons;
+    if (s->imuOn) {
+        uint64_t ticks = (uint64_t)((double)s->clockMicros / s->tickMicros);
+        state.imuTimestamp = s->kind == SCReportStateA ? (uint32_t)ticks : (uint32_t)(ticks & 0xFFFF);
+        for (int i = 0; i < 3; i++) {
+            double rate = i == 0 ? s->rateDps.x : (i == 1 ? s->rateDps.y : s->rateDps.z);
+            double accel = i == 0 ? s->accelG.x : (i == 1 ? s->accelG.y : s->accelG.z);
+            state.gyro[i] = clamp16(rate / SC_GYRO_DPS_PER_LSB);
+            state.accel[i] = clamp16(accel / SC_ACCEL_G_PER_LSB);
+        }
+    } else {
+        state.imuTimestamp = s->frozenTimestamp;
+    }
+    uint8_t bytes[SC_STATE_LEN];
+    SCEncodeState(&state, bytes);
+    SCCoreHandleNotification(s->kind, bytes, sizeof(bytes), gNow);
+}
+
+static void simRun(Sim *s, double seconds, double hz) {
+    int steps = (int)llround(seconds * hz);
+    for (int i = 0; i < steps; i++) simStep(s, 1.0 / hz);
+}
+
+// Reports delivered several at a time, as BLE does: `burst` reports share one arrival time.
+static void simRunBursts(Sim *s, double seconds, double hz, int burst) {
+    int steps = (int)llround(seconds * hz);
+    for (int i = 0; i < steps; i++) {
+        if (i % burst == 0) gNow += burst / hz;
+        // The controller's clock advances evenly; only the arrival is bunched.
+        s->clockMicros += (uint64_t)llround(1e6 / hz);
+        simStep(s, 0.0);
+    }
+}
+
+static void begin(const char *name, NSDictionary<NSString *, NSString *> *config) {
+    gScenario = name;
+    if (getenv("VERBOSE")) printf("--- %s\n", name);
+    SCCoreSetLinkReady(NO);
+    gLog = [NSMutableArray array];
+    gEvents = [NSMutableArray array];
+    gLogEveryLast = [NSMutableDictionary dictionary];
+    gConfig = [config mutableCopy] ?: [NSMutableDictionary dictionary];
+    gPushedSamples = gMaintenanceRequests = gFramesAvailable = 0;
+    memset(&gLastPushed, 0, sizeof(gLastPushed));
+    gNow += 100.0;
+    SCCoreInit();
+    SCCoreSetInterfaceOrientation(SCOrientationPortrait);
+    SCCoreSetLinkReady(YES);
+}
+
+static SCMotionSample motion(void) {
+    SCMotionSample sample = { 0 };
+    SCCoreCopyMotionSample(&sample);
+    return sample;
+}
+
+// Turns at `dps` about raw axis `axis` for `seconds` and returns how far the reported
+// gravity direction moved, in degrees. With fusionKp = 0 that is the integrated angle.
+static double turnAndMeasure(Sim *s, int axis, double dps, double seconds, double hz, BOOL useGC) {
+    SCMotionSample before = motion();
+    s->rateDps = SCVec3Make(axis == 0 ? dps : 0, axis == 1 ? dps : 0, axis == 2 ? dps : 0);
+    simRun(s, seconds, hz);
+    s->rateDps = SCVec3Make(0, 0, 0);
+    simRun(s, 0.02, hz);
+    SCMotionSample after = motion();
+    return useGC ? angleDegrees(before.gcGravity, after.gcGravity) : angleDegrees(before.cmGravity, after.cmGravity);
+}
+
+#pragma mark - Scenarios
+
+// The IMU is off when the link comes up; the enable takes effect a moment later and the
+// timestamp field jumps from a constant to the controller's running clock.
+static void testImuSwitchOn(const char *name, SCReportKind kind, uint32_t frozenTimestamp, double hz) {
+    begin(name, @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(kind);
+    s.imuOn = NO;
+    s.frozenTimestamp = frozenTimestamp;
+    simRun(&s, 0.3, hz);
+    check(!SCCoreImuIsLive(), @"not live while the timestamp is frozen");
+    check(gMaintenanceRequests == 0, @"no maintenance request yet: the IMU has not been seen to stop (got %d)", gMaintenanceRequests);
+
+    s.imuOn = YES;
+    simRun(&s, 3.0, hz);
+    check(SCCoreImuIsLive(), @"live after the switch-on");
+    check(logHas(@"IMU is live"), @"'IMU is live' is logged");
+    check(logHas(@"timestamp unit confirmed"), @"the timestamp unit is confirmed despite the jump at switch-on");
+    check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"no false alarm about the unit");
+
+    SCMotionSample before = motion();
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, hz, NO);
+    check(near(pitched, 90, 2.5), @"90 deg/s for 1 s turns CoreMotion gravity by 90 degrees (got %.1f)", pitched);
+    double pitchedGC = angleDegrees(before.gcGravity, motion().gcGravity);
+    check(near(pitchedGC, 90, 2.5), @"and the controller profile's gravity by the same (got %.1f)", pitchedGC);
+}
+
+static void testOtherUnit(void) {
+    begin("unit16", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    s.tickMicros = 16.0;
+    simRun(&s, 3.5, 250);
+    check(logHas(@"different unit"), @"a 16 us tick on layout A is recognised");
+    check(!logHas(@"confirmed"), @"and not reported as confirmed");
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
+    check(near(pitched, 90, 2.5), @"steps are scaled: 90 degrees read as 90 (got %.1f)", pitched);
+}
+
+static void testNotAClock(void) {
+    begin("notclock", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    s.tickMicros = 0.3;         // ratio 3.33: no power of two
+    simRun(&s, 3.5, 250);
+    check(logHas(@"does not behave like a clock"), @"an odd ratio is reported, not adopted");
+    double pitched = turnAndMeasure(&s, 0, 90, 1.0, 250, NO);
+    check(near(pitched, 90, 2.5), @"arrival times are used instead: 90 degrees read as 90 (got %.1f)", pitched);
+}
+
+static void testBursts(void) {
+    begin("bursts", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRunBursts(&s, 3.5, 240, 4);
+    check(logHas(@"timestamp unit confirmed"), @"confirmed with four reports per delivery");
+    SCMotionSample before = motion();
+    s.rateDps = SCVec3Make(90, 0, 0);
+    simRunBursts(&s, 1.0, 240, 4);
+    s.rateDps = SCVec3Make(0, 0, 0);
+    simRunBursts(&s, 0.05, 240, 4);
+    double pitched = angleDegrees(before.cmGravity, motion().cmGravity);
+    check(near(pitched, 90, 2.5), @"bunched delivery does not change the angle (got %.1f)", pitched);
+}
+
+// Before the unit is known, arrival times are used; bunched reports must not be counted twice.
+static void testBurstsBeforeVerdict(void) {
+    begin("bursts-early", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRunBursts(&s, 0.2, 240, 8);
+    SCMotionSample before = motion();
+    s.rateDps = SCVec3Make(90, 0, 0);
+    simRunBursts(&s, 1.0, 240, 8);
+    s.rateDps = SCVec3Make(0, 0, 0);
+    simRunBursts(&s, 0.05, 240, 8);
+    double pitched = angleDegrees(before.cmGravity, motion().cmGravity);
+    check(near(pitched, 90, 4.0), @"on arrival times, eight per delivery: 90 degrees read as about 90 (got %.1f)", pitched);
+}
+
+// Gravity on the controller's own motion profile while turning on the table.
+static void testGravityWhileYawing(void) {
+    begin("gc-yaw", @{ @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 250);
+    SCMotionSample rest = motion();
+    check(near(rest.gcGravity.x, 0, 0.02) && near(rest.gcGravity.y, -1, 0.02) && near(rest.gcGravity.z, 0, 0.02),
+          @"flat at rest the profile's gravity is (0,-1,0) (got %.2f %.2f %.2f)", rest.gcGravity.x, rest.gcGravity.y, rest.gcGravity.z);
+    check(near(rest.cmGravity.x, 0, 0.02) && near(rest.cmGravity.y, -1, 0.02) && near(rest.cmGravity.z, 0, 0.02),
+          @"and CoreMotion's is (0,-1,0): the tablet stands upright (got %.2f %.2f %.2f)", rest.cmGravity.x, rest.cmGravity.y, rest.cmGravity.z);
+
+    double worstGC = 0, worstCM = 0, worstUser = 0;
+    s.rateDps = SCVec3Make(0, 0, 120);
+    for (int i = 0; i < 500; i++) {
+        simStep(&s, 0.004);
+        SCMotionSample m = motion();
+        worstGC = fmax(worstGC, angleDegrees(m.gcGravity, SCVec3Make(0, -1, 0)));
+        worstCM = fmax(worstCM, angleDegrees(m.cmGravity, SCVec3Make(0, -1, 0)));
+        worstUser = fmax(worstUser, SCVec3Length(m.gcUserAcceleration));
+    }
+    check(worstGC < 1.0, @"yawing on the table leaves the profile's gravity alone (worst %.2f degrees off)", worstGC);
+    check(worstCM < 1.0, @"and CoreMotion's (worst %.2f degrees off)", worstCM);
+    check(worstUser < 0.03, @"and reports no user acceleration (worst %.3f G)", worstUser);
+    SCMotionSample m = motion();
+    check(near(m.gcRotationRate.z, 120 * M_PI / 180, 0.01), @"the profile's rotation rate is on its z axis in rad/s (got %.3f %.3f %.3f)",
+          m.gcRotationRate.x, m.gcRotationRate.y, m.gcRotationRate.z);
+    check(near(m.cmRotationRate.y, 120 * M_PI / 180, 0.01), @"CoreMotion's is about the tablet's vertical, +y in portrait (got %.3f %.3f %.3f)",
+          m.cmRotationRate.x, m.cmRotationRate.y, m.cmRotationRate.z);
+}
+
+static void testImuStops(void) {
+    begin("imu-stops", @{ @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 250);
+    SCGamepadFrame frame; BOOL followUp;
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    s.rateDps = SCVec3Make(0, 0, 100);
+    simRun(&s, 0.5, 250);
+    uint64_t indexBefore = motion().index;
+    check(SCVec3Length(motion().gcRotationRate) > 1.0, @"turning: the rate is there");
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    check(frame.rx < -0.3f, @"and on the right stick (got %.3f)", frame.rx);
+
+    // The controller's watchdog switches the IMU off: reports continue, the block freezes.
+    s.imuOn = NO;
+    s.frozenTimestamp = (uint32_t)s.clockMicros;
+    [gEvents removeAllObjects];
+    simRun(&s, 1.0, 250);
+    SCMotionSample m = motion();
+    check(!SCCoreImuIsLive() && !m.live, @"not live after the timestamp froze");
+    check(m.index > indexBefore, @"a new sample was published (index %llu -> %llu)", indexBefore, m.index);
+    check(SCVec3Length(m.gcRotationRate) == 0 && SCVec3Length(m.cmRotationRate) == 0, @"and it says 'not rotating'");
+    check(near(SCVec3Length(m.gcGravity), 1, 0.01), @"gravity is kept");
+    NSUInteger zero = [gEvents indexOfObject:@"cm zero sample"], notLive = [gEvents indexOfObject:@"cm not live"];
+    check(zero != NSNotFound && notLive != NSNotFound && zero < notLive, @"CoreMotion got the zero sample, then the hand-back (%@)",
+          [gEvents componentsJoinedByString:@", "]);
+    check(gMaintenanceRequests > 0, @"the enable command is asked for again (%d requests)", gMaintenanceRequests);
+
+    for (int poll = 0; poll < 6; poll++) {      // a game polling at 60 Hz
+        simRun(&s, 1.0 / 60, 250);
+        SCCoreTakeGamepadFrame(&frame, &followUp);
+    }
+    check(fabsf(frame.rx) < 0.01f, @"the gyro is off the right stick within a few frames (got %.3f)", frame.rx);
+
+    // Switched on again: the timestamp jumps ahead by the second that passed.
+    s.imuOn = YES;
+    s.rateDps = SCVec3Make(0, 0, 0);
+    simRun(&s, 0.5, 250);
+    check(SCCoreImuIsLive(), @"live again");
+    check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"the jump did not disturb the unit check");
+}
+
+static void testSilence(void) {
+    begin("silence", @{ @"gyroAutoCalibrate": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 250);
+    SCGamepadFrame frame; BOOL followUp;
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    s.rateDps = SCVec3Make(0, 0, 100);
+    s.buttons = SC_BTN_A;
+    simRun(&s, 0.5, 250);
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    check(frame.rx < -0.3f, @"turning left holds the right stick left (got %.3f)", frame.rx);
+
+    // Reports stop without a disconnect.
+    int framesBefore = gFramesAvailable;
+    uint64_t indexBefore = motion().index;
+    [gEvents removeAllObjects];
+    SCCoreNoteSilence(gNow + 0.3);
+    check(motion().index == indexBefore && SCCoreImuIsLive(), @"0.3 s of silence changes nothing");
+    SCCoreNoteSilence(gNow + 0.6);
+    SCMotionSample m = motion();
+    check(m.index > indexBefore && SCVec3Length(m.gcRotationRate) == 0 && !m.live, @"0.6 s of silence publishes 'not rotating'");
+    check(!SCCoreImuIsLive(), @"and the IMU no longer counts as live");
+    check([gEvents containsObject:@"cm not live"], @"CoreMotion is handed back (%@)", [gEvents componentsJoinedByString:@", "]);
+    check(gFramesAvailable > framesBefore, @"the fake controller is asked to redraw");
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    check(frame.rx == 0.0f, @"the gyro is off the right stick at once (got %.3f)", frame.rx);
+    check((frame.buttons & SC_BTN_A) != 0, @"the held button stays held");
+    int eventsAfter = (int)gEvents.count;
+    SCCoreNoteSilence(gNow + 0.8);
+    SCCoreNoteSilence(gNow + 1.0);
+    check((int)gEvents.count == eventsAfter, @"further ticks do nothing more");
+    check(logHas(@"no report for"), @"the stall is logged once");
+
+    gNow += 2.0;
+    s.clockMicros += 2000000;
+    simRun(&s, 0.3, 250);
+    check(logHas(@"arriving again"), @"the return of reports is logged");
+    check(SCCoreImuIsLive(), @"and the IMU is live again");
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    simRun(&s, 0.1, 250);
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    check(frame.rx < -0.3f, @"the stick follows the turn again (got %.3f)", frame.rx);
+}
+
+// The stream moves from one characteristic to the other (layout A to layout B).
+static void testLayoutChange(void) {
+    begin("layout-change", @{ @"fusionKp": @"0", @"gyroAutoCalibrate": @"0" });
+    Sim a = simMake(SCReportStateA);
+    simRun(&a, 0.5, 250);
+    Sim b = simMake(SCReportStateB);
+    simRun(&b, 3.0, 250);
+    check(logHas(@"timestamp unit confirmed for report 0x47"), @"the unit is confirmed for the layout in use");
+    check(!logHas(@"different unit") && !logHas(@"does not behave like a clock"), @"no false alarm from mixing the two layouts");
+    double pitched = turnAndMeasure(&b, 0, 90, 1.0, 250, NO);
+    check(near(pitched, 90, 2.5), @"90 degrees read as 90 on layout B, across its 16-bit wrap (got %.1f)", pitched);
+}
+
+// Steering by the vertical: the controller is held pitched up 60 degrees and the player
+// turns left about the vertical.
+static void testWorldSteer(void) {
+    double theta = 60.0 * M_PI / 180.0;
+    float local = 0, world = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        begin(pass ? "steer-world" : "steer-yaw", @{ @"gyroAutoCalibrate": @"0", @"gyroStickSteer": pass ? @"world" : @"yaw",
+                                                      @"gyroStickSmoothing": @"0" });
+        Sim s = simMake(SCReportStateA);
+        s.accelG = SCVec3Make(0, sin(theta), cos(theta));
+        simRun(&s, 1.5, 250);
+        s.rateDps = SCVec3Make(0, 100 * sin(theta), 100 * cos(theta));
+        SCGamepadFrame frame; BOOL followUp;
+        SCCoreTakeGamepadFrame(&frame, &followUp);
+        simRun(&s, 0.2, 250);
+        SCCoreTakeGamepadFrame(&frame, &followUp);
+        if (pass) world = frame.rx; else local = frame.rx;
+    }
+    check(near(local, -(50 - 1.5) / 200.0, 0.02), @"own-axis steering sees half the turn at 60 degrees of tilt (got %.3f)", local);
+    check(near(world, -(100 - 1.5) / 200.0, 0.02), @"steering by the vertical sees all of it (got %.3f)", world);
+}
+
+// An accelerometer whose scale is off: nothing reads 1 G.
+static void testAccelScaleHint(void) {
+    begin("accel-scale", @{ @"gyroAutoCalibrate": @"1" });
+    Sim s = simMake(SCReportStateA);
+    s.accelG = SCVec3Make(0, 0, 0.5);       // what a 4 G range would look like
+    simRun(&s, 3.0, 250);
+    check(logHas(@"set accelScale = 2.000"), @"the log says which accelScale to set");
+    SCMotionSample m = motion();
+    check(near(m.gcGravity.y, -1, 0.05), @"gravity is still found from the direction (got %.2f %.2f %.2f)", m.gcGravity.x, m.gcGravity.y, m.gcGravity.z);
+    double pitched = turnAndMeasure(&s, 0, 45, 1.0, 250, NO);
+    check(pitched > 30, @"and the orientation follows the gyro (moved %.1f degrees)", pitched);
+}
+
+static void testBiasLogging(void) {
+    begin("bias", @{});
+    Sim s = simMake(SCReportStateA);
+    s.rateDps = SCVec3Make(0.6, -0.4, 0.3);
+    simRun(&s, 2.0, 250);
+    check(logHas(@"gyro zero offset learned"), @"a small steady reading at rest is learned as the zero offset");
+    check(SCVec3Length(motion().rawGyroDps) < 0.1, @"and removed (%.2f deg/s left)", SCVec3Length(motion().rawGyroDps));
+
+    // A slow, steady pan of 8 deg/s must not be learned.
+    s.rateDps = SCVec3Make(0.6, -0.4, 8.3);
+    simRun(&s, 4.0, 250);
+    check(near(motion().rawGyroDps.z, 8.0, 0.3), @"a steady 8 deg/s turn is still reported after 4 s (got %.2f)", motion().rawGyroDps.z);
+    check(logHas(@"too much to be a zero offset"), @"and the rejected window is mentioned in the log");
+
+    // A 2 deg/s pan is within what an offset could be: one window is not enough to believe it.
+    begin("bias-slow", @{});
+    Sim t = simMake(SCReportStateA);
+    simRun(&t, 2.0, 250);
+    t.rateDps = SCVec3Make(0, 0, 2.0);
+    simRun(&t, 2.0, 250);
+    check(near(motion().rawGyroDps.z, 2.0, 0.2), @"a 2 deg/s turn lasting one window is not taken for drift (got %.2f)", motion().rawGyroDps.z);
+    simRun(&t, 2.0, 250);
+    check(logHas(@"gyro zero offset changed"), @"a change that persists for two windows is adopted, and logged");
+}
+
+static void testDpadTap(void) {
+    begin("latched", @{});
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.1, 250);
+    SCGamepadFrame frame; BOOL followUp = NO;
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    s.buttons = SC_BTN_DPAD_UP | SC_BTN_RT_FULL;
+    simStep(&s, 0.004);
+    s.buttons = 0;
+    simStep(&s, 0.004);
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    check(frame.dpadY == 1.0f && frame.rt == 1.0f && followUp, @"a one-report d-pad and full-trigger tap is shown once (dpadY %.0f rt %.2f followUp %d)",
+          frame.dpadY, frame.rt, followUp);
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    check(frame.dpadY == 0.0f && frame.rt == 0.0f && !followUp, @"and released on the next take");
+}
+
+int main(void) {
+    @autoreleasepool {
+        gNow = 1000.0;
+        gLog = [NSMutableArray array];
+        gEvents = [NSMutableArray array];
+        gLogEveryLast = [NSMutableDictionary dictionary];
+        gConfig = [NSMutableDictionary dictionary];
+        SCCoreInit();
+
+        testImuSwitchOn("switch-on, zero block, layout A", SCReportStateA, 0, 250);
+        testImuSwitchOn("switch-on, stale timestamp, layout A", SCReportStateA, 599000000u, 250);
+        testImuSwitchOn("switch-on, zero block, layout B", SCReportStateB, 0, 250);
+        testImuSwitchOn("switch-on, slow reports", SCReportStateA, 0, 66);
+        testOtherUnit();
+        testNotAClock();
+        testBursts();
+        testBurstsBeforeVerdict();
+        testGravityWhileYawing();
+        testImuStops();
+        testSilence();
+        testLayoutChange();
+        testWorldSteer();
+        testAccelScaleHint();
+        testBiasLogging();
+        testDpadTap();
+
+        printf("%d checks, %d failed\n", gChecks, gFailed);
+        return gFailed ? 1 : 0;
+    }
+}
