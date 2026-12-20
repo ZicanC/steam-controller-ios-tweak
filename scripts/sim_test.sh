@@ -47,6 +47,10 @@ run() {
             # The opt-in gyro-to-stick mapping, played with the same movement.
             gyrostick-*) export SIMCTL_CHILD_SCTWEAK_GYROSTICK=always
                          export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="${pattern#gyrostick-}" ;;
+            # The back buttons pressing other buttons instead.
+            backmap)     export SIMCTL_CHILD_SCTWEAK_MAPL4=a SIMCTL_CHILD_SCTWEAK_MAPL5=none \
+                                SIMCTL_CHILD_SCTWEAK_MAPR4=rb SIMCTL_CHILD_SCTWEAK_MAPR5=up
+                         export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN=back ;;
             *)           export SIMCTL_CHILD_SCTWEAK_SYNTHPATTERN="$pattern" ;;
           esac
           xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
@@ -67,7 +71,7 @@ run() {
 }
 
 PATTERNS=("$@")
-[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall gyrostick-yaw gyrostick-pitch)
+[ ${#PATTERNS[@]} -eq 0 ] && PATTERNS=(baseline idle buttons yaw pitch tap noimu stall gyrostick-yaw gyrostick-pitch pads back backmap)
 
 failed=0
 for pattern in "${PATTERNS[@]}"; do

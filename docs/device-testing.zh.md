@@ -152,6 +152,44 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 - 如果第 1 步里系统已经原生列出了手柄：日志里会有一行 `native=…` 说明插件做了什么选择。
   默认是 `preferNative`（让位给系统的手柄）。想强制用插件的假手柄就设 `native = preferFake`。
 
+## 触控板和背键
+
+### 触控板
+
+默认左触控板当**十字键**，右触控板当**浮动右摇杆**：
+
+- 右触控板：拇指落在哪里，哪里就是摇杆中心；从落点往外滑就推动摇杆，滑出一定距离后中心会
+  跟着拇指走，所以往回滑能立刻反向；拇指抬起摇杆回中。用法和手机上"在屏幕右侧拖动转视角"
+  一样（参考了 NX2Apple 所基于的 nxnative 触屏右摇杆的做法）。
+- 左触控板：拇指偏离中心超过四分之一时按下对应方向，斜方向也可以；拇指放在中间附近不触发。
+- 触控板和真实摇杆同时有效，每个轴取偏得更远的那个。
+
+在 SCTestApp 里检查：右触控板上落指不动时 `R stick` 为 0，向右滑变正、向上滑变正，抬起回 0；
+左触控板按向右侧时 `dpad` 显示 `+1 +0`。
+
+可选模式（配置里的 `leftPad` / `rightPad`）：`off`、`dpad`、`leftStick` / `rightStick`（按位置，
+触控板中心就是摇杆中心）、`leftSwipe` / `rightSwipe`（浮动）。浮动摇杆太灵敏或太迟钝就调
+`padSwipeRadius`（默认 0.35，越小越灵敏）。
+
+### 背键 L4 / L5 / R4 / R5
+
+默认每个背键是自己的"拨片"（相当于 Xbox Elite 手柄的 Paddle 1–4）。SCTestApp 里看 `paddles`
+一行：按 R4、R5、L4、L5 分别对应 P1、P2、P3、P4。
+
+**注意**：大多数游戏不认识拨片，背键在游戏里会没有反应。这时在配置里把它们映射到普通按键，
+例如：
+
+```
+mapL4 = a
+mapR4 = rb
+mapL5 = l3
+mapR5 = lb+rb
+```
+
+可用的目标：`a b x y lb rb lt rt l3 r3 up down left right menu view steam none`，也可以用 `+`
+连起来同时按几个。两个触控板的按下（click）也能这样映射：`mapLPadClick`、`mapRPadClick`
+（默认不按任何键）。日志里的 `core: trackpads: …; extra buttons: …` 一行会写出当前的设置。
+
 ## 第 4 步：陀螺仪（对应文档第 4 步）
 
 陀螺仪作为**独立的体感输入**交给游戏，不占用摇杆，有两条路：

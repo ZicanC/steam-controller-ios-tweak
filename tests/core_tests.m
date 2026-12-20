@@ -102,6 +102,8 @@ static double angleDegrees(SCVec3 a, SCVec3 b) {
 
 #pragma mark - The simulated controller
 
+static int16_t clamp16(double v) { return (int16_t)fmax(-32768, fmin(32767, lround(v))); }
+
 typedef struct {
     SCReportKind kind;
     BOOL   imuOn;           // off: the IMU block is whatever `frozen*` says and never changes
@@ -111,6 +113,8 @@ typedef struct {
     SCVec3 rateDps;         // raw frame
     SCVec3 accelG;          // raw frame
     uint32_t buttons;
+    int16_t lx, ly, rx, ry;             // sticks
+    double lpad[2], rpad[2];            // trackpad positions, -1..1 (touch bits in buttons)
     uint8_t seq;
 } Sim;
 
@@ -124,7 +128,6 @@ static Sim simMake(SCReportKind kind) {
     return s;
 }
 
-static int16_t clamp16(double v) { return (int16_t)fmax(-32768, fmin(32767, lround(v))); }
 
 // Sends one report after `stepSeconds` of host (and controller) time.
 static void simStep(Sim *s, double stepSeconds) {
@@ -135,6 +138,9 @@ static void simStep(Sim *s, double stepSeconds) {
     state.kind = s->kind;
     state.seq = s->seq++;
     state.buttons = s->buttons;
+    state.lx = s->lx; state.ly = s->ly; state.rx = s->rx; state.ry = s->ry;
+    state.lpadX = clamp16(s->lpad[0] * 32767); state.lpadY = clamp16(s->lpad[1] * 32767);
+    state.rpadX = clamp16(s->rpad[0] * 32767); state.rpadY = clamp16(s->rpad[1] * 32767);
     if (s->imuOn) {
         uint64_t ticks = (uint64_t)((double)s->clockMicros / s->tickMicros);
         state.imuTimestamp = s->kind == SCReportStateA ? (uint32_t)ticks : (uint32_t)(ticks & 0xFFFF);
@@ -644,6 +650,158 @@ static void testGyroStickOffByDefault(void) {
     check(logHas(@"using off"), @"an unknown gyroStick value means off, and says so");
 }
 
+static SCGamepadFrame take(void) {
+    SCGamepadFrame frame = { 0 }; BOOL followUp;
+    SCCoreTakeGamepadFrame(&frame, &followUp);
+    return frame;
+}
+
+// The right trackpad, by default, is a floating right stick: centred where the thumb lands.
+static void testRightPadSwipe(void) {
+    begin("right pad swipe", @{});
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.2, 250);
+    SCGamepadFrame f = take();
+    check(f.rx == 0 && f.ry == 0, @"nothing on the right stick before a touch");
+
+    s.buttons = SC_BTN_RPAD_TOUCH;
+    s.rpad[0] = 0.4; s.rpad[1] = -0.3;           // lands off-centre: still no deflection
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx == 0 && f.ry == 0, @"a thumb landing anywhere on the pad does not move the stick (got %.3f %.3f)", f.rx, f.ry);
+
+    s.rpad[0] = 0.6;                              // 0.2 to the right of where it landed
+    simRun(&s, 0.05, 250);
+    f = take();
+    double expected = (0.2 - 0.035) / (0.28 - 0.035);
+    check(near(f.rx, expected, 0.01) && near(f.ry, 0, 0.01), @"sliding right by 0.2 deflects the stick by %.3f (got %.3f %.3f)", expected, f.rx, f.ry);
+    check(f.lx == 0 && f.ly == 0 && f.dpadX == 0, @"and nothing else");
+
+    s.rpad[0] = 1.0;                              // far right: full, and the centre follows
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(near(f.rx, 1, 0.001), @"further than the radius is full deflection (got %.3f)", f.rx);
+    s.rpad[0] = 1.0 - 0.35 - 0.2;                 // back by the radius plus 0.2: already left of centre
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx < -0.6, @"turning back answers at once, the centre having moved along (got %.3f)", f.rx);
+
+    s.buttons = 0;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx == 0 && f.ry == 0, @"lifting the thumb centres the stick (got %.3f %.3f)", f.rx, f.ry);
+
+    // The real stick still works, and the further of the two wins per axis.
+    s.rx = 8000;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx > 0.1, @"the real right stick works alongside (got %.3f)", f.rx);
+    s.buttons = SC_BTN_RPAD_TOUCH; s.rpad[0] = 0; s.rpad[1] = 0;
+    simRun(&s, 0.02, 250);
+    s.rpad[1] = 0.3;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx > 0.1 && f.ry > 0.9, @"stick on x and pad on y at once (got %.3f %.3f)", f.rx, f.ry);
+}
+
+// The left trackpad, by default, is a d-pad.
+static void testLeftPadDpad(void) {
+    begin("left pad dpad", @{});
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.2, 250);
+    s.buttons = SC_BTN_LPAD_TOUCH; s.lpad[0] = 0.1; s.lpad[1] = -0.1;
+    simRun(&s, 0.05, 250);
+    SCGamepadFrame f = take();
+    check(f.dpadX == 0 && f.dpadY == 0, @"a thumb resting near the centre presses nothing");
+    s.lpad[0] = 0.6; s.lpad[1] = 0.5;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.dpadX == 1 && f.dpadY == 1 && (f.buttons & SC_BTN_DPAD_RIGHT) && (f.buttons & SC_BTN_DPAD_UP),
+          @"up and to the right presses the diagonal (got %.0f %.0f)", f.dpadX, f.dpadY);
+    s.buttons = 0;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.dpadX == 0 && f.dpadY == 0, @"lifting releases it");
+    // A flick shorter than one poll is still seen.
+    s.buttons = SC_BTN_LPAD_TOUCH; s.lpad[0] = 0; s.lpad[1] = -0.8;
+    simStep(&s, 0.004);
+    s.buttons = 0;
+    simStep(&s, 0.004);
+    f = take();
+    check(f.dpadY == -1, @"a one-report flick down is shown once (got %.0f)", f.dpadY);
+    f = take();
+    check(f.dpadY == 0, @"and released on the next take");
+}
+
+static void testPadModes(void) {
+    begin("pad modes", @{ @"leftPad": @"leftStick", @"rightPad": @"off" });
+    Sim s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
+    s.lpad[0] = 0.5; s.lpad[1] = -0.7; s.rpad[0] = 0.9; s.rpad[1] = 0.9;
+    simRun(&s, 0.1, 250);
+    SCGamepadFrame f = take();
+    check(near(f.lx, 0.5, 0.001) && near(f.ly, -0.7, 0.001), @"leftStick: the pad position is the stick position (got %.3f %.3f)", f.lx, f.ly);
+    check(f.rx == 0 && f.ry == 0 && f.dpadX == 0, @"off: the right pad does nothing");
+
+    begin("pad modes 2", @{ @"leftPad": @"rightSwipe", @"rightPad": @"leftSwipe" });
+    s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
+    simRun(&s, 0.05, 250);
+    s.lpad[0] = -0.3; s.rpad[1] = 0.3;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.rx < -0.9 && f.ly > 0.9 && f.lx == 0 && f.ry == 0, @"either pad can drive either stick (got L %.2f %.2f R %.2f %.2f)", f.lx, f.ly, f.rx, f.ry);
+
+    begin("pad modes bad", @{ @"leftPad": @"mouse", @"padSwipeRadius": @"9" });
+    check(logHas(@"leftPad = 'mouse' unknown") && logHas(@"padSwipeRadius = 9"), @"unknown values fall back, and say so");
+}
+
+static void testExtraButtons(void) {
+    begin("extra buttons default", @{});
+    Sim s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5 | SC_BTN_LPAD_CLICK | SC_BTN_RPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    SCGamepadFrame f = take();
+    uint32_t back = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5;
+    check((f.buttons & back) == back, @"by default the four back buttons are their own paddle elements");
+    check(!(f.buttons & (SC_BTN_LPAD_CLICK | SC_BTN_RPAD_CLICK)), @"and the pad clicks press nothing");
+    check(logHas(@"L4 -> paddle") && logHas(@"left pad click -> none"), @"the log says what each extra control does");
+
+    begin("extra buttons mapped", @{ @"mapL4": @"a", @"mapL5": @"none", @"mapR4": @"LB + RB", @"mapR5": @"up",
+                                     @"mapLPadClick": @"l3", @"mapRPadClick": @"rt" });
+    s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_L4;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(f.buttons == SC_BTN_A, @"L4 = a presses A and not the paddle (buttons 0x%x)", f.buttons);
+    s.buttons = SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5;
+    simRun(&s, 0.05, 250);
+    take();
+    f = take();
+    check(f.buttons == (SC_BTN_LB | SC_BTN_RB | SC_BTN_DPAD_UP) && f.dpadY == 1,
+          @"L5 = none, R4 = lb+rb, R5 = up (buttons 0x%x, dpadY %.0f)", f.buttons, f.dpadY);
+    s.buttons = SC_BTN_RPAD_CLICK | SC_BTN_LPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    take();
+    f = take();
+    check((f.buttons & SC_BTN_L3) && f.rt == 1.0f, @"pad clicks can press L3 and pull RT fully (rt %.2f)", f.rt);
+    // A quick press of a remapped back button is still seen once.
+    s.buttons = SC_BTN_L4;
+    simStep(&s, 0.004);
+    s.buttons = 0;
+    simStep(&s, 0.004);
+    f = take();
+    check(f.buttons == SC_BTN_A, @"a one-report press of L4 shows A once (0x%x)", f.buttons);
+
+    begin("extra buttons bad", @{ @"mapL4": @"jump", @"mapLPadClick": @"paddle" });
+    s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_L4 | SC_BTN_LPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    f = take();
+    check(logHas(@"mapL4 = 'jump' is not understood") && (f.buttons & SC_BTN_L4), @"an unknown target falls back to the default, and says so");
+    check(logHas(@"mapLPadClick = 'paddle' is not understood") && !(f.buttons & SC_BTN_LPAD_CLICK), @"a pad click has no paddle of its own");
+}
+
 // An accelerometer whose scale is off: nothing reads 1 G.
 static void testAccelScaleHint(void) {
     begin("accel-scale", @{ @"gyroAutoCalibrate": @"1" });
@@ -730,6 +888,10 @@ int main(void) {
         testLayoutChange();
         testWorldSteer();
         testGyroStickOffByDefault();
+        testRightPadSwipe();
+        testLeftPadDpad();
+        testPadModes();
+        testExtraButtons();
         testAccelScaleHint();
         testBiasLogging();
         testDpadTap();

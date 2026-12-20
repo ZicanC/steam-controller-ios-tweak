@@ -218,6 +218,15 @@
 
 #pragma mark Frame
 
+// A back paddle by any of its names; physicalInputProfile lists every element a snapshot has.
+static BOOL Paddle(GCController *c, NSArray<NSString *> *names) {
+    for (NSString *name in names) {
+        GCControllerButtonInput *b = c.physicalInputProfile.buttons[name];
+        if (b) return b.isPressed;
+    }
+    return NO;
+}
+
 static NSString *Btn(GCControllerButtonInput *b) {
     if (!b) return @" - ";
     return b.isPressed ? @"[X]" : @"[ ]";
@@ -285,6 +294,11 @@ static NSString *Btn(GCControllerButtonInput *b) {
             Btn(pad.leftShoulder), Btn(pad.rightShoulder),
             Btn(pad.leftThumbstickButton), Btn(pad.rightThumbstickButton)];
         [t appendFormat:@"menu%@ options%@ home%@\n", Btn(pad.buttonMenu), Btn(pad.buttonOptions), Btn(pad.buttonHome)];
+        [t appendFormat:@"paddles P1%@ P2%@ P3%@ P4%@\n",
+            Paddle(c, @[GCInputXboxPaddleOne, @"Back Right Button 0"]) ? @"*" : @"-",
+            Paddle(c, @[GCInputXboxPaddleTwo, @"Back Right Button 1"]) ? @"*" : @"-",
+            Paddle(c, @[GCInputXboxPaddleThree, @"Back Left Button 0"]) ? @"*" : @"-",
+            Paddle(c, @[GCInputXboxPaddleFour, @"Back Left Button 1"]) ? @"*" : @"-"];
         [t appendFormat:@"handlers: profile %lu  rStick %lu  A-press %lu  last: %@\n",
             (unsigned long)_profileHandlerCalls, (unsigned long)_elementHandlerCalls,
             (unsigned long)_pressHandlerCalls, _lastHandlerElement ?: @"-"];
@@ -352,6 +366,11 @@ static NSString *Btn(GCControllerButtonInput *b) {
             @"menu": @(pad.buttonMenu.isPressed), @"options": @(pad.buttonOptions.isPressed),
             @"home": @(pad.buttonHome.isPressed),
         };
+        // The four back paddles, as a game that knows Xbox Elite paddles finds them.
+        d[@"paddles"] = @[@(Paddle(c, @[GCInputXboxPaddleOne, @"Back Right Button 0"])),
+                          @(Paddle(c, @[GCInputXboxPaddleTwo, @"Back Right Button 1"])),
+                          @(Paddle(c, @[GCInputXboxPaddleThree, @"Back Left Button 0"])),
+                          @(Paddle(c, @[GCInputXboxPaddleFour, @"Back Left Button 1"]))];
     }
     if (c.motion) {
         GCRotationRate r = c.motion.rotationRate;

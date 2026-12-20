@@ -10,6 +10,41 @@
 
 # enabled = 1               # 0: load but do nothing (to compare with / without the tweak)
 
+# ---------------------------------------------------------------- Trackpads
+# What each trackpad does while the thumb is on it:
+#   off
+#   dpad        the four directions, by where the thumb is (past a quarter of the way to the
+#               edge, so a resting thumb presses nothing; diagonals work)
+#   leftStick   the left stick, by where the thumb is: the pad's centre is the stick's centre
+#   rightStick  the same for the right stick
+#   leftSwipe   the left stick, floating: centred wherever the thumb lands, deflected by
+#               sliding away from there; past padSwipeRadius the centre follows the thumb,
+#               so turning back answers at once. Lifting the thumb centres the stick.
+#   rightSwipe  the same for the right stick (like dragging on a phone screen to look around)
+# A pad acting as a stick works alongside the real stick: per axis the further one wins.
+
+# leftPad = dpad
+# rightPad = rightSwipe
+# padSwipeRadius = 0.35     # how far to slide for full deflection, as a fraction of the pad's
+#                           # half-width (full tilt at 0.8 of it); smaller = more sensitive
+
+# ---------------------------------------------------------------- Back buttons and pad clicks
+# What the four back buttons (L4 L5 R4 R5) and the two trackpad clicks press:
+#   paddle  the button's own element (back buttons only): Paddle 1-4 of an Xbox Elite
+#           controller. Only games that know Elite paddles see these, so most games need
+#           one of the following instead.
+#   a b x y lb rb lt rt l3 r3 up down left right menu view steam
+#   none    nothing
+# Several can be joined with +, e.g. mapR4 = lb+rb. A remapped button no longer shows as its
+# paddle.
+
+# mapL4 = paddle
+# mapL5 = paddle
+# mapR4 = paddle
+# mapR5 = paddle
+# mapLPadClick = none
+# mapRPadClick = none
+
 # ---------------------------------------------------------------- Gyro -> right stick (optional)
 # The gyro always reaches games as motion of its own (the controller's motion profile and
 # CMMotionManager, below). This optional mapping also turns the controller's rotation into
@@ -107,7 +142,7 @@
 
 # rawDump = 0               # 1: write every raw report to SCTweak.raw.log (large; for bug reports)
 # source = ble              # ble | synthetic | replay - where reports come from
-# synthPattern = demo       # idle | buttons | yaw | pitch | tap | noimu | stall | demo  (source = synthetic)
+# synthPattern = demo       # idle | buttons | yaw | pitch | tap | noimu | stall | pads | back | demo
 # synthLayout = 45          # 45 | 47
 # synthDelay = 1            # seconds before the synthetic controller "connects"
 # replayFile =              # a SCTweak.raw.log to play back (source = replay); a name without

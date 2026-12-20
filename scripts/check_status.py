@@ -142,6 +142,35 @@ def expect_stall(s):
     check(not s["cm"]["gyroActive"], "and CoreMotion is back with the device, which has no gyro here")
 
 
+def expect_pads(s):
+    # Left pad: d-pad by position. Right pad: a floating right stick (radius 0.35 of the
+    # pad's half-width, dead zone a tenth of it, full tilt at eight tenths).
+    fake_present(s)
+    check(s["dpad"] == [1, 0], f"the left pad held right of centre presses d-pad right (got {s['dpad']})")
+    rx, ry = s["rightStick"]
+    expected = (0.2 - 0.035) / (0.28 - 0.035)
+    check(near(rx, expected, 0.02) and near(ry, 0, 0.01),
+          f"the right pad slid right by 0.2 from where it landed deflects the right stick by {expected:.3f} (got {rx:.3f} {ry:.3f})")
+    check(near(s["leftStick"][0], 0, 0.001) and near(s["leftStick"][1], 0, 0.001), "the left stick is untouched")
+
+
+def expect_back(s):
+    # By default each back button is its own paddle element: R4, R5, L4, L5 = paddles 1-4.
+    fake_present(s)
+    check(s.get("paddles") == [True, True, True, True], f"all four back buttons show as the four paddles (got {s.get('paddles')})")
+    pressed = [k for k, v in s["buttons"].items() if v]
+    check(pressed == [], f"and press nothing else (got {pressed})")
+
+
+def expect_backmap(s):
+    # mapL4 = a, mapL5 = none, mapR4 = rb, mapR5 = up (set by sim_test.sh for this run).
+    fake_present(s)
+    pressed = sorted(k for k, v in s["buttons"].items() if v)
+    check(pressed == ["a", "rb"], f"L4 presses A and R4 presses RB (got {pressed})")
+    check(s["dpad"] == [0, 1], f"R5 presses d-pad up (got {s['dpad']})")
+    check(s.get("paddles") == [False, False, False, False], f"and no paddle is pressed: they were remapped (got {s.get('paddles')})")
+
+
 def expect_tap(s):
     fake_present(s)
     # A is down for one report (6.7 ms) twice a second; each tap is a press and a release.
@@ -161,6 +190,7 @@ EXPECTATIONS = {
     "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
     "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu, "stall": expect_stall,
     "gyrostick-yaw": expect_gyrostick_yaw, "gyrostick-pitch": expect_gyrostick_pitch,
+    "pads": expect_pads, "back": expect_back, "backmap": expect_backmap,
 }
 
 

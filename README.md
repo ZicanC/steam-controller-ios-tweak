@@ -10,7 +10,9 @@ What it does inside the game's process:
 2. parses the controller's raw 45-byte reports;
 3. shows the game a game controller (a fake `GCController`) with sticks, triggers, d-pad,
    face, shoulder and back buttons;
-4. gives the game the gyro as motion of its own, separate from the sticks: on the fake
+4. turns the two trackpads into a d-pad and a floating right stick (or other modes), and
+   lets the four back buttons and the trackpad clicks press any button;
+5. gives the game the gyro as motion of its own, separate from the sticks: on the fake
    controller's motion profile (`GCMotion`, what games and emulators with controller gyro
    read) and in place of the iPad's own sensors for games that aim with `CMMotionManager`.
    Mapping the gyro onto the right stick is available as an option (`gyroStick`) for
@@ -99,6 +101,9 @@ No third-party code is included. The protocol and behaviour were worked out by r
   [OpenSteamController](https://github.com/LennardKittner/OpenSteamController) (MIT),
   [SteamlessController](https://github.com/ddeverill/SteamlessController) (MIT).
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer) — how tweaks are loaded.
+- [NX2Apple](https://github.com/lnpandy/NX2Apple) and [nxnative](https://github.com/seedds/nxnative)
+  (MIT) — gyro as motion rather than a stick, trackpad modes, and the floating right stick
+  of nxnative's touch controls, which the trackpad swipe mode follows.
 
 Not affiliated with Valve or Apple. Steam and Steam Controller are trademarks of Valve
 Corporation.

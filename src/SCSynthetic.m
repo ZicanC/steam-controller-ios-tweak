@@ -23,6 +23,8 @@ typedef NS_ENUM(NSInteger, SCPattern) {
     SCPatternTap,       // A pressed for a single report twice a second
     SCPatternNoImu,     // reports arrive but the IMU timestamp never moves
     SCPatternStall,     // turns left for 3 s, then sends nothing for 3 s, without "disconnecting"
+    SCPatternPads,      // left pad held right of centre; right pad lands, then slides right by 0.2 and stays
+    SCPatternBack,      // the four back buttons held
     SCPatternDemo,      // cycles through everything, for looking at on screen
 };
 
@@ -41,7 +43,8 @@ static SCPattern patternNamed(NSString *name) {
     NSDictionary<NSString *, NSNumber *> *names = @{
         @"idle": @(SCPatternIdle), @"buttons": @(SCPatternButtons), @"yaw": @(SCPatternYaw),
         @"pitch": @(SCPatternPitch), @"tap": @(SCPatternTap), @"noimu": @(SCPatternNoImu),
-        @"stall": @(SCPatternStall), @"demo": @(SCPatternDemo),
+        @"stall": @(SCPatternStall), @"pads": @(SCPatternPads), @"back": @(SCPatternBack),
+        @"demo": @(SCPatternDemo),
     };
     NSNumber *found = names[name.lowercaseString];
     if (!found) SCLog(@"synthetic: unknown synthPattern '%@', using demo", name);
@@ -52,6 +55,12 @@ static void fillButtons(SCRawState *s) {
     s->buttons = SC_BTN_A | SC_BTN_DPAD_UP | SC_BTN_LB | SC_BTN_MENU | SC_BTN_RT_FULL;
     s->lx = 16384;  s->ly = -16384;
     s->trigL = 8192; s->trigR = 32767;
+}
+
+static void fillPads(SCRawState *s, double t) {
+    s->buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
+    s->lpadX = 19661;                               // 0.6 of the way to the right edge
+    s->rpadX = t < 0.5 ? -6553 : 0;                 // lands at -0.2, then 0.2 to the right of that
 }
 
 static void fillDemo(SCRawState *s, double t) {
@@ -90,6 +99,8 @@ static void emitReport(void) {
         case SCPatternTap:     if (gTick % 75 == 10) s.buttons = SC_BTN_A; break;
         case SCPatternNoImu:   break;
         case SCPatternStall:   s.gyro[2] = kHundredDps; break;
+        case SCPatternPads:    fillPads(&s, t); break;
+        case SCPatternBack:    s.buttons = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5; break;
         case SCPatternDemo:    fillDemo(&s, t); break;
     }
 

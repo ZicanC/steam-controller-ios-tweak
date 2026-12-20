@@ -157,6 +157,48 @@ void SCGyroStickAccumulate(SCGyroStick *state, const SCGyroStickConfig *config,
 // edge gives +y.
 void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, float *outX, float *outY);
 
+#pragma mark - Trackpads
+
+// A trackpad used as a stick that floats: the stick's centre is wherever the thumb lands,
+// and once the thumb has moved further than `radius` from it the centre is dragged along,
+// so that reversing direction answers at once instead of first travelling back across the
+// pad. Deflection rises from 0 at a tenth of the radius to full at eight tenths. This is
+// the right-stick model of nxnative's touch controls (the source NX2Apple derives from),
+// applied to the controller's trackpad instead of the screen.
+typedef struct {
+    bool   active;          // a touch is being followed
+    double cx, cy;          // the stick's centre, in pad units
+} SCPadSwipe;
+
+void SCPadSwipeReset(SCPadSwipe *state);
+
+// One trackpad report. `x`, `y` in -1..1 (+y up), meaningful only while `touching`.
+// `radius` in the same units (the pad is 2 wide). Outputs -1..1, +y up; 0 when not touching.
+void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, double radius,
+                      float *outX, float *outY);
+
+// A trackpad used as a stick by position: the centre of the pad is the stick's centre.
+// Positions within `deadZone` of the centre on both axes read 0.
+void SCPadAbsolute(bool touching, double x, double y, double deadZone, float *outX, float *outY);
+
+// A trackpad used as a d-pad: a direction counts once the thumb is more than `threshold`
+// from the centre along it, so diagonals work. Returns SC_BTN_DPAD_* bits.
+uint32_t SCPadDpad(bool touching, double x, double y, double threshold);
+
+// Of a stick's own value and a second source, per axis the one further from centre.
+float SCStronger(float a, float b);
+
+#pragma mark - Button remapping
+
+// One extra control (a back button, a trackpad click) and what it presses instead.
+typedef struct {
+    uint32_t source;        // SC_BTN_* bit
+    uint32_t target;        // SC_BTN_* bits to press instead (0 = nothing)
+    bool     keepSource;    // also keep the source bit (the control's own element)
+} SCButtonRemap;
+
+uint32_t SCRemapButtons(uint32_t buttons, const SCButtonRemap *remaps, int count);
+
 #ifdef __cplusplus
 }
 #endif

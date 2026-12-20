@@ -1,6 +1,7 @@
 // SCMath — see SCMath.h.
 
 #include "SCMath.h"
+#include "SCProtocol.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -308,4 +309,66 @@ void SCGyroStickOutput(SCGyroStick *state, const SCGyroStickConfig *config, floa
     state->lastY = y;
     *outX = (float)clampd(x, -1.0, 1.0);
     *outY = (float)clampd(y, -1.0, 1.0);
+}
+
+#pragma mark - Trackpads
+
+static const double kSwipeDeadFraction = 0.1;   // of the radius
+static const double kSwipeFullFraction = 0.8;   // full tilt here; the thumb may still go to the radius
+
+void SCPadSwipeReset(SCPadSwipe *state) { memset(state, 0, sizeof(*state)); }
+
+void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, double radius,
+                      float *outX, float *outY) {
+    *outX = 0; *outY = 0;
+    if (!touching || !isfinite(x) || !isfinite(y)) { state->active = false; return; }
+    if (!(radius > 1e-6)) radius = 1e-6;
+    if (!state->active) {                       // the thumb just landed: that is the centre
+        state->active = true;
+        state->cx = x; state->cy = y;
+        return;
+    }
+    double dx = x - state->cx, dy = y - state->cy, d = sqrt(dx * dx + dy * dy);
+    if (d > radius) {                           // drag the centre along behind the thumb
+        state->cx = x - dx * radius / d;
+        state->cy = y - dy * radius / d;
+        dx = x - state->cx; dy = y - state->cy; d = radius;
+    }
+    double dz = radius * kSwipeDeadFraction, full = radius * kSwipeFullFraction;
+    if (d <= dz) return;
+    double m = fmin((d - dz) / (full - dz), 1.0) / d;
+    *outX = (float)clampd(dx * m, -1.0, 1.0);
+    *outY = (float)clampd(dy * m, -1.0, 1.0);
+}
+
+void SCPadAbsolute(bool touching, double x, double y, double deadZone, float *outX, float *outY) {
+    *outX = 0; *outY = 0;
+    if (!touching || !isfinite(x) || !isfinite(y)) return;
+    if (fabs(x) < deadZone && fabs(y) < deadZone) return;
+    *outX = (float)clampd(x, -1.0, 1.0);
+    *outY = (float)clampd(y, -1.0, 1.0);
+}
+
+uint32_t SCPadDpad(bool touching, double x, double y, double threshold) {
+    if (!touching || !isfinite(x) || !isfinite(y)) return 0;
+    uint32_t bits = 0;
+    if (x < -threshold) bits |= SC_BTN_DPAD_LEFT;
+    if (x >  threshold) bits |= SC_BTN_DPAD_RIGHT;
+    if (y < -threshold) bits |= SC_BTN_DPAD_DOWN;
+    if (y >  threshold) bits |= SC_BTN_DPAD_UP;
+    return bits;
+}
+
+float SCStronger(float a, float b) { return fabsf(b) > fabsf(a) ? b : a; }
+
+#pragma mark - Button remapping
+
+uint32_t SCRemapButtons(uint32_t buttons, const SCButtonRemap *remaps, int count) {
+    uint32_t cleared = 0, added = 0;
+    for (int i = 0; i < count; i++) {
+        if (!(buttons & remaps[i].source)) continue;
+        if (!remaps[i].keepSource) cleared |= remaps[i].source;
+        added |= remaps[i].target;
+    }
+    return (buttons & ~cleared) | added;
 }

@@ -336,6 +336,86 @@ static void testAxisMapRates(void) {
     CHECK_NEAR(v.x, 1, 1e-12); CHECK_NEAR(v.y, 2, 1e-12); CHECK_NEAR(v.z, 3, 1e-12);
 }
 
+#pragma mark - Trackpads
+
+static void testPadSwipe(void) {
+    SCPadSwipe p; float x, y;
+    SCPadSwipeReset(&p);
+    const double R = 0.35;
+
+    // Landing is the centre: no deflection, wherever the thumb lands.
+    SCPadSwipeUpdate(&p, true, 0.6, -0.4, R, &x, &y);
+    CHECK(x == 0 && y == 0 && p.active);
+    // Inside a tenth of the radius: nothing.
+    SCPadSwipeUpdate(&p, true, 0.6 + 0.03, -0.4, R, &x, &y);
+    CHECK(x == 0 && y == 0);
+    // Half way between the dead zone and full tilt.
+    double dz = 0.1 * R, full = 0.8 * R, d = dz + (full - dz) / 2;
+    SCPadSwipeUpdate(&p, true, 0.6 + d, -0.4, R, &x, &y);
+    CHECK_NEAR(x, 0.5, 1e-6); CHECK_NEAR(y, 0, 1e-6);
+    // Up is up.
+    SCPadSwipeUpdate(&p, true, 0.6, -0.4 + full, R, &x, &y);
+    CHECK_NEAR(x, 0, 1e-6); CHECK_NEAR(y, 1, 1e-6);
+    // Further than the radius drags the centre along: still full, and turning back answers
+    // at once (the centre is now R behind the thumb, not at the landing point).
+    SCPadSwipeUpdate(&p, true, 0.6 + 0.9, -0.4, R, &x, &y);
+    CHECK_NEAR(x, 1, 1e-6);
+    CHECK_NEAR(p.cx, 0.6 + 0.9 - R, 1e-9);
+    SCPadSwipeUpdate(&p, true, 0.6 + 0.9 - R - full, -0.4, R, &x, &y);    // back past the centre
+    CHECK_NEAR(x, -1, 1e-6);
+    // Lifting the thumb: zero, and the next touch is a new centre.
+    SCPadSwipeUpdate(&p, false, 0, 0, R, &x, &y);
+    CHECK(x == 0 && y == 0 && !p.active);
+    SCPadSwipeUpdate(&p, true, -0.8, 0.8, R, &x, &y);
+    CHECK(x == 0 && y == 0 && p.cx == -0.8);
+    // Garbage does not stick.
+    SCPadSwipeUpdate(&p, true, NAN, 0, R, &x, &y);
+    CHECK(x == 0 && y == 0 && !p.active);
+    // A diagonal keeps its direction and saturates on the circle, not the square.
+    SCPadSwipeReset(&p);
+    SCPadSwipeUpdate(&p, true, 0, 0, R, &x, &y);
+    SCPadSwipeUpdate(&p, true, 0.3, 0.3, R, &x, &y);
+    CHECK_NEAR(x, sqrt(0.5), 1e-6); CHECK_NEAR(y, sqrt(0.5), 1e-6);
+}
+
+static void testPadOther(void) {
+    float x, y;
+    SCPadAbsolute(true, 0.05, -0.1, 0.125, &x, &y);
+    CHECK(x == 0 && y == 0);
+    SCPadAbsolute(true, 0.05, -0.5, 0.125, &x, &y);
+    CHECK_NEAR(x, 0.05, 1e-6); CHECK_NEAR(y, -0.5, 1e-6);
+    SCPadAbsolute(false, 0.9, 0.9, 0.125, &x, &y);
+    CHECK(x == 0 && y == 0);
+
+    CHECK(SCPadDpad(true, 0.1, 0.2, 0.25) == 0);
+    CHECK(SCPadDpad(true, 0.5, 0.0, 0.25) == SC_BTN_DPAD_RIGHT);
+    CHECK(SCPadDpad(true, -0.5, 0.6, 0.25) == (SC_BTN_DPAD_LEFT | SC_BTN_DPAD_UP));
+    CHECK(SCPadDpad(true, 0.0, -0.9, 0.25) == SC_BTN_DPAD_DOWN);
+    CHECK(SCPadDpad(false, 0.9, 0.9, 0.25) == 0);
+
+    CHECK(SCStronger(0.2f, -0.5f) == -0.5f);
+    CHECK(SCStronger(-0.7f, 0.5f) == -0.7f);
+    CHECK(SCStronger(0.0f, 0.0f) == 0.0f);
+}
+
+static void testRemap(void) {
+    SCButtonRemap r[] = {
+        { SC_BTN_L4, SC_BTN_A, false },                 // L4 presses A instead
+        { SC_BTN_R4, 0, true },                         // R4 stays a paddle
+        { SC_BTN_L5, 0, false },                        // L5 does nothing
+        { SC_BTN_R5, SC_BTN_DPAD_UP | SC_BTN_LB, false },
+    };
+    CHECK(SCRemapButtons(SC_BTN_L4, r, 4) == SC_BTN_A);
+    CHECK(SCRemapButtons(SC_BTN_L4 | SC_BTN_A, r, 4) == SC_BTN_A);
+    CHECK(SCRemapButtons(SC_BTN_R4, r, 4) == SC_BTN_R4);
+    CHECK(SCRemapButtons(SC_BTN_L5 | SC_BTN_B, r, 4) == SC_BTN_B);
+    CHECK(SCRemapButtons(SC_BTN_R5, r, 4) == (SC_BTN_DPAD_UP | SC_BTN_LB));
+    CHECK(SCRemapButtons(SC_BTN_X | SC_BTN_Y, r, 4) == (SC_BTN_X | SC_BTN_Y));
+    // A target that is itself a source is not remapped again.
+    SCButtonRemap chain[] = { { SC_BTN_L4, SC_BTN_R4, false }, { SC_BTN_R4, SC_BTN_A, false } };
+    CHECK(SCRemapButtons(SC_BTN_L4, chain, 2) == SC_BTN_R4);
+}
+
 #pragma mark - Gyro bias
 
 // What a hand cannot be told apart from: a slow, perfectly steady turn.
@@ -558,6 +638,9 @@ int main(void) {
     testTriggers();
     testFusion();
     testGyroBias();
+    testPadSwipe();
+    testPadOther();
+    testRemap();
     testGyroBiasSteadyTurn();
     testGyroStick();
     printf("%d checks, %d failed\n", gChecks, gFailures);
