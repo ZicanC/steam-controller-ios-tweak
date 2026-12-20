@@ -201,7 +201,7 @@ float SCStronger(float a, float b);
 // send those pulses instead, from one trackpad's reports.
 typedef enum {
     SCPadFeelNone,
-    SCPadFeelTick,          // the thumb slid another `tickDistance`, or the d-pad changed direction
+    SCPadFeelTick,          // the thumb slid another `tickDistance`, or a d-pad direction turned on or off
     SCPadFeelPress,         // the pad was clicked down
     SCPadFeelRelease,       // and let go
 } SCPadFeelEvent;

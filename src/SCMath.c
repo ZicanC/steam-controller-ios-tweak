@@ -396,15 +396,16 @@ SCPadFeelEvent SCPadFeelUpdate(SCPadFeel *state, bool touching, bool clicked, do
         state->clicked = clicked;
     }
     if (!touching || !isfinite(x) || !isfinite(y)) {
+        if (state->dpad && event == SCPadFeelNone) event = SCPadFeelTick;     // a direction let go
         state->touching = false;
         state->hasPosition = false;
         state->travelled = 0;
         state->dpad = 0;
         return event;
     }
-    // A tick when a direction is newly pressed, as Steam ties the d-pad's haptic to each
-    // direction's press: moving into a diagonal ticks, leaving one (up-right to right) does not.
-    if ((dpad & ~state->dpad) && event == SCPadFeelNone) event = SCPadFeelTick;
+    // A tick whenever a direction turns on or off, as Steam's d-pad does ("Haptics are sent
+    // when the input turns on or off"): into a diagonal, back out of it, and letting go.
+    if (dpad != state->dpad && event == SCPadFeelNone) event = SCPadFeelTick;
     state->dpad = dpad;
     // (0, 0) on a touch-down is the placeholder some reports carry (see SCPadSwipeUpdate).
     bool placeholder = !state->hasPosition && x == 0.0 && y == 0.0;

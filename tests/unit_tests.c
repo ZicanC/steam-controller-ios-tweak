@@ -485,13 +485,15 @@ static void testPadFeel(void) {
     SCPadFeelUpdate(&f, true, false, 0.0, 0.5, false, 0, 0.1);
     CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.5, false, 0, 0.1) == SCPadFeelNone);
     CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.5, false, 0, 0.1) == SCPadFeelPress);
-    // D-pad: a tick on each new direction, none for staying or leaving.
+    // D-pad: a tick whenever a direction turns on or off (as Steam does), none for staying.
     SCPadFeelReset(&f);
     CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);
     CHECK(SCPadFeelUpdate(&f, true, false, 0.7, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelNone);
     CHECK(SCPadFeelUpdate(&f, true, false, 0.5, 0.5, false, SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP, 0.1) == SCPadFeelTick);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0.1, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelNone);   // diagonal -> right: nothing new
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.1, 0.1, false, 0, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0.1, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);   // up turned off
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.1, 0.1, false, 0, 0.1) == SCPadFeelTick);                   // right turned off
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);
+    CHECK(SCPadFeelUpdate(&f, false, false, 0, 0, false, 0, 0.1) == SCPadFeelTick);                      // lifted while pressing
     // Lifting forgets the position: the next touch is a landing again.
     SCPadFeelReset(&f);
     SCPadFeelUpdate(&f, true, false, 0.0, 0.5, true, 0, 0.1);

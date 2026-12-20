@@ -846,7 +846,9 @@ static void testPadHaptics(void) {
     s.lpad[0] = 0.7; simRun(&s, 0.02, 250);
     s.lpad[0] = 0.8; simRun(&s, 0.02, 250);
     s.lpad[1] = 0.6; simRun(&s, 0.02, 250);
-    check([gPulses isEqualToArray:@[@"L 150", @"L 150"]], @"the left d-pad ticks on right, then on up-right, and not in between (%@)", gPulses);
+    s.buttons = 0; simRun(&s, 0.02, 250);
+    check([gPulses isEqualToArray:@[@"L 150", @"L 150", @"L 150"]],
+          @"the left d-pad ticks on right, on up-right and on letting go, and not in between (%@)", gPulses);
 
     begin("pad haptics off", @{ @"padHaptics": @"0" });
     s = simMake(SCReportStateA);

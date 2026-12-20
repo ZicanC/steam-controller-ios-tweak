@@ -182,7 +182,7 @@ BLE: write 100F6CB5 <- rumble low=… high=…
 
 - 按下触控板时"咔嗒"一下，松开时轻一点再一下；
 - 触控板当摇杆用时，拇指每滑过一小段距离"嘀嗒"一下；
-- 触控板当十字键用时，每按到一个新方向"嘀嗒"一下（离开方向不触发）。
+- 触控板当十字键用时，每个方向按下和松开时各"嘀嗒"一下（和 Steam 的十字键一样）。
 
 日志里开头几次会写 `core: trackpad haptic: right pad, tick, 150 us` 这样的行，以及
 `BLE: write 100F6CB6 <- trackpad pulse …`。如果出现 `the controller has no pulse characteristic`，
