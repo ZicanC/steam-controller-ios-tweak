@@ -5,3 +5,4 @@ build/
 scratch/
 .DS_Store
 *.dSYM/
+__pycache__/

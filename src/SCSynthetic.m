@@ -13,7 +13,7 @@ static const int16_t kOneG = 16384;
 static const int16_t kHundredDps = 1638;
 // How often SCCore is told the time while the "link" is ready (SCCoreNoteSilence), so that a
 // gap in the stream is handled as it would be on the real link.
-static const double kSilenceTick = 0.2;
+static const double kSilenceTick = 0.05;
 
 typedef NS_ENUM(NSInteger, SCPattern) {
     SCPatternIdle,      // at rest, lying flat
@@ -25,6 +25,9 @@ typedef NS_ENUM(NSInteger, SCPattern) {
     SCPatternStall,     // turns left for 3 s, then sends nothing for 3 s, without "disconnecting"
     SCPatternPads,      // left pad held right of centre; right pad lands, then slides right by 0.2 and stays
     SCPatternBack,      // the four back buttons held
+    SCPatternFlick,     // the right pad: the thumb slides right, all the way across, once a second
+    SCPatternHold,      // B held from half a second on, for good
+    SCPatternMenu,      // the "..." button pressed for a moment two seconds in, and again every ten seconds
     SCPatternDemo,      // cycles through everything, for looking at on screen
 };
 
@@ -36,6 +39,8 @@ static dispatch_source_t gSilenceTimer;
 static double gLastSilenceNote;     // gQueue only
 static SCPattern gPattern;
 static SCReportKind gLayout;
+static double gBatteryPercent;
+static BOOL gCharging;
 static uint64_t gTick;
 static BOOL gAnnounced;
 
@@ -44,7 +49,7 @@ static SCPattern patternNamed(NSString *name) {
         @"idle": @(SCPatternIdle), @"buttons": @(SCPatternButtons), @"yaw": @(SCPatternYaw),
         @"pitch": @(SCPatternPitch), @"tap": @(SCPatternTap), @"noimu": @(SCPatternNoImu),
         @"stall": @(SCPatternStall), @"pads": @(SCPatternPads), @"back": @(SCPatternBack),
-        @"demo": @(SCPatternDemo),
+        @"flick": @(SCPatternFlick), @"hold": @(SCPatternHold), @"menu": @(SCPatternMenu), @"demo": @(SCPatternDemo),
     };
     NSNumber *found = names[name.lowercaseString];
     if (!found) SCLog(@"synthetic: unknown synthPattern '%@', using demo", name);
@@ -63,6 +68,14 @@ static void fillPads(SCRawState *s, double t) {
     s->rpadX = t < 0.5 ? -6553 : 0;                 // lands at -0.2, then 0.2 to the right of that
 }
 
+// Slides from -0.8 to 0.8 in 0.8 s and then lifts for the rest of the second.
+static void fillFlick(SCRawState *s, double t) {
+    double phase = fmod(t, 1.0);
+    if (phase >= 0.8) return;
+    s->buttons = SC_BTN_RPAD_TOUCH;
+    s->rpadX = (int16_t)(32767 * (-0.8 + 2.0 * phase));
+}
+
 static void fillDemo(SCRawState *s, double t) {
     double phase = fmod(t, 12.0);
     if (phase < 2.0) {
@@ -79,6 +92,16 @@ static void fillDemo(SCRawState *s, double t) {
     } else {                                        // pitch up then down
         s->gyro[0] = (int16_t)(kHundredDps * sin((phase - 9.0) * 2.0 * M_PI / 3.0));
     }
+}
+
+// The battery every ten seconds: `synthBattery` percent and falling by one a minute, or
+// charging with synthCharging = 1.
+static void emitBattery(double t) {
+    double percent = fmax(0, fmin(100, gBatteryPercent - floor(t / 60.0)));
+    uint16_t millivolts = (uint16_t)(3500 + 7 * percent);
+    uint8_t bytes[SC_BATTERY_LEN] = { gCharging ? SC_CHARGE_CHARGING : SC_CHARGE_DISCHARGING, (uint8_t)percent,
+                                      (uint8_t)millivolts, (uint8_t)(millivolts >> 8) };
+    SCCoreHandleNotification(SCReportBattery, bytes, sizeof(bytes), SCUptime());
 }
 
 static void emitReport(void) {
@@ -101,6 +124,9 @@ static void emitReport(void) {
         case SCPatternStall:   s.gyro[2] = kHundredDps; break;
         case SCPatternPads:    fillPads(&s, t); break;
         case SCPatternBack:    s.buttons = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5; break;
+        case SCPatternFlick:   fillFlick(&s, t); break;
+        case SCPatternHold:    if (t >= 0.5) s.buttons = SC_BTN_B; break;
+        case SCPatternMenu:    if (t >= 2.0 && fmod(t - 2.0, 10.0) < 0.2) s.buttons = SC_BTN_QAM; break;
         case SCPatternDemo:    fillDemo(&s, t); break;
     }
 
@@ -117,6 +143,7 @@ static void emitReport(void) {
         gAnnounced = YES;
         SCCoreSetLinkReady(YES);
     }
+    if (gTick % (uint64_t)(kReportHz * 10) == (uint64_t)kReportHz / 2) emitBattery(t);
     gTick++;
 }
 
@@ -264,6 +291,8 @@ void SCSyntheticStart(void) {
 
     gPattern = patternNamed(SCConfigString(@"synthPattern", @"demo"));
     gLayout = SCConfigInteger(@"synthLayout", 45) == 47 ? SCReportStateB : SCReportStateA;
+    gBatteryPercent = SCConfigDouble(@"synthBattery", 76);
+    gCharging = SCConfigBool(@"synthCharging", NO);
     // A real controller connects some time after the game has started; keep that order.
     double delay = SCConfigDouble(@"synthDelay", 1.0);
     SCLog(@"synthetic: generating pattern %ld as report 0x%02x at %.0f Hz after %.1f s (no Bluetooth involved)",
@@ -279,7 +308,7 @@ void SCSyntheticStart(void) {
     // so this one does too. It does nothing until the first report has announced the link.
     gSilenceTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
     dispatch_source_set_timer(gSilenceTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSilenceTick * NSEC_PER_SEC)),
-                              (uint64_t)(kSilenceTick * NSEC_PER_SEC), 20 * NSEC_PER_MSEC);
+                              (uint64_t)(kSilenceTick * NSEC_PER_SEC), 5 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(gSilenceTimer, ^{ noteSilence(); });
     dispatch_resume(gSilenceTimer);
 }

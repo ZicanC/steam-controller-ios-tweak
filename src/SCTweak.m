@@ -20,9 +20,10 @@
 #import "SCLog.h"
 #import "SCMotion.h"
 #import "SCHaptics.h"
+#import "SCOverlay.h"
 #import "SCSynthetic.h"
 
-#define SC_VERSION "0.1.0"
+#define SC_VERSION "0.2.0"
 
 #pragma mark - Settings built into this copy
 
@@ -35,14 +36,13 @@ char SCEmbeddedSettingsBlock[SC_EMBEDDED_CAPACITY] = SC_EMBEDDED_MAGIC;
 static NSString *embeddedSettings(void) {
     const size_t start = sizeof(SC_EMBEDDED_MAGIC) - 1;
     const volatile char *block = SCEmbeddedSettingsBlock;
-    char text[SC_EMBEDDED_CAPACITY];
     size_t length = 0;
-    while (start + length < SC_EMBEDDED_CAPACITY - 1 && block[start + length] != 0) {
-        text[length] = block[start + length];
-        length++;
-    }
+    while (start + length < SC_EMBEDDED_CAPACITY - 1 && block[start + length] != 0) length++;
     if (length == 0) return nil;
-    return [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
+    NSMutableData *text = [NSMutableData dataWithLength:length];
+    char *bytes = text.mutableBytes;
+    for (size_t i = 0; i < length; i++) bytes[i] = block[start + i];
+    return [[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding];
 }
 #define SC_BUILD SC_VERSION " (built " __DATE__ " " __TIME__ ")"
 
@@ -276,6 +276,8 @@ static void startAfterLaunch(NSString *reason) {
         SCBLEStart();
     }
 
+    SCOverlayStart();
+
     // By now every module has read its settings, so the dump is complete and a key in the
     // file that nobody asked for is a key nobody will ask for.
     SCLog(@"%@", SCConfigLoadReport());
@@ -293,8 +295,8 @@ static void startAfterLaunch(NSString *reason) {
     dispatch_source_set_event_handler(gStatusTimer, ^{
         ticks++;
         if (ticks > 20 && ticks % 10 != 0) return;   // every 3 s for a minute, then every 30 s
-        SCLog(@"status | %@ | %@ | %@ | %@ | %@", SCBLEStatusLine(), SCCoreStatusLine(), SCGCStatusLine(), SCCMStatusLine(),
-              SCHapticsStatusLine());
+        SCLog(@"status | %@ | %@ | %@ | %@ | %@ | %@", SCBLEStatusLine(), SCCoreStatusLine(), SCGCStatusLine(), SCCMStatusLine(),
+              SCHapticsStatusLine(), SCOverlayStatusLine());
     });
     dispatch_resume(gStatusTimer);
 }
@@ -369,6 +371,9 @@ static void SCTweakInit(void) {
         NSString *logDirectory = SCLogDirectory();
         if (logDirectory.length && ![configDirectories containsObject:logDirectory]) [configDirectories addObject:logDirectory];
         SCConfigSetEmbedded(embeddedSettings());
+        // What is changed in the floating menu is kept per app. Inside LiveContainer every
+        // app runs in LiveContainer's process, which knows the app's own identifier.
+        SCConfigSetAppIdentifier(liveContainerString(@"lcGuestAppId") ?: [NSBundle mainBundle].bundleIdentifier);
         SCConfigLoadFromDirectories(configDirectories);
 
         logEnvironment(dylibPath);

@@ -23,11 +23,13 @@
 #import "SCConfig.h"
 #import "SCLog.h"
 #import "SCMath.h"
+#include "SCOptions.h"
 
 static const double kTickSeconds = 0.01;
 
-static BOOL gEnabled = YES;
-static double gStrength = 1.0;
+// Any thread: the floating menu changes them while the game runs.
+static _Atomic(bool) gEnabled = true;
+static _Atomic(double) gStrength = 1.0;
 
 static dispatch_queue_t gQueue;          // all player state lives here
 static dispatch_source_t gTimer;         // gQueue
@@ -408,8 +410,9 @@ static double whenFrom(NSTimeInterval time) {
 #pragma mark - Mixing
 
 static void sendLevels(double left, double right) {
-    left = fmin(fmax(left * gStrength, 0.0), 1.0);
-    right = fmin(fmax(right * gStrength, 0.0), 1.0);
+    double strength = atomic_load(&gEnabled) ? atomic_load(&gStrength) : 0.0;
+    left = fmin(fmax(left * strength, 0.0), 1.0);
+    right = fmin(fmax(right * strength, 0.0), 1.0);
     if (fabs(left - gSentLeft) < 0.005 && fabs(right - gSentRight) < 0.005) return;
     gSentLeft = left; gSentRight = right;
     atomic_store(&gLastLeftMilli, (uint32_t)lround(left * 1000));
@@ -447,20 +450,26 @@ static void ensureTimer(void) {
 
 #pragma mark - C interface
 
-void SCHapticsInit(void) {
-    gEnabled = SCConfigBool(@"rumble", YES);
-    gStrength = SCConfigDouble(@"rumbleStrength", 1.0);
-    if (!(gStrength >= 0.0 && gStrength <= 2.0)) {
-        SCLog(@"haptics: config rumbleStrength = %g is outside 0..2; using 1", gStrength);
-        gStrength = 1.0;
+void SCHapticsReloadSettings(void) {
+    static const double limits[] = { SC_RUMBLE_STRENGTH_LIMITS };
+    double strength = SCConfigDouble(@"rumbleStrength", 1.0);
+    if (!(strength >= limits[0] && strength <= limits[1])) {
+        SCLogOnce(@"haptics.strength", @"haptics: config rumbleStrength = %g is outside %g..%g; using 1", strength, limits[0], limits[1]);
+        strength = 1.0;
     }
+    atomic_store(&gStrength, strength);
+    atomic_store(&gEnabled, SCConfigBool(@"rumble", YES));
+}
+
+void SCHapticsInit(void) {
+    SCHapticsReloadSettings();
     gQueue = dispatch_queue_create("dev.sctweak.haptics", DISPATCH_QUEUE_SERIAL);
     gPlaying = [NSMutableSet set];
-    SCLog(@"haptics: game rumble %@", gEnabled ? [NSString stringWithFormat:@"on, strength %.2f", gStrength] : @"off (rumble = 0)");
+    SCLog(@"haptics: game rumble %@", atomic_load(&gEnabled) ? [NSString stringWithFormat:@"on, strength %.2f", atomic_load(&gStrength)] : @"off (rumble = 0)");
 }
 
 id SCHapticsDeviceHaptics(void) {
-    if (!gEnabled || !gQueue) return nil;
+    if (!atomic_load(&gEnabled) || !gQueue) return nil;
     static id haptics;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -480,7 +489,7 @@ void SCHapticsStopAll(void) {
 }
 
 NSString *SCHapticsStatusLine(void) {
-    return [NSString stringWithFormat:@"haptics %@ engines=%llu patterns=%llu level=%.2f/%.2f", gEnabled ? @"on" : @"off",
+    return [NSString stringWithFormat:@"haptics %@ engines=%llu patterns=%llu level=%.2f/%.2f", atomic_load(&gEnabled) ? @"on" : @"off",
             (unsigned long long)atomic_load(&gEnginesMade), (unsigned long long)atomic_load(&gPatternsPlayed),
             atomic_load(&gLastLeftMilli) / 1000.0, atomic_load(&gLastRightMilli) / 1000.0];
 }

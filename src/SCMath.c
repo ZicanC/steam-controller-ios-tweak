@@ -65,28 +65,21 @@ SCVec3 SCAxisMapApplyToRate(SCAxisMap map, SCVec3 rate) {
     return SCVec3Make(d * v.x, d * v.y, d * v.z);
 }
 
-#pragma mark - Sticks and triggers
+#pragma mark - Sticks
 
-void SCNormalizeStick(int16_t rawX, int16_t rawY, double deadZone, float *outX, float *outY) {
-    double x = clampd(rawX / 32767.0, -1.0, 1.0);
-    double y = clampd(rawY / 32767.0, -1.0, 1.0);
-    double magnitude = sqrt(x * x + y * y);
+void SCNormalizeStick(double *x, double *y, double deadZone) {
+    double inX = clampd(*x, -1.0, 1.0), inY = clampd(*y, -1.0, 1.0);
+    double magnitude = sqrt(inX * inX + inY * inY);
     deadZone = clampd(deadZone, 0.0, 0.9);
 
     if (magnitude <= deadZone || magnitude == 0.0) {
-        *outX = 0; *outY = 0;
+        *x = *y = 0;
         return;
     }
     // Rescale so the output starts at zero at the edge of the dead zone instead of jumping.
     double scale = (magnitude - deadZone) / (1.0 - deadZone) / magnitude;
-    *outX = (float)clampd(x * scale, -1.0, 1.0);
-    *outY = (float)clampd(y * scale, -1.0, 1.0);
-}
-
-float SCNormalizeTrigger(int16_t raw, bool fullyPulled, double floor) {
-    if (fullyPulled) return 1.0f;
-    double v = clampd(raw / 32767.0, 0.0, 1.0);
-    return v < floor ? 0.0f : (float)v;
+    *x = clampd(inX * scale, -1.0, 1.0);
+    *y = clampd(inY * scale, -1.0, 1.0);
 }
 
 #pragma mark - Fusion
@@ -360,27 +353,6 @@ void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, doub
     *outY = (float)clampd(dy * m, -1.0, 1.0);
 }
 
-void SCPadAbsolute(bool touching, double x, double y, double deadZone, float *outX, float *outY) {
-    *outX = 0; *outY = 0;
-    if (!touching || !isfinite(x) || !isfinite(y)) return;
-    if (fabs(x) < deadZone && fabs(y) < deadZone) return;
-    *outX = (float)clampd(x, -1.0, 1.0);
-    *outY = (float)clampd(y, -1.0, 1.0);
-}
-
-uint32_t SCPadDpad(bool touching, double x, double y, double threshold) {
-    if (!touching || !isfinite(x) || !isfinite(y)) return 0;
-    if (sqrt(x * x + y * y) <= threshold) return 0;
-    // Eight sectors of 45 degrees, as nxnative's touch d-pad does: a direction is pressed
-    // within 22.5 degrees of its axis, a diagonal in between, at any distance from the centre.
-    static const uint32_t sectors[8] = {
-        SC_BTN_DPAD_RIGHT, SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP, SC_BTN_DPAD_UP, SC_BTN_DPAD_UP | SC_BTN_DPAD_LEFT,
-        SC_BTN_DPAD_LEFT, SC_BTN_DPAD_LEFT | SC_BTN_DPAD_DOWN, SC_BTN_DPAD_DOWN, SC_BTN_DPAD_DOWN | SC_BTN_DPAD_RIGHT,
-    };
-    int sector = (int)lround(atan2(y, x) / (M_PI / 4.0));
-    return sectors[((sector % 8) + 8) % 8];
-}
-
 float SCStronger(float a, float b) { return fabsf(b) > fabsf(a) ? b : a; }
 
 #pragma mark - Trackpad feel
@@ -388,7 +360,7 @@ float SCStronger(float a, float b) { return fabsf(b) > fabsf(a) ? b : a; }
 void SCPadFeelReset(SCPadFeel *state) { memset(state, 0, sizeof(*state)); }
 
 SCPadFeelEvent SCPadFeelUpdate(SCPadFeel *state, bool touching, bool clicked, double x, double y,
-                               bool ticks, uint32_t dpad, double tickDistance) {
+                               bool ticks, double tickDistance) {
     SCPadFeelEvent event = SCPadFeelNone;
     // A click is what the thumb feels most: it wins over a tick in the same report.
     if (clicked != state->clicked) {
@@ -396,17 +368,11 @@ SCPadFeelEvent SCPadFeelUpdate(SCPadFeel *state, bool touching, bool clicked, do
         state->clicked = clicked;
     }
     if (!touching || !isfinite(x) || !isfinite(y)) {
-        if (state->dpad && event == SCPadFeelNone) event = SCPadFeelTick;     // a direction let go
         state->touching = false;
         state->hasPosition = false;
         state->travelled = 0;
-        state->dpad = 0;
         return event;
     }
-    // A tick whenever a direction turns on or off, as Steam's d-pad does ("Haptics are sent
-    // when the input turns on or off"): into a diagonal, back out of it, and letting go.
-    if (dpad != state->dpad && event == SCPadFeelNone) event = SCPadFeelTick;
-    state->dpad = dpad;
     // (0, 0) on a touch-down is the placeholder some reports carry (see SCPadSwipeUpdate).
     bool placeholder = !state->hasPosition && x == 0.0 && y == 0.0;
     if (state->hasPosition && ticks && tickDistance > 0) {
@@ -467,16 +433,4 @@ void SCHapticMotors(double intensity, double sharpness, double *left, double *ri
     sharpness = clampd(sharpness, 0.0, 1.0);
     *left  = intensity * (1.0 - 0.5 * sharpness);
     *right = intensity * (0.5 + 0.5 * sharpness);
-}
-
-#pragma mark - Button remapping
-
-uint32_t SCRemapButtons(uint32_t buttons, const SCButtonRemap *remaps, int count) {
-    uint32_t cleared = 0, added = 0;
-    for (int i = 0; i < count; i++) {
-        if (!(buttons & remaps[i].source)) continue;
-        if (!remaps[i].keepSource) cleared |= remaps[i].source;
-        added |= remaps[i].target;
-    }
-    return (buttons & ~cleared) | added;
 }

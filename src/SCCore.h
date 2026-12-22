@@ -10,6 +10,7 @@
 // "Out" is callable from any thread.
 
 #import <Foundation/Foundation.h>
+#include "SCLayout.h"
 #include "SCMath.h"
 #include "SCProtocol.h"
 
@@ -28,22 +29,38 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
 void SCCoreSetLinkReady(BOOL ready);
 
 // Tells the core what time it is when no report arrives. A transport calls this about
-// every 200 ms while its link is ready (more often does no harm), so that reports which
-// stop without a disconnect do not leave the last rotation acting on the game: after half
-// a second of silence the gyro contribution is taken off the stick and the motion data
-// reads "no rotation". Buttons and sticks are left as they are, because a controller that
-// only reports changes looks the same as a stall.
+// every 50 ms while its link is ready (more often does no harm). Two things depend on it:
+//   * what the layout does over time - long presses, repeats, delays - goes on while the
+//     controller has nothing new to report
+//   * reports which stop without a disconnect do not leave the last rotation acting on the
+//     game: after half a second of silence the gyro contribution is taken off the stick and
+//     the motion data reads "no rotation". Buttons and sticks are left as they are, because
+//     a controller that only reports changes looks the same as a stall.
 void SCCoreNoteSilence(double hostTime);
+
+#pragma mark - The layout of the controls, and what else may change while the game runs
+
+// Reads the layout, the stick dead zone, the trackpad haptics and the gyro-to-stick mapping
+// again, after SCConfigSetInGame. In effect with the next report. Any thread.
+void SCCoreReloadSettings(void);
+
+// Writes them into the log. The floating menu does that when it is closed, rather than for
+// every step of a slider.
+void SCCoreLogSettings(void);
+
+// The layout in effect. It is about 30 KB large: keep it on the heap. Any thread.
+void SCCoreCopyLayout(SCLayout *layout);
 
 #pragma mark - Out: gamepad
 
-// What the fake GCController should show. Sticks and triggers are already normalised and
-// the right stick already includes the gyro contribution.
+// What the fake GCController should show: the controller as the layout has it, and the right
+// stick with the gyro contribution.
 typedef struct {
     float    lx, ly, rx, ry;    // -1..1, +y up
     float    lt, rt;            // 0..1
     float    dpadX, dpadY;      // -1, 0, 1; +y up (latched presses included, as in buttons)
     uint32_t buttons;           // SC_BTN_*, including presses latched since the last take
+    uint32_t repeated;          // those being pressed again and again: not to be held any longer than `buttons` says
     uint64_t reportCount;       // state reports processed so far
 } SCGamepadFrame;
 
@@ -51,6 +68,10 @@ typedef struct {
 // reported as pressed once; `followUp` is then set so the caller schedules another take to
 // deliver the release. Returns NO if no report has arrived yet.
 BOOL SCCoreTakeGamepadFrame(SCGamepadFrame *frame, BOOL *followUp);
+
+// The controls as the controller reported them last, before the layout makes anything of
+// them. NO while there is no link. For the pictures in the floating menu.
+BOOL SCCoreCopyControls(SCRawState *state);
 
 #pragma mark - Out: motion
 
@@ -78,6 +99,25 @@ BOOL SCCoreCopyMotionSample(SCMotionSample *sample);
 // The CoreMotion layer reports the host interface orientation here (main thread reads
 // UIKit, any thread may call this).
 void SCCoreSetInterfaceOrientation(SCOrientation orientation);
+
+#pragma mark - Out: battery
+
+typedef NS_ENUM(NSInteger, SCCoreBatteryState) {
+    SCCoreBatteryUnknown,
+    SCCoreBatteryDischarging,
+    SCCoreBatteryCharging,
+    SCCoreBatteryFull,          // charged, and on external power
+};
+
+typedef struct {
+    int percent;                // 0..100 as reported; other drivers found it stuck at 100 while charging
+    SCCoreBatteryState state;
+    double hostTime;            // when it was reported
+} SCCoreBattery;
+
+// What the controller said last about its battery. NO if it has said nothing since the link
+// came up. Any thread.
+BOOL SCCoreCopyBattery(SCCoreBattery *_Nullable battery);
 
 #pragma mark - Out: status
 

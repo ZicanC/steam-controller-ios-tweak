@@ -16,8 +16,10 @@
 #import "SCGameController.h"
 #import "SCLog.h"
 #import "SCMotion.h"
+#import "SCOverlay.h"
 
-// The probe has no game to feed, so the two consumer layers are replaced by a printer.
+// The probe has no game to feed and no screen to show a menu on, so those layers are
+// replaced by a printer.
 
 static NSString *buttonNames(uint32_t buttons) {
     static const struct { uint32_t mask; const char *name; } table[] = {
@@ -44,6 +46,8 @@ void SCGCAppDidFinishLaunching(void) {}
 NSString *SCGCStatusLine(void) { return @""; }
 
 void SCHapticsStopAll(void) { SCBLESetRumble(0, 0); }
+
+void SCOverlayRequested(void) { printf("\n*** the control that opens the floating menu was pressed ***\n\n"); }
 
 // Once the link is up: a short rumble and one pulse on each trackpad, so the haptic
 // writes can be checked from the Mac too (the log says whether each write was accepted).
@@ -126,6 +130,11 @@ int main(void) {
         dispatch_source_set_timer(status, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
         dispatch_source_set_event_handler(status, ^{
             SCLog(@"status | %@ | %@", SCBLEStatusLine(), SCCoreStatusLine());
+            SCCoreBattery battery;
+            if (SCCoreCopyBattery(&battery)) {
+                static const char *const states[] = { "state unknown", "in use", "charging", "full" };
+                printf("*** battery %d%%, %s ***\n", battery.percent, states[battery.state]);
+            }
         });
         dispatch_resume(status);
 

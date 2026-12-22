@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 // Reads the settings (rumble, rumbleStrength). Call once from the constructor.
 void SCHapticsInit(void);
 
+// Reads them again: they may change while the game runs. A game that was told at its start
+// that the controller cannot rumble will usually not ask again, though. Any thread.
+void SCHapticsReloadSettings(void);
+
 // What -[GCController haptics] returns for the fake controller: a GCDeviceHaptics whose
 // engines drive the real controller's motors. nil when rumble is switched off.
 id _Nullable SCHapticsDeviceHaptics(void);

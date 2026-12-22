@@ -10,9 +10,9 @@
 // What it sees is shown on screen and mirrored to Documents/sctest_status.json once a
 // second, so a test script can check the result without looking at the screen.
 //
-// It also carries a copy of the tweak and a settings screen (SCSettingsViewController)
-// where the player chooses the button mapping and the rest, and saves a copy of the tweak
-// that carries those settings.
+// It also carries a copy of the tweak and an editor (SCSettingsViewController) where the
+// player chooses what every control does, and saves a copy of the tweak that carries those
+// settings.
 
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
@@ -211,9 +211,11 @@
 }
 
 - (void)showSettings {
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[SCSettingsViewController new]];
-    nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    [self presentViewController:nav animated:YES completion:nil];
+    SCSettingsViewController *settings = [[SCSettingsViewController alloc] init];
+    settings.modalPresentationStyle = UIModalPresentationFormSheet;
+    // As tall as an iPad's screen allows: there is a lot to see at once.
+    settings.preferredContentSize = CGSizeMake(600, 1300);
+    [self presentViewController:settings animated:YES completion:nil];
 }
 
 - (void)event:(NSString *)text {
@@ -303,6 +305,15 @@ static BOOL Paddle(GCController *c, NSArray<NSString *> *names) {
     return NO;
 }
 
+// What a game that shows the controller's battery would show.
+static NSString *Battery(GCDeviceBattery *battery) {
+    if (!battery) return @"(not reported)";
+    NSString *state = battery.batteryState == GCDeviceBatteryStateDischarging ? @"in use"
+                    : battery.batteryState == GCDeviceBatteryStateCharging ? @"charging"
+                    : battery.batteryState == GCDeviceBatteryStateFull ? @"full" : @"state unknown";
+    return [NSString stringWithFormat:@"%.0f%% %@", battery.batteryLevel * 100, state];
+}
+
 static NSString *Btn(GCControllerButtonInput *b) {
     if (!b) return @" - ";
     return b.isPressed ? @"[X]" : @"[ ]";
@@ -359,6 +370,7 @@ static NSString *Btn(GCControllerButtonInput *b) {
     }
     [t appendFormat:@"notes: connect %lu  disconnect %lu  current %lu\n",
         (unsigned long)_connectNotes, (unsigned long)_disconnectNotes, (unsigned long)_currentNotes];
+    if (c) [t appendFormat:@"battery %@\n", Battery(c.battery)];
     if (pad) {
         [t appendFormat:@"L stick %+.2f %+.2f   R stick %+.2f %+.2f\n",
             pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value,
@@ -424,6 +436,7 @@ static NSString *Btn(GCControllerButtonInput *b) {
     d[@"hasExtendedGamepad"] = @(pad != nil);
     d[@"hasGCMotion"] = @(c.motion != nil);
     d[@"hasHaptics"] = @(c.haptics != nil);
+    d[@"battery"] = c.battery ? @{ @"level": @(c.battery.batteryLevel), @"state": @(c.battery.batteryState) } : [NSNull null];
     d[@"rumbleTests"] = @(_rumbleTests);
     d[@"connectNotes"] = @(_connectNotes);
     d[@"disconnectNotes"] = @(_disconnectNotes);

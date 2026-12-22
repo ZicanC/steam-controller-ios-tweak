@@ -55,13 +55,10 @@ typedef enum {
 // as the player sees the screen) into the portrait device frame that CoreMotion reports in.
 SCVec3 SCScreenToDevice(SCVec3 screen, SCOrientation orientation);
 
-#pragma mark - Sticks and triggers
+#pragma mark - Sticks
 
-// Radial dead zone with rescale. Inputs are raw s16; outputs are -1..1.
-void SCNormalizeStick(int16_t rawX, int16_t rawY, double deadZone, float *outX, float *outY);
-
-// 0..1, snapped to 0 below `floor`, forced to 1 when `fullyPulled`.
-float SCNormalizeTrigger(int16_t raw, bool fullyPulled, double floor);
+// Radial dead zone with rescale, in place: x and y are -1..1 before and after.
+void SCNormalizeStick(double *x, double *y, double deadZone);
 
 #pragma mark - Fusion
 
@@ -183,14 +180,6 @@ void SCPadSwipeReset(SCPadSwipe *state);
 void SCPadSwipeUpdate(SCPadSwipe *state, bool touching, double x, double y, double radius,
                       float *outX, float *outY);
 
-// A trackpad used as a stick by position: the centre of the pad is the stick's centre.
-// Positions within `deadZone` of the centre on both axes read 0.
-void SCPadAbsolute(bool touching, double x, double y, double deadZone, float *outX, float *outY);
-
-// A trackpad used as a d-pad: nothing within `threshold` of the centre, beyond it one of
-// eight 45-degree sectors (four directions, four diagonals). Returns SC_BTN_DPAD_* bits.
-uint32_t SCPadDpad(bool touching, double x, double y, double threshold);
-
 // Of a stick's own value and a second source, per axis the one further from centre.
 float SCStronger(float a, float b);
 
@@ -201,7 +190,7 @@ float SCStronger(float a, float b);
 // send those pulses instead, from one trackpad's reports.
 typedef enum {
     SCPadFeelNone,
-    SCPadFeelTick,          // the thumb slid another `tickDistance`, or a d-pad direction turned on or off
+    SCPadFeelTick,          // the thumb slid another `tickDistance`
     SCPadFeelPress,         // the pad was clicked down
     SCPadFeelRelease,       // and let go
 } SCPadFeelEvent;
@@ -210,15 +199,13 @@ typedef struct {
     bool   touching, clicked, hasPosition;
     double lastX, lastY;
     double travelled;       // since the last tick
-    uint32_t dpad;          // the d-pad directions last reported for this pad
 } SCPadFeel;
 
 void SCPadFeelReset(SCPadFeel *state);
 
-// One report for one pad. `ticks` is whether movement ticks are wanted (the pad is a stick
-// or a swipe stick); `dpad` the directions this pad presses in d-pad mode (0 otherwise).
+// One report for one pad. `ticks` is whether movement ticks are wanted.
 SCPadFeelEvent SCPadFeelUpdate(SCPadFeel *state, bool touching, bool clicked, double x, double y,
-                               bool ticks, uint32_t dpad, double tickDistance);
+                               bool ticks, double tickDistance);
 
 #pragma mark - Haptic patterns
 
@@ -249,17 +236,6 @@ double SCHapticPatternDuration(const SCHapticEvent *events, int eventCount);
 // Two motor strengths 0..1 for an intensity and sharpness: the left motor is the heavy
 // one and takes the dull part, the right the sharp part.
 void SCHapticMotors(double intensity, double sharpness, double *left, double *right);
-
-#pragma mark - Button remapping
-
-// One extra control (a back button, a trackpad click) and what it presses instead.
-typedef struct {
-    uint32_t source;        // SC_BTN_* bit
-    uint32_t target;        // SC_BTN_* bits to press instead (0 = nothing)
-    bool     keepSource;    // also keep the source bit (the control's own element)
-} SCButtonRemap;
-
-uint32_t SCRemapButtons(uint32_t buttons, const SCButtonRemap *remaps, int count);
 
 #ifdef __cplusplus
 }

@@ -223,38 +223,31 @@ static void testScreenToDevice(void) {
     CHECK(SCOrientationLandscapeRight == 3 && SCOrientationLandscapeLeft == 4);
 }
 
-#pragma mark - Sticks and triggers
+#pragma mark - Sticks
 
 static void testSticks(void) {
-    float x, y;
-    SCNormalizeStick(0, 0, 0.08, &x, &y);
+    double x = 0, y = 0;
+#define STICK(X, Y) do { x = (X) / 32767.0; y = (Y) / 32767.0; SCNormalizeStick(&x, &y, 0.08); } while (0)
+    STICK(0, 0);
     CHECK(x == 0 && y == 0);
-    SCNormalizeStick(1500, -1500, 0.08, &x, &y);        // 6.5 % deflection: inside the dead zone
+    STICK(1500, -1500);                 // 6.5 % deflection: inside the dead zone
     CHECK(x == 0 && y == 0);
-    SCNormalizeStick(32767, 0, 0.08, &x, &y);
+    STICK(32767, 0);
     CHECK_NEAR(x, 1.0, 1e-6); CHECK(y == 0);
-    SCNormalizeStick(-32768, 0, 0.08, &x, &y);
+    STICK(-32768, 0);
     CHECK_NEAR(x, -1.0, 1e-6);
-    SCNormalizeStick(0, 32767, 0.08, &x, &y);            // up stays positive
+    STICK(0, 32767);                    // up stays positive
     CHECK_NEAR(y, 1.0, 1e-6);
-    SCNormalizeStick(32767, 32767, 0.08, &x, &y);        // corners clamp per axis
-    CHECK(x <= 1.0f && y <= 1.0f && x > 0.99f && y > 0.99f);
+    STICK(32767, 32767);                // corners clamp per axis
+    CHECK(x <= 1.0 && y <= 1.0 && x > 0.99 && y > 0.99);
 
     // Just outside the dead zone the output is small, not a jump.
-    SCNormalizeStick((int16_t)(32767 * 0.09), 0, 0.08, &x, &y);
+    STICK((int)(32767 * 0.09), 0);
     CHECK(x > 0 && x < 0.02);
     // Half deflection, rescaled: (0.5 - 0.08) / 0.92.
-    SCNormalizeStick(16384, 0, 0.08, &x, &y);
+    STICK(16384, 0);
     CHECK_NEAR(x, (16384 / 32767.0 - 0.08) / 0.92, 1e-5);
-}
-
-static void testTriggers(void) {
-    CHECK(SCNormalizeTrigger(0, false, 0.02) == 0);
-    CHECK(SCNormalizeTrigger(300, false, 0.02) == 0);            // below the floor
-    CHECK_NEAR(SCNormalizeTrigger(16384, false, 0.02), 0.5, 1e-4);
-    CHECK_NEAR(SCNormalizeTrigger(32767, false, 0.02), 1.0, 1e-6);
-    CHECK(SCNormalizeTrigger(-5, false, 0.02) == 0);
-    CHECK(SCNormalizeTrigger(20000, true, 0.02) == 1.0f);        // the "fully pulled" switch wins
+#undef STICK
 }
 
 #pragma mark - Fusion
@@ -421,49 +414,10 @@ static void testPadSwipe(void) {
     CHECK_NEAR(x, sqrt(0.5), 1e-6); CHECK_NEAR(y, sqrt(0.5), 1e-6);
 }
 
-static void testPadOther(void) {
-    float x, y;
-    SCPadAbsolute(true, 0.05, -0.1, 0.125, &x, &y);
-    CHECK(x == 0 && y == 0);
-    SCPadAbsolute(true, 0.05, -0.5, 0.125, &x, &y);
-    CHECK_NEAR(x, 0.05, 1e-6); CHECK_NEAR(y, -0.5, 1e-6);
-    SCPadAbsolute(false, 0.9, 0.9, 0.125, &x, &y);
-    CHECK(x == 0 && y == 0);
-
-    CHECK(SCPadDpad(true, 0.1, 0.2, 0.24) == 0);
-    CHECK(SCPadDpad(true, 0.5, 0.0, 0.25) == SC_BTN_DPAD_RIGHT);
-    CHECK(SCPadDpad(true, -0.5, 0.6, 0.25) == (SC_BTN_DPAD_LEFT | SC_BTN_DPAD_UP));
-    CHECK(SCPadDpad(true, 0.0, -0.9, 0.25) == SC_BTN_DPAD_DOWN);
-    CHECK(SCPadDpad(false, 0.9, 0.9, 0.25) == 0);
-    // Sectors, not a square: pressing right near the rim a little off axis is still right,
-    // and a diagonal is a diagonal near the middle too.
-    CHECK(SCPadDpad(true, 0.89, 0.32, 0.25) == SC_BTN_DPAD_RIGHT);           // 20 degrees
-    CHECK(SCPadDpad(true, 0.3, 0.3, 0.25) == (SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP));
-    CHECK(SCPadDpad(true, -0.2, -0.2, 0.25) == (SC_BTN_DPAD_LEFT | SC_BTN_DPAD_DOWN));
-    CHECK(SCPadDpad(true, -0.9, 0.0, 0.25) == SC_BTN_DPAD_LEFT);
-    CHECK(SCPadDpad(true, 0.1, 0.1, 0.25) == 0);
-
+static void testStronger(void) {
     CHECK(SCStronger(0.2f, -0.5f) == -0.5f);
     CHECK(SCStronger(-0.7f, 0.5f) == -0.7f);
     CHECK(SCStronger(0.0f, 0.0f) == 0.0f);
-}
-
-static void testRemap(void) {
-    SCButtonRemap r[] = {
-        { SC_BTN_L4, SC_BTN_A, false },                 // L4 presses A instead
-        { SC_BTN_R4, 0, true },                         // R4 stays a paddle
-        { SC_BTN_L5, 0, false },                        // L5 does nothing
-        { SC_BTN_R5, SC_BTN_DPAD_UP | SC_BTN_LB, false },
-    };
-    CHECK(SCRemapButtons(SC_BTN_L4, r, 4) == SC_BTN_A);
-    CHECK(SCRemapButtons(SC_BTN_L4 | SC_BTN_A, r, 4) == SC_BTN_A);
-    CHECK(SCRemapButtons(SC_BTN_R4, r, 4) == SC_BTN_R4);
-    CHECK(SCRemapButtons(SC_BTN_L5 | SC_BTN_B, r, 4) == SC_BTN_B);
-    CHECK(SCRemapButtons(SC_BTN_R5, r, 4) == (SC_BTN_DPAD_UP | SC_BTN_LB));
-    CHECK(SCRemapButtons(SC_BTN_X | SC_BTN_Y, r, 4) == (SC_BTN_X | SC_BTN_Y));
-    // A target that is itself a source is not remapped again.
-    SCButtonRemap chain[] = { { SC_BTN_L4, SC_BTN_R4, false }, { SC_BTN_R4, SC_BTN_A, false } };
-    CHECK(SCRemapButtons(SC_BTN_L4, chain, 2) == SC_BTN_R4);
 }
 
 #pragma mark - Trackpad feel and haptic patterns
@@ -471,38 +425,29 @@ static void testRemap(void) {
 static void testPadFeel(void) {
     SCPadFeel f;
     SCPadFeelReset(&f);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.2, 0.2, true, 0, 0.1) == SCPadFeelNone);     // landing: nothing
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.25, 0.2, true, 0, 0.1) == SCPadFeelNone);    // 0.05 travelled
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.32, 0.2, true, 0, 0.1) == SCPadFeelTick);    // 0.12: a tick
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.33, 0.2, true, 0, 0.1) == SCPadFeelNone);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0, 0.1) == SCPadFeelTick);     // a long jump: one tick
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0, 0.1) == SCPadFeelNone);     // ...not a burst
-    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.2, true, 0, 0.1) == SCPadFeelPress);
-    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.2, true, 0, 0.1) == SCPadFeelNone);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0, 0.1) == SCPadFeelRelease);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.2, 0.2, true, 0.1) == SCPadFeelNone);     // landing: nothing
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.25, 0.2, true, 0.1) == SCPadFeelNone);    // 0.05 travelled
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.32, 0.2, true, 0.1) == SCPadFeelTick);    // 0.12: a tick
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.33, 0.2, true, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0.1) == SCPadFeelTick);     // a long jump: one tick
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0.1) == SCPadFeelNone);     // ...not a burst
+    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.2, true, 0.1) == SCPadFeelPress);
+    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.2, true, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.2, true, 0.1) == SCPadFeelRelease);
     // No ticks when not wanted, but clicks always.
     SCPadFeelReset(&f);
-    SCPadFeelUpdate(&f, true, false, 0.0, 0.5, false, 0, 0.1);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.5, false, 0, 0.1) == SCPadFeelNone);
-    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.5, false, 0, 0.1) == SCPadFeelPress);
-    // D-pad: a tick whenever a direction turns on or off (as Steam does), none for staying.
-    SCPadFeelReset(&f);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.7, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelNone);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.5, 0.5, false, SC_BTN_DPAD_RIGHT | SC_BTN_DPAD_UP, 0.1) == SCPadFeelTick);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0.1, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);   // up turned off
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.1, 0.1, false, 0, 0.1) == SCPadFeelTick);                   // right turned off
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.6, 0, false, SC_BTN_DPAD_RIGHT, 0.1) == SCPadFeelTick);
-    CHECK(SCPadFeelUpdate(&f, false, false, 0, 0, false, 0, 0.1) == SCPadFeelTick);                      // lifted while pressing
+    SCPadFeelUpdate(&f, true, false, 0.0, 0.5, false, 0.1);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, 0.5, false, 0.1) == SCPadFeelNone);
+    CHECK(SCPadFeelUpdate(&f, true, true, 0.9, 0.5, false, 0.1) == SCPadFeelPress);
     // Lifting forgets the position: the next touch is a landing again.
     SCPadFeelReset(&f);
-    SCPadFeelUpdate(&f, true, false, 0.0, 0.5, true, 0, 0.1);
-    SCPadFeelUpdate(&f, false, false, 0, 0, true, 0, 0.1);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, -0.5, true, 0, 0.1) == SCPadFeelNone);
+    SCPadFeelUpdate(&f, true, false, 0.0, 0.5, true, 0.1);
+    SCPadFeelUpdate(&f, false, false, 0, 0, true, 0.1);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.9, -0.5, true, 0.1) == SCPadFeelNone);
     // A (0, 0) placeholder on touch-down is not a position.
     SCPadFeelReset(&f);
-    SCPadFeelUpdate(&f, true, false, 0.0, 0.0, true, 0, 0.1);
-    CHECK(SCPadFeelUpdate(&f, true, false, 0.8, 0.0, true, 0, 0.1) == SCPadFeelNone);
+    SCPadFeelUpdate(&f, true, false, 0.0, 0.0, true, 0.1);
+    CHECK(SCPadFeelUpdate(&f, true, false, 0.8, 0.0, true, 0.1) == SCPadFeelNone);
 }
 
 static void testHapticPatterns(void) {
@@ -757,12 +702,10 @@ int main(void) {
     testAxisMapRates();
     testScreenToDevice();
     testSticks();
-    testTriggers();
     testFusion();
     testGyroBias();
     testPadSwipe();
-    testPadOther();
-    testRemap();
+    testStronger();
     testPadFeel();
     testHapticPatterns();
     testGyroBiasSteadyTurn();

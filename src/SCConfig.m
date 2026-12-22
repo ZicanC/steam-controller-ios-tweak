@@ -26,8 +26,18 @@ static NSMutableSet<NSString *> *gWarned;                        // lower-cased 
 static NSString *gFilePath;                                      // the file in use, nil when there is none
 static NSString *gEmbeddedText;                                  // settings built into the dylib
 static NSDictionary<NSString *, NSString *> *gEmbeddedValues;    // lower-cased key -> text
+static NSDictionary<NSString *, NSString *> *gEmbeddedNames;
 static NSDictionary<NSString *, NSNumber *> *gEmbeddedLines;
 static NSString *gLoadReport;
+
+// What was changed in the floating menu inside this app.
+static NSString *gAppIdentifier;
+static NSDictionary<NSString *, NSString *> *gInGameValues, *gInGameNames;
+static NSDictionary<NSString *, NSNumber *> *gInGameLines;
+static NSArray<NSString *> *gInGameDirectories;                  // where its file may go, best first
+static NSString *gInGamePath;                                    // where it is, nil when there is none
+static NSString *gInGameToWrite;                                 // waiting to be written; empty = remove the file
+static NSUInteger gInGameChanges;                                // counts the calls, to write only after the last
 
 static NSString *trim(NSString *s) {
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -108,7 +118,8 @@ static NSString *decode(NSData *data, NSString *path, NSString **how) {
 }
 
 // Fills the three dictionaries from the text and describes every line that had to be
-// skipped. Only "key = value" is a setting; "key: value" and a bare word are not.
+// skipped. Only "key = value" is a setting; "key: value" and a bare word are not. Several can
+// stand on one line, with ";" between them.
 static void parse(NSString *text, NSMutableDictionary<NSString *, NSString *> *values,
                   NSMutableDictionary<NSString *, NSString *> *names,
                   NSMutableDictionary<NSString *, NSNumber *> *lineNumbers, NSMutableArray<NSString *> *problems) {
@@ -118,14 +129,21 @@ static void parse(NSString *text, NSMutableDictionary<NSString *, NSString *> *v
     // A byte-order mark that survived decoding would become part of the first key.
     if ([unified hasPrefix:@"\uFEFF"]) unified = [unified substringFromIndex:1];
 
-    NSArray<NSString *> *lines = [unified componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *numbers = [NSMutableArray array];
+    for (NSString *whole in [unified componentsSeparatedByString:@"\n"]) {
+        NSNumber *number = @([numbers.lastObject unsignedIntegerValue] + 1);
+        NSRange comment = [whole rangeOfString:@"#"];
+        NSString *line = comment.location == NSNotFound ? whole : [whole substringToIndex:comment.location];
+        for (NSString *part in [line componentsSeparatedByString:@";"]) {
+            [lines addObject:trim(part)];
+            [numbers addObject:number];
+        }
+    }
     NSUInteger skipped = 0, repeated = 0;
     for (NSUInteger index = 0; index < lines.count; index++) {
-        NSUInteger lineNumber = index + 1;
+        NSUInteger lineNumber = numbers[index].unsignedIntegerValue;
         NSString *line = lines[index];
-        NSRange comment = [line rangeOfString:@"#"];
-        if (comment.location != NSNotFound) line = [line substringToIndex:comment.location];
-        line = trim(line);
         if (line.length == 0) continue;
 
         NSString *problem = nil;
@@ -169,6 +187,27 @@ static void parse(NSString *text, NSMutableDictionary<NSString *, NSString *> *v
     }
 }
 
+static NSString *const kAppFilePrefix = @"SCTweak.";
+static NSString *const kAppFileSuffix = @".conf";
+
+// The file for what was changed inside one app: SCTweak.com.example.game.conf.
+static NSString *appFileName(NSString *identifier) {
+    if (!identifier.length) return nil;
+    NSMutableCharacterSet *allowed = [NSMutableCharacterSet characterSetWithRange:NSMakeRange('a', 26)];
+    [allowed addCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"];
+    NSString *safe = [[identifier componentsSeparatedByCharactersInSet:allowed.invertedSet] componentsJoinedByString:@"_"];
+    return [NSString stringWithFormat:@"%@%@%@", kAppFilePrefix, safe, kAppFileSuffix];
+}
+
+// A bundle identifier has a dot in it; SCTweak.old.conf has none and may be a config that
+// was put aside.
+static BOOL isAppFileName(NSString *name) {
+    if (![name hasPrefix:kAppFilePrefix] || ![name hasSuffix:kAppFileSuffix] ||
+        name.length <= kAppFilePrefix.length + kAppFileSuffix.length) return NO;
+    NSString *middle = [name substringWithRange:NSMakeRange(kAppFilePrefix.length, name.length - kAppFilePrefix.length - kAppFileSuffix.length)];
+    return [middle containsString:@"."];
+}
+
 // When SCTweak.conf is missing: what is there instead? On an iPad the usual reasons are an
 // editor that added ".txt" (Files hides extensions), different capitals (the iPad's
 // volume is case-sensitive, a Mac's usually is not), and the switch in LiveContainer's
@@ -193,6 +232,7 @@ static void describeLookalikes(NSString *directory, NSMutableArray<NSString *> *
     for (NSString *name in similar) {
         NSString *lower = name.lowercaseString;
         NSString *advice = nil;
+        if (isAppFileName(name)) continue;          // an app's own file, which is where it belongs
         if ([lower isEqualToString:kConfigFileName.lowercaseString]) {
             advice = @"only the capital letters differ; the name must be exactly SCTweak.conf, with S, C and T in capitals";
         } else if ([lower hasSuffix:@".disabled"] && [lower containsString:@"conf"]) {
@@ -210,6 +250,63 @@ static void describeLookalikes(NSString *directory, NSMutableArray<NSString *> *
 void SCConfigSetEmbedded(NSString *text) {
     os_unfair_lock_lock(&gLock);
     gEmbeddedText = text.length ? [text copy] : nil;
+    os_unfair_lock_unlock(&gLock);
+}
+
+void SCConfigSetAppIdentifier(NSString *identifier) {
+    os_unfair_lock_lock(&gLock);
+    gAppIdentifier = [identifier copy];
+    os_unfair_lock_unlock(&gLock);
+}
+
+// "key = value" for each setting of a source, in the order of its lines.
+static NSArray<NSString *> *listed(NSDictionary<NSString *, NSString *> *values, NSDictionary<NSString *, NSString *> *names,
+                                   NSDictionary<NSString *, NSNumber *> *lines) {
+    NSMutableArray<NSString *> *text = [NSMutableArray array];
+    for (NSString *key in [lines keysSortedByValueUsingSelector:@selector(compare:)]) {
+        [text addObject:[NSString stringWithFormat:@"%@ = %@", names[key], values[key]]];
+    }
+    return text;
+}
+
+// Reads this app's own file, if there is one, into the gInGame globals.
+static void loadInGame(NSArray<NSString *> *directories, NSMutableArray<NSString *> *report) {
+    os_unfair_lock_lock(&gLock);
+    NSString *fileName = appFileName(gAppIdentifier);
+    os_unfair_lock_unlock(&gLock);
+
+    NSMutableDictionary<NSString *, NSString *> *values = [NSMutableDictionary dictionary], *names = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *lines = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    NSString *found = nil;
+    for (NSString *directory in directories) {
+        if (!fileName || directory.length == 0) continue;
+        NSString *path = [directory stringByAppendingPathComponent:fileName];
+        NSError *error = nil;
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+        if (!data) {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                [report addObject:[NSString stringWithFormat:@"config: %@, which holds what was changed in this app's floating menu, could not be read (%@). It was NOT used.",
+                                                             path, error.localizedDescription]];
+            }
+            continue;
+        }
+        NSString *how = nil;
+        parse(decode(data, path, &how), values, names, lines, problems);
+        found = path;
+        [report addObject:[NSString stringWithFormat:@"config: %lu setting%s changed in this app's floating menu (%@; they override the others): %@",
+                                                     (unsigned long)values.count, values.count == 1 ? "" : "s", path,
+                                                     values.count ? [listed(values, names, lines) componentsJoinedByString:@", "] : @"(none)"]];
+        for (NSString *problem in problems) [report addObject:[@"config: WARNING: the floating menu's file: " stringByAppendingString:problem]];
+        break;
+    }
+    os_unfair_lock_lock(&gLock);
+    gInGameValues = [values copy];
+    gInGameNames = [names copy];
+    gInGameLines = [lines copy];
+    gInGamePath = found;
+    gInGameDirectories = [directories copy];
+    gInGameToWrite = nil;
     os_unfair_lock_unlock(&gLock);
 }
 
@@ -265,22 +362,20 @@ void SCConfigLoadFromDirectories(NSArray<NSString *> *directories) {
     NSString *embedded = gEmbeddedText;
     os_unfair_lock_unlock(&gLock);
     NSMutableDictionary<NSString *, NSString *> *embeddedValues = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *embeddedNames = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSNumber *> *embeddedLines = [NSMutableDictionary dictionary];
     if (embedded.length) {
-        NSMutableDictionary<NSString *, NSString *> *embeddedNames = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *problems = [NSMutableArray array];
         parse(embedded, embeddedValues, embeddedNames, embeddedLines, problems);
-        NSMutableArray<NSString *> *listed = [NSMutableArray array];
-        for (NSString *key in [embeddedNames.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-            [listed addObject:[NSString stringWithFormat:@"%@ = %@", embeddedNames[key], embeddedValues[key]]];
-        }
         [report addObject:[NSString stringWithFormat:@"config: %lu setting%s built into this dylib (an SCTweak.conf or an "
                                                      @"environment variable overrides them): %@",
                                                      (unsigned long)embeddedValues.count, embeddedValues.count == 1 ? "" : "s",
-                                                     listed.count ? [listed componentsJoinedByString:@", "] : @"(none)"]];
+                                                     embeddedValues.count ? [listed(embeddedValues, embeddedNames, embeddedLines) componentsJoinedByString:@", "] : @"(none)"]];
         for (NSString *problem in problems) [report addObject:[@"config: WARNING: built-in settings: " stringByAppendingString:problem]];
     }
     if (!used && !embeddedValues.count) [report addObject:@"config: no config file is in use; every setting has its default unless an SCTWEAK_<KEY> environment variable sets it."];
+
+    loadInGame(seen.count ? directories : @[], report);
 
     os_unfair_lock_lock(&gLock);
     gFileValues = [values copy];
@@ -292,6 +387,7 @@ void SCConfigLoadFromDirectories(NSArray<NSString *> *directories) {
     gWarned = [NSMutableSet set];
     gFilePath = [used copy];
     gEmbeddedValues = [embeddedValues copy];
+    gEmbeddedNames = [embeddedNames copy];
     gEmbeddedLines = [embeddedLines copy];
     gLoadReport = [report componentsJoinedByString:@"\n"];
     os_unfair_lock_unlock(&gLock);
@@ -305,6 +401,8 @@ NSString *SCConfigLoadReport(void) {
 }
 
 #pragma mark - Reading a setting
+
+static NSString *const kInGamePlace = @"this app's floating menu";
 
 static NSString *environmentName(NSString *key) {
     return [kEnvironmentPrefix stringByAppendingString:key.uppercaseString];
@@ -322,6 +420,7 @@ static NSString *configured(NSString *key, NSString **origin, NSString **place, 
     os_unfair_lock_lock(&gLock);
     if (!gAsked) gAsked = [NSMutableSet set];
     [gAsked addObject:lower];
+    NSString *inGameValue = gInGameValues[lower];
     NSString *fileValue = gFileValues[lower];
     NSNumber *line = gFileLines[lower];
     NSString *embeddedValue = gEmbeddedValues[lower];
@@ -329,12 +428,19 @@ static NSString *configured(NSString *key, NSString **origin, NSString **place, 
     os_unfair_lock_unlock(&gLock);
 
     *shadowed = nil;
+    if (envValue || inGameValue) {
+        if (fileValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" on line %@ of the file", shortened(fileValue), line];
+        else if (embeddedValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" built into the dylib", shortened(embeddedValue)];
+    }
     if (envValue) {
         *origin = [@"env " stringByAppendingString:envName];
         *place = [@"environment variable " stringByAppendingString:envName];
-        if (fileValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" on line %@ of the file", shortened(fileValue), line];
-        else if (embeddedValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" built into the dylib", shortened(embeddedValue)];
+        if (inGameValue) *shadowed = [NSString stringWithFormat:@"; overrides \"%@\" from the floating menu", shortened(inGameValue)];
         return envValue;
+    }
+    if (inGameValue) {
+        *origin = *place = kInGamePlace;
+        return inGameValue;
     }
     if (fileValue) {
         *origin = [NSString stringWithFormat:@"file, line %@", line];
@@ -441,6 +547,134 @@ BOOL SCConfigBool(NSString *key, BOOL defaultValue) {
     return isYes ? YES : isNo ? NO : defaultValue;
 }
 
+#pragma mark - Groups, and what the floating menu changes
+
+void SCConfigReadGroup(BOOL (^NS_NOESCAPE owns)(NSString *), void (^NS_NOESCAPE visit)(NSString *, NSArray<NSString *> *, NSArray<NSString *> *)) {
+    os_unfair_lock_lock(&gLock);
+    NSArray<NSDictionary *> *values = @[ gEmbeddedValues ?: @{}, gFileValues ?: @{}, gInGameValues ?: @{} ];
+    NSArray<NSDictionary *> *names = @[ gEmbeddedNames ?: @{}, gFileNames ?: @{}, gInGameNames ?: @{} ];
+    NSArray<NSDictionary *> *lines = @[ gEmbeddedLines ?: @{}, gFileLines ?: @{}, gInGameLines ?: @{} ];
+    os_unfair_lock_unlock(&gLock);
+    NSArray<NSString *> *places = @[ @"built into the dylib", kConfigFileName, kInGamePlace ];
+
+    NSMutableSet<NSString *> *read = [NSMutableSet set];
+    void (^offer)(NSString *, NSArray *, NSArray *) = ^(NSString *place, NSArray *keys, NSArray *texts) {
+        if (!keys.count) return;
+        for (NSString *key in keys) [read addObject:key.lowercaseString];
+        visit(place, keys, texts);
+    };
+    for (NSUInteger i = 0; i < places.count; i++) {
+        NSMutableArray<NSString *> *keys = [NSMutableArray array], *texts = [NSMutableArray array];
+        for (NSString *lower in [lines[i] keysSortedByValueUsingSelector:@selector(compare:)]) {
+            if (!owns(lower)) continue;
+            [keys addObject:names[i][lower]];
+            [texts addObject:values[i][lower]];
+        }
+        offer(places[i], keys, texts);
+    }
+    NSMutableArray<NSString *> *keys = [NSMutableArray array], *texts = [NSMutableArray array];
+    NSDictionary<NSString *, NSString *> *environment = [NSProcessInfo processInfo].environment;
+    for (NSString *variable in [environment.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if (![variable hasPrefix:kEnvironmentPrefix] || ![variable isEqualToString:variable.uppercaseString]) continue;
+        NSString *lower = [variable substringFromIndex:kEnvironmentPrefix.length].lowercaseString;
+        if (!owns(lower)) continue;
+        [keys addObject:lower];
+        [texts addObject:trim(environment[variable])];
+    }
+    offer(@"the environment", keys, texts);
+
+    os_unfair_lock_lock(&gLock);
+    if (!gAsked) gAsked = [NSMutableSet set];
+    [gAsked unionSet:read];
+    os_unfair_lock_unlock(&gLock);
+}
+
+NSString *SCConfigSourceText(SCConfigSource source) {
+    os_unfair_lock_lock(&gLock);
+    NSDictionary *values = source == SCConfigSourceBuiltIn ? gEmbeddedValues : source == SCConfigSourceFile ? gFileValues : gInGameValues;
+    NSDictionary *names = source == SCConfigSourceBuiltIn ? gEmbeddedNames : source == SCConfigSourceFile ? gFileNames : gInGameNames;
+    NSDictionary *lines = source == SCConfigSourceBuiltIn ? gEmbeddedLines : source == SCConfigSourceFile ? gFileLines : gInGameLines;
+    os_unfair_lock_unlock(&gLock);
+    return values.count ? [listed(values, names, lines) componentsJoinedByString:@"\n"] : nil;
+}
+
+static dispatch_queue_t writingQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("dev.sctweak.config", DISPATCH_QUEUE_SERIAL); });
+    return queue;
+}
+
+// Writes or removes the file. nil when that worked, else the system's words. On writingQueue.
+static NSString *putOnDisk(NSString *text, NSString *path, NSString *fileName, NSArray<NSString *> *directories) {
+    NSFileManager *files = [NSFileManager defaultManager];
+    if (!text.length) {
+        NSError *error = nil;
+        if (path && [files fileExistsAtPath:path] && ![files removeItemAtPath:path error:&error]) return error.localizedDescription;
+        os_unfair_lock_lock(&gLock);
+        gInGamePath = nil;
+        os_unfair_lock_unlock(&gLock);
+        return nil;
+    }
+    if (!fileName) return @"the app has no bundle identifier";
+    NSMutableArray<NSString *> *places = [NSMutableArray array];
+    if (path) [places addObject:path];
+    for (NSString *directory in directories) {
+        if (directory.length) [places addObject:[directory stringByAppendingPathComponent:fileName]];
+    }
+    NSError *error = nil;
+    for (NSString *place in places) {
+        if (![text writeToFile:place atomically:YES encoding:NSUTF8StringEncoding error:&error]) continue;
+        os_unfair_lock_lock(&gLock);
+        gInGamePath = place;
+        os_unfair_lock_unlock(&gLock);
+        SCLogEvery(@"config.saved", 30, @"config: what was changed in the floating menu is saved in %@", place);
+        return nil;
+    }
+    SCLogEvery(@"config.unsaved", 30, @"config: WARNING: what was changed in the floating menu could not be saved (%@) and is gone when the app quits; tried %@",
+               error.localizedDescription ?: @"no folder to write to", places.count ? [places componentsJoinedByString:@", "] : @"nowhere");
+    return error.localizedDescription ?: @"there is no folder to write to";
+}
+
+// Writes what is waiting, if anything is, and returns what came of the last writing: the one
+// that a flush did just before counts for whoever asked for it. On writingQueue.
+static NSString *writeInGame(void) {
+    static NSString *problem;
+    os_unfair_lock_lock(&gLock);
+    NSString *text = gInGameToWrite, *path = gInGamePath, *fileName = appFileName(gAppIdentifier);
+    NSArray<NSString *> *directories = gInGameDirectories;
+    gInGameToWrite = nil;
+    os_unfair_lock_unlock(&gLock);
+    if (text) problem = putOnDisk(text, path, fileName, directories);
+    return problem;
+}
+
+void SCConfigSetInGame(NSString *text, void (^saved)(NSString *problem)) {
+    NSMutableDictionary<NSString *, NSString *> *values = [NSMutableDictionary dictionary], *names = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *lines = [NSMutableDictionary dictionary];
+    if (text.length) parse(text, values, names, lines, [NSMutableArray array]);
+    os_unfair_lock_lock(&gLock);
+    gInGameValues = [values copy];
+    gInGameNames = [names copy];
+    gInGameLines = [lines copy];
+    gInGameToWrite = values.count ? [text copy] : @"";
+    NSUInteger change = ++gInGameChanges;
+    os_unfair_lock_unlock(&gLock);
+    // A slider being dragged comes here many times a second; one write after the last is enough.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), writingQueue(), ^{
+        os_unfair_lock_lock(&gLock);
+        BOOL last = change == gInGameChanges;
+        os_unfair_lock_unlock(&gLock);
+        if (!last) return;
+        NSString *problem = writeInGame();
+        if (saved) dispatch_async(dispatch_get_main_queue(), ^{ saved(problem); });
+    });
+}
+
+void SCConfigFlushInGame(void) {
+    dispatch_sync(writingQueue(), ^{ writeInGame(); });
+}
+
 #pragma mark - Reports
 
 NSString *SCConfigDescription(void) {
@@ -448,14 +682,15 @@ NSString *SCConfigDescription(void) {
     NSMutableDictionary<NSString *, NSString *> *report = [NSMutableDictionary dictionary];
     for (NSString *lower in gReport) report[gReportNames[lower] ?: lower] = gReport[lower];
     NSString *path = gFilePath;
-    NSUInteger settings = gFileValues.count, builtIn = gEmbeddedValues.count;
+    NSUInteger settings = gFileValues.count, builtIn = gEmbeddedValues.count, inGame = gInGameValues.count;
     os_unfair_lock_unlock(&gLock);
 
     NSMutableString *text = [NSMutableString string];
     if (path) [text appendFormat:@"config file: %@ (%lu setting%s)", path, (unsigned long)settings, settings == 1 ? "" : "s"];
     else [text appendString:@"config file: (none found)"];
     if (builtIn) [text appendFormat:@", plus %lu setting%s built into the dylib", (unsigned long)builtIn, builtIn == 1 ? "" : "s"];
-    [text appendString:@"; the value in effect for every key that was read:"];
+    if (inGame) [text appendFormat:@", plus %lu from the floating menu", (unsigned long)inGame];
+    [text appendString:@"; the value in effect for every key that was read (the layout of the controls is listed by the core):"];
     for (NSString *key in [report.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]) {
         [text appendFormat:@"\n  %@ = %@", key, report[key]];
     }

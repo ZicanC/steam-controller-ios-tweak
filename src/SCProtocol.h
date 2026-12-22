@@ -97,8 +97,16 @@ typedef struct {
     int16_t  gyro[3];           // raw X, Y, Z; 32768 counts = 2000 deg/s
 } SCRawState;
 
+enum {
+    SC_CHARGE_RESET       = 0,
+    SC_CHARGE_DISCHARGING = 1,
+    SC_CHARGE_CHARGING    = 2,
+    SC_CHARGE_CHECKING    = 3,  // the power source is being looked at
+    SC_CHARGE_DONE        = 4,  // full, on external power
+};
+
 typedef struct {
-    uint8_t  chargeState;       // 1 discharging, 2 charging, 4 full / external power
+    uint8_t  chargeState;       // SC_CHARGE_*
     uint8_t  percent;           // 0..100
     uint16_t batteryMillivolts;
 } SCBattery;

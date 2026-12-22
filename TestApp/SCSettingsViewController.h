@@ -1,6 +1,5 @@
-// SCSettingsViewController — lets the player choose the tweak's settings (button mapping,
-// trackpads, the controller the game sees, gyro) and makes a copy of the tweak that carries
-// them, to save into a LiveContainer tweak folder.
+// SCSettingsViewController — the editor for the tweak's settings (Editor/) at full size, and
+// a copy of the tweak that carries them, to save into a LiveContainer tweak folder.
 
 #import <UIKit/UIKit.h>
 
@@ -15,7 +14,8 @@ NSURL *_Nullable SCBundledTweakTemplateURL(void);
 // URL, or nil with `error` set.
 NSURL *_Nullable SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSString *_Nullable *_Nullable error);
 
-@interface SCSettingsViewController : UITableViewController
+@interface SCSettingsViewController : UINavigationController
+- (instancetype)init;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -2,6 +2,7 @@
 """Checks the test app's status file against what a synthetic pattern must produce.
 
 usage: check_status.py <pattern> <path to sctest_status.json>
+       check_status.py overlay|editor|editor-game <path to the report of tests/editor_walk.m>
 
 The expectations are derived from the raw values the pattern sends (see SCSynthetic.m) and
 the default settings, not from the tweak's own output.
@@ -32,6 +33,17 @@ def near(value, expected, tolerance):
 
 def length(vector):
     return math.sqrt(sum(c * c for c in vector)) if vector else None
+
+
+def battery(s, percent, state):
+    names = {0: "in use", 1: "charging", 2: "full", -1: "unknown"}     # GCDeviceBatteryState
+    b = s.get("battery") or {}
+    check(near(b.get("level"), percent / 100, 0.001) and b.get("state") == state,
+          f"the game can show the battery: {percent}%, {names[state]} (got {b})")
+
+
+def pressed(s):
+    return sorted(k for k, v in s["buttons"].items() if v)
 
 
 def fake_present(s):
@@ -66,19 +78,30 @@ def expect_idle(s):
     motion_overridden(s)
     check(near(length(s["cm"]["gyroPull"]), 0, 0.01), f"gyro reads zero at rest ({s['cm']['gyroPull']})")
     check(s.get("hasGCMotion"), "the fake controller exposes GCMotion")
+    battery(s, 76, 0)
+
+
+def expect_battery_low(s):
+    fake_present(s)
+    battery(s, 12, 0)
+
+
+def expect_charging(s):
+    fake_present(s)
+    battery(s, 100, 1)
 
 
 def expect_buttons(s):
     fake_present(s)
-    b = s["buttons"]
-    pressed = sorted(k for k, v in b.items() if v)
-    check(pressed == ["a", "lb", "menu"], f"exactly A, LB and Menu are pressed (got {pressed})")
+    check(pressed(s) == ["a", "lb", "menu"], f"exactly A, LB and Menu are pressed (got {pressed(s)})")
     check(s["dpad"] == [0, 1], f"d-pad up (got {s['dpad']})")
     # Raw (16384, -16384): 0.7071 deflection, 8 % radial dead zone, rescaled.
     expected = 0.5 * ((0.70713 - 0.08) / 0.92) / 0.70713
     check(near(s["leftStick"][0], expected, 0.01) and near(s["leftStick"][1], -expected, 0.01),
           f"left stick right and down by {expected:.3f} (got {s['leftStick']})")
-    check(near(s["triggers"][0], 0.25, 0.01), f"left trigger a quarter pulled (got {s['triggers'][0]})")
+    # Pulled to 8192 of 32767. The trigger's range is 1000 to 32000 unless set otherwise.
+    expected = (8192 - 1000) / (32000 - 1000)
+    check(near(s["triggers"][0], expected, 0.005), f"left trigger pulled to {expected:.3f} (got {s['triggers'][0]:.3f})")
     check(s["triggers"][1] == 1, f"right trigger fully pulled (got {s['triggers'][1]})")
     check(near(s["rightStick"][0], 0, 0.001) and near(s["rightStick"][1], 0, 0.001), "right stick centred (no rotation)")
     check(s["profileHandlerCalls"] > 0, f"the profile valueChangedHandler fired ({s['profileHandlerCalls']} calls)")
@@ -143,8 +166,9 @@ def expect_stall(s):
 
 
 def expect_pads(s):
-    # Left pad: d-pad by position. Right pad: a floating right stick (radius 0.35 of the
-    # pad's half-width, dead zone a tenth of it, full tilt at eight tenths).
+    # Left pad: d-pad by position. Right pad (rightPad = rightSwipe, set by sim_test.sh): a
+    # floating right stick as in version 0.1.0 (radius 0.35 of the pad's half-width, dead zone
+    # a tenth of it, full tilt at eight tenths).
     fake_present(s)
     check(s["dpad"] == [1, 0], f"the left pad held right of centre presses d-pad right (got {s['dpad']})")
     rx, ry = s["rightStick"]
@@ -154,19 +178,39 @@ def expect_pads(s):
     check(near(s["leftStick"][0], 0, 0.001) and near(s["leftStick"][1], 0, 0.001), "the left stick is untouched")
 
 
+def expect_flick(s):
+    # The right pad as it is by default: sliding pushes the right stick, like a mouse. The
+    # thumb slides to the right most of the time and the stick runs on in between.
+    fake_present(s)
+    rx, ry = s["rightStick"]
+    check(rx > 0.1 and near(ry, 0, 0.02), f"sliding right on the right pad pushes the right stick right (got {rx:.3f} {ry:.3f})")
+    check(s["elementHandlerCalls"] > 50, f"and it keeps moving ({s['elementHandlerCalls']} handler calls)")
+    check(near(s["leftStick"][0], 0, 0.001) and s["dpad"] == [0, 0] and pressed(s) == [], "and nothing else happens")
+
+
+def expect_hold(s):
+    # mapB = b | long(time=600): x (set by sim_test.sh for this run), and B is held.
+    fake_present(s)
+    check(pressed(s) == ["x"], f"B held down is the long press only (got {pressed(s)})")
+
+
+def expect_menu(s):
+    # The floating menu is open over the game.
+    fake_present(s)
+    check(pressed(s) == [], f"the \"…\" button presses nothing in the game (got {pressed(s)})")
+
+
 def expect_back(s):
     # By default each back button is its own paddle element: R4, R5, L4, L5 = paddles 1-4.
     fake_present(s)
     check(s.get("paddles") == [True, True, True, True], f"all four back buttons show as the four paddles (got {s.get('paddles')})")
-    pressed = [k for k, v in s["buttons"].items() if v]
-    check(pressed == [], f"and press nothing else (got {pressed})")
+    check(pressed(s) == [], f"and press nothing else (got {pressed(s)})")
 
 
 def expect_backmap(s):
     # mapL4 = a, mapL5 = none, mapR4 = rb, mapR5 = up (set by sim_test.sh for this run).
     fake_present(s)
-    pressed = sorted(k for k, v in s["buttons"].items() if v)
-    check(pressed == ["a", "rb"], f"L4 presses A and R4 presses RB (got {pressed})")
+    check(pressed(s) == ["a", "rb"], f"L4 presses A and R4 presses RB (got {pressed(s)})")
     check(s["dpad"] == [0, 1], f"R5 presses d-pad up (got {s['dpad']})")
     check(s.get("paddles") == [False, False, False, False], f"and no paddle is pressed: they were remapped (got {s.get('paddles')})")
 
@@ -194,10 +238,26 @@ def expect_noimu(s):
     check(s["cm"]["gyroPull"] is None, "CoreMotion is left to the device while the controller's IMU is silent")
 
 
+# What tests/editor_walk.m and tests/overlay_walk.m found, looking from inside the app.
+def expect_walk(report):
+    for text in report.get("passed", []):
+        check(True, text)
+    for text in report["problems"]:
+        check(False, text)
+    check(report["finished"], "it came to the end" if report["finished"] else "it stopped before the end")
+    if report["pages"]:
+        check(sum(report["pages"].values()) > 200 and not report["problems"],
+              f"{sum(report['pages'].values())} pages of the editor looked at, {report['controls']} controls used")
+    else:
+        check(len(report.get("passed", [])) > 20, "the floating menu was used in every way")
+
+
 EXPECTATIONS = {
+    "overlay": expect_walk, "editor": expect_walk, "editor-game": expect_walk,
     "baseline": expect_baseline, "idle": expect_idle, "buttons": expect_buttons, "yaw": expect_yaw,
     "pitch": expect_pitch, "tap": expect_tap, "noimu": expect_noimu, "stall": expect_stall,
     "gyrostick-yaw": expect_gyrostick_yaw, "gyrostick-pitch": expect_gyrostick_pitch,
+    "flick": expect_flick, "hold": expect_hold, "menu": expect_menu, "battery-low": expect_battery_low, "charging": expect_charging,
     "pads": expect_pads, "back": expect_back, "backmap": expect_backmap, "made": expect_backmap, "rumble": expect_rumble,
 }
 
@@ -209,7 +269,7 @@ def main():
         with open(path) as handle:
             status = json.load(handle)
     except (OSError, ValueError) as error:
-        print(f"  FAIL  the test app wrote no status file ({error}); it probably did not start")
+        print(f"  FAIL  the test app wrote no file ({error}); it probably did not start, or crashed")
         return 1
     EXPECTATIONS[pattern](status)
     return 1 if failures else 0

@@ -1,5 +1,5 @@
-// Tests for SCCore: the real SCCore.m, SCProtocol.c and SCMath.c, with the log, the config
-// and the three neighbouring modules replaced by recorders. Reports are built with
+// Tests for SCCore: the real SCCore.m with the layout, the engine and the protocol, and with
+// the log, the config and the neighbouring modules replaced by recorders. Reports are built with
 // SCEncodeState from a controller simulated in its raw frame:
 //
 //   raw gyro  x = pitch (far edge rising +), y = roll, z = yaw (turning left +)
@@ -15,6 +15,7 @@
 #import "SCGameController.h"
 #import "SCLog.h"
 #import "SCMotion.h"
+#import "SCOverlay.h"
 
 #pragma mark - Recorders standing in for the other modules
 
@@ -23,7 +24,7 @@ static NSMutableDictionary<NSString *, NSString *> *gConfig;
 static NSMutableDictionary<NSString *, NSNumber *> *gLogEveryLast;
 static NSMutableArray<NSString *> *gEvents;         // order of calls into the other modules
 static SCMotionSample gLastPushed;
-static int gPushedSamples, gMaintenanceRequests, gFramesAvailable;
+static int gPushedSamples, gMaintenanceRequests, gFramesAvailable, gOverlayRequests;
 static double gNow;
 
 static void record(NSString *line) { [gLog addObject:line]; if (getenv("VERBOSE")) printf("    | %s\n", line.UTF8String); }
@@ -62,6 +63,16 @@ double SCConfigDouble(NSString *key, double defaultValue) { return gConfig[key] 
 NSInteger SCConfigInteger(NSString *key, NSInteger defaultValue) { return gConfig[key] ? gConfig[key].integerValue : defaultValue; }
 BOOL SCConfigBool(NSString *key, BOOL defaultValue) { return gConfig[key] ? gConfig[key].boolValue : defaultValue; }
 
+// One source of settings is enough here; config_tests covers how several are combined.
+void SCConfigReadGroup(BOOL (^NS_NOESCAPE owns)(NSString *), void (^NS_NOESCAPE visit)(NSString *, NSArray<NSString *> *, NSArray<NSString *> *)) {
+    NSMutableArray *keys = [NSMutableArray array], *values = [NSMutableArray array];
+    for (NSString *key in [gConfig.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if (owns(key)) { [keys addObject:key]; [values addObject:gConfig[key]]; }
+    }
+    if (keys.count) visit(@"the test", keys, values);
+}
+
+void SCOverlayRequested(void) { gOverlayRequests++; }
 void SCBLERequestMaintenance(void) { gMaintenanceRequests++; }
 void SCHapticsStopAll(void) {}
 static NSMutableArray<NSString *> *gPulses;
@@ -119,6 +130,7 @@ typedef struct {
     SCVec3 accelG;          // raw frame
     uint32_t buttons;
     int16_t lx, ly, rx, ry;             // sticks
+    double lt, rt;                      // triggers, 0..1
     double lpad[2], rpad[2];            // trackpad positions, -1..1 (touch bits in buttons)
     uint8_t seq;
 } Sim;
@@ -144,6 +156,7 @@ static void simStep(Sim *s, double stepSeconds) {
     state.seq = s->seq++;
     state.buttons = s->buttons;
     state.lx = s->lx; state.ly = s->ly; state.rx = s->rx; state.ry = s->ry;
+    state.trigL = (uint16_t)lround(s->lt * 32767); state.trigR = (uint16_t)lround(s->rt * 32767);
     state.lpadX = clamp16(s->lpad[0] * 32767); state.lpadY = clamp16(s->lpad[1] * 32767);
     state.rpadX = clamp16(s->rpad[0] * 32767); state.rpadY = clamp16(s->rpad[1] * 32767);
     if (s->imuOn) {
@@ -188,7 +201,7 @@ static void begin(const char *name, NSDictionary<NSString *, NSString *> *config
     gPulses = [NSMutableArray array];
     gLogEveryLast = [NSMutableDictionary dictionary];
     gConfig = [config mutableCopy] ?: [NSMutableDictionary dictionary];
-    gPushedSamples = gMaintenanceRequests = gFramesAvailable = 0;
+    gPushedSamples = gMaintenanceRequests = gFramesAvailable = gOverlayRequests = 0;
     memset(&gLastPushed, 0, sizeof(gLastPushed));
     gNow += 100.0;
     SCCoreInit();
@@ -654,6 +667,37 @@ static void testGyroStickOffByDefault(void) {
 
     begin("gyro-stick-unknown", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"banana" });
     check(logHas(@"using off"), @"an unknown gyroStick value means off, and says so");
+
+    // Every control the example names for gyroStickButton, and only while it is held.
+    NSString *example = [NSString stringWithContentsOfFile:@"SCTweak.conf.example" encoding:NSUTF8StringEncoding error:nil];
+    NSRange from = [example rangeOfString:@"# gyroStickButton = rpadTouch\n"], to = [example rangeOfString:@"# (an unknown name is reported in the log)"];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if (from.location != NSNotFound && to.location > NSMaxRange(from)) {
+        NSCharacterSet *between = [NSCharacterSet characterSetWithCharactersInString:@"# \n"];
+        for (NSString *name in [[example substringWithRange:NSMakeRange(NSMaxRange(from), to.location - NSMaxRange(from))] componentsSeparatedByCharactersInSet:between]) {
+            if (name.length) [names addObject:name];
+        }
+    }
+    check(names.count == 23, @"the example names 23 controls (%lu)", (unsigned long)names.count);
+    NSDictionary<NSString *, NSNumber *> *bits = @{ @"rpadTouch": @(SC_BTN_RPAD_TOUCH), @"lpadTouch": @(SC_BTN_LPAD_TOUCH), @"rpadClick": @(SC_BTN_RPAD_CLICK), @"lpadClick": @(SC_BTN_LPAD_CLICK),
+        @"rstickTouch": @(SC_BTN_RSTICK_TOUCH), @"lstickTouch": @(SC_BTN_LSTICK_TOUCH), @"rgrip": @(SC_BTN_RGRIP_TOUCH), @"lgrip": @(SC_BTN_LGRIP_TOUCH), @"lb": @(SC_BTN_LB), @"rb": @(SC_BTN_RB),
+        @"l4": @(SC_BTN_L4), @"l5": @(SC_BTN_L5), @"r4": @(SC_BTN_R4), @"r5": @(SC_BTN_R5), @"l3": @(SC_BTN_L3), @"r3": @(SC_BTN_R3), @"a": @(SC_BTN_A), @"b": @(SC_BTN_B), @"x": @(SC_BTN_X),
+        @"y": @(SC_BTN_Y), @"qam": @(SC_BTN_QAM), @"lt": @0, @"rt": @0 };
+    for (NSString *name in names) {
+        begin("gyro-stick-button", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"hold", @"gyroStickButton": name, @"rightPad": @"singleButton" });
+        check(!logHas(@"is not a known control"), @"%@ is known", name);
+        Sim held = simMake(SCReportStateA);
+        held.rateDps = SCVec3Make(0, 0, 100);
+        simRun(&held, 0.3, 250);
+        SCCoreTakeGamepadFrame(&frame, &followUp);
+        check(frame.rx == 0, @"without %@ the gyro moves nothing (%.3f)", name, frame.rx);
+        held.buttons = bits[name].unsignedIntValue;
+        if ([name isEqualToString:@"lt"]) held.lt = 1;
+        if ([name isEqualToString:@"rt"]) held.rt = 1;
+        simRun(&held, 0.3, 250);
+        SCCoreTakeGamepadFrame(&frame, &followUp);
+        check(frame.rx < -0.3, @"with %@ it moves the stick (%.3f)", name, frame.rx);
+    }
 }
 
 static SCGamepadFrame take(void) {
@@ -662,9 +706,39 @@ static SCGamepadFrame take(void) {
     return frame;
 }
 
-// The right trackpad, by default, is a floating right stick: centred where the thumb lands.
+// Time passing without a report, as the transport tells it: every 50 ms.
+static void quiet(double seconds) {
+    for (int i = 0; i < (int)llround(seconds / 0.05); i++) { gNow += 0.05; SCCoreNoteSilence(gNow); }
+}
+
+// The right trackpad, by default, moves the right stick like a mouse: while the thumb
+// slides, and on a flick for a little longer.
+static void testRightPadDefault(void) {
+    begin("right pad", @{});
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.5, 250);
+    SCGamepadFrame f = take();
+    check(f.rx == 0 && f.ry == 0, @"nothing on the right stick before a touch");
+    s.buttons = SC_BTN_RPAD_TOUCH;
+    s.rpad[0] = 0.4; s.rpad[1] = -0.3;
+    simRun(&s, 0.1, 250);
+    f = take();
+    check(f.rx == 0 && f.ry == 0, @"a thumb landing anywhere does not move the stick (got %.3f %.3f)", f.rx, f.ry);
+    for (int i = 0; i < 25; i++) { s.rpad[0] -= 0.008; simStep(&s, 0.004); }       // 2 half-widths per second
+    f = take();
+    check(f.rx < -0.2 && fabs(f.ry) < 0.1, @"sliding left pushes the right stick left (got %.3f %.3f)", f.rx, f.ry);
+    check(f.lx == 0 && f.ly == 0 && f.dpadX == 0, @"and nothing else");
+    simRun(&s, 0.3, 250);
+    f = take();
+    check(f.rx == 0 && f.ry == 0, @"a thumb at rest lets go of the stick, wherever it is (got %.3f %.3f)", f.rx, f.ry);
+    s.buttons |= SC_BTN_RPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    check(take().buttons == SC_BTN_R3, @"pressing the pad clicks the right stick (buttons 0x%x)", take().buttons);
+}
+
+// Version 0.1.0's floating stick, still to be had: centred where the thumb lands.
 static void testRightPadSwipe(void) {
-    begin("right pad swipe", @{});
+    begin("right pad swipe", @{ @"rightPad": @"rightSwipe", @"padSwipeRadius": @"0.35" });
     Sim s = simMake(SCReportStateA);
     simRun(&s, 0.2, 250);
     SCGamepadFrame f = take();
@@ -683,21 +757,12 @@ static void testRightPadSwipe(void) {
     check(near(f.rx, expected, 0.01) && near(f.ry, 0, 0.01), @"sliding right by 0.2 deflects the stick by %.3f (got %.3f %.3f)", expected, f.rx, f.ry);
     check(f.lx == 0 && f.ly == 0 && f.dpadX == 0, @"and nothing else");
 
-    s.rpad[0] = 1.0;                              // far right: full, and the centre follows
-    simRun(&s, 0.05, 250);
-    f = take();
-    check(near(f.rx, 1, 0.001), @"further than the radius is full deflection (got %.3f)", f.rx);
-    s.rpad[0] = 1.0 - 0.35 - 0.2;                 // back by the radius plus 0.2: already left of centre
-    simRun(&s, 0.05, 250);
-    f = take();
-    check(f.rx < -0.6, @"turning back answers at once, the centre having moved along (got %.3f)", f.rx);
-
     s.buttons = 0;
     simRun(&s, 0.05, 250);
     f = take();
     check(f.rx == 0 && f.ry == 0, @"lifting the thumb centres the stick (got %.3f %.3f)", f.rx, f.ry);
 
-    // The real stick still works, and the further of the two wins per axis.
+    // The real stick still works beside it.
     s.rx = 8000;
     simRun(&s, 0.05, 250);
     f = take();
@@ -712,7 +777,10 @@ static void testRightPadSwipe(void) {
     // Reports stop: the pad stick lets go, and the next touch after them is a new landing.
     s.rx = 0;
     simRun(&s, 0.05, 250);
-    SCCoreNoteSilence(gNow + 0.6);
+    quiet(0.3);
+    f = take();
+    check(f.ry > 0.9, @"a third of a second without a report changes nothing (got %.3f)", f.ry);
+    quiet(0.3);
     f = take();
     check(f.ry == 0, @"a stall lets go of the pad stick (got %.3f)", f.ry);
     gNow += 1.0;
@@ -751,43 +819,19 @@ static void testLeftPadDpad(void) {
     check(f.dpadY == 0, @"and released on the next take");
 }
 
-static void testPadModes(void) {
-    begin("pad modes", @{ @"leftPad": @"leftStick", @"rightPad": @"off" });
-    Sim s = simMake(SCReportStateA);
-    s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
-    s.lpad[0] = 0.5; s.lpad[1] = -0.7; s.rpad[0] = 0.9; s.rpad[1] = 0.9;
-    simRun(&s, 0.1, 250);
-    SCGamepadFrame f = take();
-    check(near(f.lx, 0.5, 0.001) && near(f.ly, -0.7, 0.001), @"leftStick: the pad position is the stick position (got %.3f %.3f)", f.lx, f.ly);
-    check(f.rx == 0 && f.ry == 0 && f.dpadX == 0, @"off: the right pad does nothing");
-
-    begin("pad modes 2", @{ @"leftPad": @"rightSwipe", @"rightPad": @"leftSwipe" });
-    s = simMake(SCReportStateA);
-    s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
-    s.lpad[1] = 0.02; s.rpad[0] = 0.02;
-    simRun(&s, 0.05, 250);
-    s.lpad[0] = -0.3; s.rpad[1] = 0.3;
-    simRun(&s, 0.05, 250);
-    f = take();
-    check(f.rx < -0.9 && f.ly > 0.9 && f.lx == 0 && f.ry == 0, @"either pad can drive either stick (got L %.2f %.2f R %.2f %.2f)", f.lx, f.ly, f.rx, f.ry);
-
-    begin("pad modes bad", @{ @"leftPad": @"mouse", @"padSwipeRadius": @"9" });
-    check(logHas(@"leftPad = 'mouse' unknown") && logHas(@"padSwipeRadius = 9"), @"unknown values fall back, and say so");
-}
-
 static void testExtraButtons(void) {
     begin("extra buttons default", @{});
     Sim s = simMake(SCReportStateA);
-    s.buttons = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5 | SC_BTN_LPAD_CLICK | SC_BTN_RPAD_CLICK;
+    s.buttons = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5 | SC_BTN_LGRIP_TOUCH | SC_BTN_RGRIP_TOUCH;
     simRun(&s, 0.05, 250);
     SCGamepadFrame f = take();
-    uint32_t back = SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5;
-    check((f.buttons & back) == back, @"by default the four back buttons are their own paddle elements");
-    check(!(f.buttons & (SC_BTN_LPAD_CLICK | SC_BTN_RPAD_CLICK)), @"and the pad clicks press nothing");
-    check(logHas(@"L4 -> paddle") && logHas(@"left pad click -> none"), @"the log says what each extra control does");
+    check(f.buttons == (SC_BTN_L4 | SC_BTN_L5 | SC_BTN_R4 | SC_BTN_R5),
+          @"by default the four back buttons are their own paddle elements, and holding the grips presses nothing (0x%x)", f.buttons);
+    check(logHas(@"(nothing changed)"), @"the log says that the layout is the default one");
 
     begin("extra buttons mapped", @{ @"mapL4": @"a", @"mapL5": @"none", @"mapR4": @"LB + RB", @"mapR5": @"up",
                                      @"mapLPadClick": @"l3", @"mapRPadClick": @"rt" });
+    check(logHas(@"mapL4 = a") && logHas(@"mapR4 = lb+rb") && logHas(@"mapL5 = none"), @"the log lists what was chosen");
     s = simMake(SCReportStateA);
     s.buttons = SC_BTN_L4;
     simRun(&s, 0.05, 250);
@@ -812,27 +856,192 @@ static void testExtraButtons(void) {
     f = take();
     check(f.buttons == SC_BTN_A, @"a one-report press of L4 shows A once (0x%x)", f.buttons);
 
-    begin("extra buttons bad", @{ @"mapL4": @"jump", @"mapLPadClick": @"paddle" });
+    begin("extra buttons bad", @{ @"mapL4": @"jump", @"leftPad": @"mouse", @"stickDeadZone": @"3" });
     s = simMake(SCReportStateA);
-    s.buttons = SC_BTN_L4 | SC_BTN_LPAD_CLICK;
+    s.buttons = SC_BTN_L4;
     simRun(&s, 0.05, 250);
     f = take();
-    check(logHas(@"mapL4 = 'jump' is not understood") && (f.buttons & SC_BTN_L4), @"an unknown target falls back to the default, and says so");
-    check(logHas(@"mapLPadClick = 'paddle' is not understood") && !(f.buttons & SC_BTN_LPAD_CLICK), @"a pad click has no paddle of its own");
+    check(logHas(@"mapL4 = 'jump' (the test) is not understood") && f.buttons == SC_BTN_L4, @"an unknown target leaves the default, and the log says so");
+    check(logHas(@"leftPad = 'mouse' (the test) is not understood"), @"as does an unknown behavior");
+    check(logHas(@"stickDeadZone = 3 is outside 0..0.9; using 0.08"), @"and a number out of its range");
+    NSUInteger lines = gLog.count;
+    SCCoreReloadSettings();
+    check(gLog.count == lines, @"reading the settings again does not repeat the complaints");
+
+    // As far as the example says, and not further.
+    NSDictionary<NSString *, NSArray<NSString *> *> *limits = @{ @"stickDeadZone": @[@"0", @"0.9", @"-0.01", @"0.91"], @"padHapticStrength": @[@"0.1", @"3", @"0.09", @"3.1"],
+                                                                 @"padTickDistance": @[@"0.02", @"1", @"0.01", @"1.1"], @"gyroStickFullScale": @[@"1", @"10000", @"0", @"10001"] };
+    for (NSString *key in limits) {
+        for (NSUInteger i = 0; i < 4; i++) {
+            begin("limits", @{ key: limits[key][i] });
+            check(logHas([key stringByAppendingString:@" = "]) == (i >= 2) && logHas(@"is outside") == (i >= 2), @"%@ = %@ is %@ (%@)", key, limits[key][i], i < 2 ? @"taken" : @"refused", gLog);
+        }
+    }
+
+    begin("names in Chinese", @{ @"mapL4": @"press(name=换弹): a", @"mapR4": @"跳" });
+    check(logHas(@"differ from the defaults: mapL4 = press(name=换弹): a"), @"the name of a command is in the log as it was given");
+    check(logHas(@"mapR4 = '跳' (the test) is not understood and was left out: \"跳\" is not a button"), @"and so is what was not understood");
+}
+
+// Commands that depend on time go on although nothing is reported, and what repeats is
+// marked as such.
+static void testCommandsOverTime(void) {
+    begin("long press in silence", @{ @"mapB": @"press(interruptable): b | long(time=300): x" });
+    Sim s = simMake(SCReportStateA);
+    s.imuOn = NO;                       // a controller that only reports changes
+    simRun(&s, 0.1, 125);
+    s.buttons = SC_BTN_B;
+    simStep(&s, 0.008);
+    check(take().buttons == 0, @"nothing yet: it may become a long press");
+    int before = gFramesAvailable;
+    quiet(0.25);
+    check(take().buttons == 0 && gFramesAvailable == before, @"after a quarter of a second neither, and nobody is bothered about it");
+    quiet(0.1);
+    check(take().buttons == SC_BTN_X, @"X is pressed once the time is up, without a report (0x%x)", take().buttons);
+    check(gFramesAvailable > before, @"and the game's controller is told");
+    quiet(1.0);
+    check(take().buttons == SC_BTN_X, @"and stays pressed however long the silence lasts");
+    s.buttons = 0;
+    simStep(&s, 0.008);
+    take();
+    check(take().buttons == 0, @"until the button is let go");
+
+    begin("repeating", @{ @"mapB": @"press(repeat, interval=80): b" });
+    s = simMake(SCReportStateA);
+    simRun(&s, 0.1, 250);
+    s.buttons = SC_BTN_B;
+    int on = 0, off = 0, marked = 0;
+    for (int i = 0; i < 200; i++) {
+        simStep(&s, 0.004);
+        SCGamepadFrame f = take();
+        if (f.buttons & SC_BTN_B) on++; else off++;
+        if (f.repeated & SC_BTN_B) marked++;
+    }
+    check(abs(on - off) < 15 && marked == 200, @"half of the time pressed, half not, and marked all along (%d on, %d off, %d marked)", on, off, marked);
+    // Taken rarely: the pause is not covered by a press before it.
+    int pauses = 0;
+    for (int i = 0; i < 40; i++) { simRun(&s, 0.028, 250); if (!(take().buttons & SC_BTN_B)) pauses++; }
+    check(pauses >= 15 && pauses <= 25, @"a game that looks rarely sees the pauses as well (%d of 40)", pauses);
+}
+
+// Settings changed while the controller is in use.
+static void testReload(void) {
+    begin("reload", @{ @"mapL4": @"a" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.2, 250);
+    s.buttons = SC_BTN_L4 | SC_BTN_X;
+    simRun(&s, 0.05, 250);
+    check(take().buttons == (SC_BTN_A | SC_BTN_X), @"L4 presses A at first");
+    gConfig[@"mapL4"] = @"b";
+    gConfig[@"mapR4"] = @"y";
+    SCCoreReloadSettings();
+    simRun(&s, 0.05, 250);
+    take();
+    check(take().buttons == SC_BTN_X, @"with a new command A is let go, B waits for the next press, X does not notice (0x%x)", take().buttons);
+    s.buttons = SC_BTN_X;
+    simRun(&s, 0.05, 250);
+    s.buttons = SC_BTN_L4 | SC_BTN_R4;
+    simRun(&s, 0.05, 250);
+    take();
+    check(take().buttons == (SC_BTN_B | SC_BTN_Y), @"then L4 presses B and R4 presses Y (0x%x)", take().buttons);
+    SCLayout *layout = malloc(sizeof(SCLayout));
+    SCCoreCopyLayout(layout);
+    SCCommandList list;
+    SCLayoutGetCommands(layout, SCInputL4, &list);
+    check(list.count == 1 && list.commands[0].targets[0] == SCTargetB, @"the layout in effect can be read");
+    free(layout);
+
+    // The same for what is not part of the layout.
+    s.buttons = 0; s.lx = 6000;
+    simRun(&s, 0.05, 250);
+    check(take().lx > 0.05, @"a small deflection is seen (%.3f)", take().lx);
+    gConfig[@"stickDeadZone"] = @"0.3";
+    gConfig[@"padHaptics"] = @"0";
+    SCCoreReloadSettings();
+    simRun(&s, 0.05, 250);
+    check(take().lx == 0, @"and is within the dead zone once that is wider (%.3f)", take().lx);
+    s.buttons = SC_BTN_RPAD_TOUCH | SC_BTN_RPAD_CLICK;
+    simRun(&s, 0.05, 250);
+    check(gPulses.count == 0, @"haptic pulses can be switched off (%@)", gPulses);
+    gConfig[@"gyroStick"] = @"always";
+    SCCoreReloadSettings();
+    s.buttons = 0; s.lx = 0; s.rateDps = SCVec3Make(0, 0, 100);
+    simRun(&s, 0.3, 250);
+    check(take().rx < -0.3, @"and the gyro can be put on the stick (%.3f)", take().rx);
+    [gLog removeAllObjects];
+    SCCoreLogSettings();
+    check(logHas(@"mapR4 = y") && logHas(@"stick dead zone 0.30") && logHas(@"gyro to right stick on"), @"the log lists what is in effect when asked (%@)", gLog);
+}
+
+static void testOverlayButton(void) {
+    begin("floating menu", @{});
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.1, 250);
+    s.buttons = SC_BTN_QAM;
+    simRun(&s, 0.3, 250);
+    check(gOverlayRequests == 1 && take().buttons == 0, @"the \"...\" button asks for the menu once, and the game sees nothing (%d, 0x%x)", gOverlayRequests, take().buttons);
+    s.buttons = 0;
+    simRun(&s, 0.1, 250);
+    SCCoreSetLinkReady(NO);
+    SCCoreSetLinkReady(YES);
+    simRun(&s, 0.1, 250);
+    check(gOverlayRequests == 1, @"a new link is no request");
+    s.buttons = SC_BTN_QAM;
+    simRun(&s, 0.1, 250);
+    check(gOverlayRequests == 2, @"but the next press is");
+
+    begin("Quick Access element", @{ @"qamButton": @"home" });
+    s = simMake(SCReportStateA);
+    s.buttons = SC_BTN_QAM;
+    simRun(&s, 0.1, 250);
+    check(gOverlayRequests == 0 && take().buttons == SC_BTN_QAM, @"with qamButton the button is the game's, as in version 0.1.0 (0x%x)", take().buttons);
+}
+
+static void battery(uint8_t state, uint8_t percent, uint16_t millivolts) {
+    uint8_t bytes[SC_BATTERY_LEN] = { state, percent, (uint8_t)millivolts, (uint8_t)(millivolts >> 8) };
+    SCCoreHandleNotification(SCReportBattery, bytes, sizeof(bytes), gNow);
+}
+
+static void testBattery(void) {
+    begin("battery", @{});
+    SCCoreBattery b;
+    check(!SCCoreCopyBattery(&b), @"nothing is known before the controller has said anything");
+    battery(1, 82, 3950);
+    check(SCCoreCopyBattery(&b) && b.percent == 82 && b.state == SCCoreBatteryDischarging && b.hostTime == gNow, @"82 %%, in use");
+    check(logHas(@"battery 82%, in use"), @"and in the log");
+    battery(2, 83, 4100);
+    check(SCCoreCopyBattery(&b) && b.state == SCCoreBatteryCharging, @"charging");
+    battery(4, 100, 4200);
+    check(SCCoreCopyBattery(&b) && b.state == SCCoreBatteryFull && b.percent == 100, @"full");
+    battery(3, 60, 4000);
+    check(SCCoreCopyBattery(&b) && b.state == SCCoreBatteryUnknown && b.percent == 60, @"any other state is unknown, not a guess");
+    battery(1, 250, 4000);
+    check(SCCoreCopyBattery(&b) && b.percent == 100, @"a percentage beyond 100 is 100");
+    check(gFramesAvailable == 0, @"none of that is a frame");
+    battery(1, 82, 3950);
+    NSUInteger lines = gLog.count;
+    battery(1, 81, 3940); battery(1, 80, 3930);
+    check(gLog.count == lines, @"the log is not filled with every percent");
+    uint8_t shortReport[5] = { 1, 50 };
+    SCCoreHandleNotification(SCReportBattery, shortReport, sizeof(shortReport), gNow);
+    check(SCCoreCopyBattery(&b) && b.percent == 80, @"a report of another length is not read");
+    SCCoreSetLinkReady(NO);
+    check(!SCCoreCopyBattery(&b), @"and nothing is known once the link is gone");
 }
 
 // The trackpads' own haptics, which the firmware only gives in lizard mode.
 static void testPadHaptics(void) {
     begin("pad haptics", @{});
     Sim s = simMake(SCReportStateA);
-    simRun(&s, 0.1, 250);
-    // Right pad (a swipe stick by default): ticks while sliding, a click when pressed.
+    simRun(&s, 0.5, 250);
+    // Right pad: ticks while sliding, a click when pressed.
     s.buttons = SC_BTN_RPAD_TOUCH; s.rpad[0] = -0.5; s.rpad[1] = 0.1;
     simRun(&s, 0.02, 250);
     check(gPulses.count == 0, @"a landing thumb is not ticked (%@)", gPulses);
     for (int i = 0; i < 50; i++) { s.rpad[0] += 0.02; simStep(&s, 0.004); }   // 1.0 of travel
     NSUInteger ticks = [gPulses filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF == 'R 150'"]].count;
     check(ticks >= 9 && ticks <= 11, @"sliding 1.0 across the right pad gives about ten ticks of 150 us (%lu: %@)", (unsigned long)ticks, gPulses);
+    simRun(&s, 0.1, 250);
     [gPulses removeAllObjects];
     s.buttons |= SC_BTN_RPAD_CLICK;
     simRun(&s, 0.05, 250);
@@ -862,6 +1071,13 @@ static void testPadHaptics(void) {
     s.buttons = SC_BTN_LPAD_TOUCH | SC_BTN_LPAD_CLICK;
     simRun(&s, 0.05, 250);
     check([gPulses containsObject:@"L 900"], @"padHapticStrength = 2 doubles the pulse (%@)", gPulses);
+
+    begin("button haptics", @{ @"mapA": @"press(haptics=high): a", @"mapDpadLeft": @"press(haptics=low): left" });
+    s = simMake(SCReportStateA);
+    simRun(&s, 0.05, 250);
+    s.buttons = SC_BTN_A;
+    simRun(&s, 0.05, 250);
+    check([gPulses isEqualToArray:@[@"R 600"]], @"a button can have a pulse too, on its half of the controller (%@)", gPulses);
 }
 
 // An accelerometer whose scale is off: nothing reads 1 G.
@@ -950,10 +1166,14 @@ int main(void) {
         testLayoutChange();
         testWorldSteer();
         testGyroStickOffByDefault();
+        testRightPadDefault();
         testRightPadSwipe();
         testLeftPadDpad();
-        testPadModes();
         testExtraButtons();
+        testCommandsOverTime();
+        testReload();
+        testOverlayButton();
+        testBattery();
         testPadHaptics();
         testAccelScaleHint();
         testBiasLogging();

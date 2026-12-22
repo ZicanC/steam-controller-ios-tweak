@@ -59,7 +59,8 @@ static const NSTimeInterval kRumbleAckTimeout      = 1.0;    // give up waiting 
 static const NSTimeInterval kShortLivedLink        = 2.0;    // a link shorter than this is not re-armed at once
 static const NSTimeInterval kReportStallWarning    = 3.0;    // READY but no reports for this long
 static const NSTimeInterval kWriteResultTimeout    = 32.0;   // ATT closes a request after 30 s; no result comes later
-static const NSTimeInterval kSilenceTickInterval   = 0.2;    // SCCoreNoteSilence period while READY
+static const NSTimeInterval kSilenceTickInterval   = 0.05;   // SCCoreNoteSilence period while READY
+static const NSTimeInterval kBatteryPatience       = 3.0;    // READY this long without a battery report: read it
 static const NSTimeInterval kWriteBeforeReadyDefault = 3.0;  // config writeBeforeReady
 static const NSTimeInterval kWriteBeforeReadyMin   = 1.0;    // shorter would beat the first report of a healthy link
 static const NSTimeInterval kWriteBeforeReadyMax   = 3600.0; // longer is "never" in practice; also keeps the timer arithmetic in range
@@ -467,6 +468,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
 
     // Notification statistics.
     uint64_t _valuesA, _valuesB, _valuesBattery;    // values seen per characteristic on this link
+    BOOL _batteryAskedFor;                  // its characteristic was read, or cannot be
     NSCountedSet<NSString *> *_otherNotifyCounts;
     uint64_t _reportCount, _wrongLengthCount, _inactiveInputDrops, _strayValues;
     double _lastReportAt;
@@ -804,6 +806,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     _rumbleInFlight = _rumbleResendOwed = _rumbleOnDevice = NO;
 
     _valuesA = _valuesB = _valuesBattery = 0;
+    _batteryAskedFor = NO;
     [_otherNotifyCounts removeAllObjects];
     _lastReportAt = 0.0;
     _windowStart = 0.0;
@@ -1974,8 +1977,9 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     _coreReady = YES;
     SCCoreSetLinkReady(YES);
     // Reports that stop without a disconnect must not leave the last rotation acting on
-    // the game. SCCore can only notice if it is told the time while nothing arrives, and
-    // it wants that from this queue, the one that delivers the reports and link changes.
+    // the game, and a long press becomes due without a report. SCCore can only notice if it
+    // is told the time while nothing arrives, and it wants that from this queue, the one
+    // that delivers the reports and link changes.
     _silenceTimer = [self timerAfter:kSilenceTickInterval repeating:kSilenceTickInterval handler:^{
         [self silenceTick];
     }];
@@ -2011,7 +2015,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
     [self applyRumble];
 }
 
-// Five times a second while READY (see SCCoreNoteSilence). Cancelled in
+// Twenty times a second while READY (see SCCoreNoteSilence). Cancelled in
 // resetLinkWithReason before SCCore is told that the link is gone.
 - (void)silenceTick
 {
@@ -2278,6 +2282,7 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
         return;
     }
     double now = SCUptime();
+    [self askForBatteryAt:now];
     if (_feature) {
         [self writeMaintenanceBecause:@"keep-alive"];
         if (_maintenanceConfirmedThisLink && now - _readyAt > 2.0 && !SCCoreImuIsLive()) {
@@ -2297,6 +2302,23 @@ typedef NS_ENUM(NSInteger, SCFeatureLengthMode) {
         _lastWriteSummaryAt = now;
     }
     [self publishStatus];
+}
+
+// The controller reports its battery by notification, but when - at once, on a change, once
+// a minute - is not documented. If none has come a while after the link was ready, the value
+// is read once instead.
+- (void)askForBatteryAt:(double)now
+{
+    if (_batteryAskedFor || !_battery || _valuesBattery > 0 || now - _readyAt < kBatteryPatience) {
+        return;
+    }
+    _batteryAskedFor = YES;
+    if (_battery.properties & CBCharacteristicPropertyRead) {
+        SCLog(@"BLE: no battery report in the first %.0f s; reading the characteristic", now - _readyAt);
+        [_peripheral readValueForCharacteristic:_battery];
+    } else {
+        SCLog(@"BLE: no battery report in the first %.0f s, and the characteristic cannot be read; waiting for one", now - _readyAt);
+    }
 }
 
 // SCCore asks for this when reports keep coming but the IMU timestamp stands still. At

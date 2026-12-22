@@ -126,7 +126,7 @@ static GCRotationRate gLastRotationRateWritten;
 // What the game actually called (`frameworkCalls`: the same entry points reached from inside
 // the GameController framework, which says nothing about the game). Diagnostics only.
 static struct {
-    _Atomic(uint64_t) controllers, current, capture, input, motionFlags, frameworkCalls;
+    _Atomic(uint64_t) controllers, current, capture, input, battery, motionFlags, frameworkCalls;
     _Atomic(uint64_t) connectObservers, currentObservers, lateDelivered, lateSkipped;
     _Atomic(uint64_t) frames, pushes, followUps, motionPushes, foreignMotionWrites;
     _Atomic(uint64_t) publishes, unpublishes, linkLossReleases;
@@ -415,6 +415,44 @@ static id hookHaptics(id self, SEL _cmd) {
         if (haptics) return haptics;
     }
     return gOrigHaptics ? gOrigHaptics(self, _cmd) : nil;
+}
+
+// The real controller's battery, as SCCore heard it last. GCDeviceBattery cannot be made by
+// an app, but its two properties are all there is to it, so a subclass answers them.
+@interface SCDeviceBattery : GCDeviceBattery
+@end
+
+@implementation SCDeviceBattery
+- (float)batteryLevel {
+    SCCoreBattery battery;
+    return SCCoreCopyBattery(&battery) ? (float)battery.percent / 100.0f : 0.0f;
+}
+- (GCDeviceBatteryState)batteryState {
+    SCCoreBattery battery;
+    if (!SCCoreCopyBattery(&battery)) return GCDeviceBatteryStateUnknown;
+    switch (battery.state) {
+        case SCCoreBatteryDischarging: return GCDeviceBatteryStateDischarging;
+        case SCCoreBatteryCharging:    return GCDeviceBatteryStateCharging;
+        case SCCoreBatteryFull:        return GCDeviceBatteryStateFull;
+        case SCCoreBatteryUnknown:     break;
+    }
+    return GCDeviceBatteryStateUnknown;
+}
+// The controller's `battery` is declared as a copy, so a game may well make one.
+- (id)copyWithZone:(NSZone *)zone { return self; }
+@end
+
+static GCDeviceBattery *gBattery;   // written once, before its hook is installed
+
+// Always the same object, also while nothing is known: a game asks for it once, when the
+// controller connects, and reads its level later.
+static id (*gOrigBattery)(id, SEL);
+static id hookBattery(id self, SEL _cmd) {
+    void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    SCGCOwnership ownership = ownershipOf(self);
+    if (ownership == SCGCNotOurs) return gOrigBattery ? gOrigBattery(self, _cmd) : nil;
+    if (ownership == SCGCOurs) countGameCall(&gCount.battery, caller, @"-[GCController battery] on the fake", nil);
+    return gBattery;
 }
 
 static NSString *hookVendorName(id self, SEL _cmd) {
@@ -790,6 +828,9 @@ void SCGCInstallHooks(void) {
     installHook(controller, NO, "capture", (IMP)hookCapture, &gOrigCapture, "@", report);
     installHook(controller, NO, "input", (IMP)hookInput, &gOrigInput, "@", report);
     installHook(controller, NO, "haptics", (IMP)hookHaptics, &gOrigHaptics, "@", report);
+    // The public initialiser is marked unavailable; NSObject's is all it needs here.
+    gBattery = ((id (*)(id, SEL))objc_msgSend)([SCDeviceBattery alloc], @selector(init));
+    installHook(controller, NO, "battery", (IMP)hookBattery, &gOrigBattery, "@", report);
     installHook(motion, NO, "hasRotationRate", (IMP)hookHasRotationRate, &gOrigHasRotationRate, "Bc", report);
     installHook(motion, NO, "hasAttitude", (IMP)hookHasAttitude, &gOrigHasAttitude, "Bc", report);
     installHook(motion, NO, "hasGravityAndUserAcceleration", (IMP)hookHasGravityAndUserAcceleration, &gOrigHasGravityAndUserAcceleration, "Bc", report);
@@ -849,8 +890,9 @@ static void writeGamepadLocked(const SCGamepadFrame *frame) {
 // latched because it began and ended between two pushes. So a button that went down on the
 // fake stays down for at least gMinimumPress. `*buttons` is what the frame asks for and
 // becomes what is shown; the result is how long the earliest such hold still has to last,
-// 0 if nothing is being held.
-static double holdShortPressesLocked(uint32_t *buttons, double now) {
+// 0 if nothing is being held. Buttons in `repeated` are left alone: their pauses are meant,
+// and holding the presses would fill them.
+static double holdShortPressesLocked(uint32_t *buttons, uint32_t repeated, double now) {
     uint32_t wanted = *buttons, shown = wanted;
     double remaining = 0.0;
     for (uint32_t changed = wanted ^ gShownButtons; changed; changed &= changed - 1) {
@@ -861,7 +903,7 @@ static double holdShortPressesLocked(uint32_t *buttons, double now) {
             continue;
         }
         double left = gPressedAt[bit] + gMinimumPress - now;
-        if (left <= 0.0) continue;
+        if (left <= 0.0 || (repeated & mask)) continue;
         shown |= mask;
         if (remaining == 0.0 || left < remaining) remaining = left;
     }
@@ -960,7 +1002,7 @@ static void pushFrame(void) {
         SCGamepadFrame frame;
         if (SCCoreTakeGamepadFrame(&frame, &followUp)) {
             uint32_t shownBefore = gShownButtons;
-            holdRemaining = holdShortPressesLocked(&frame.buttons, SCUptime());
+            holdRemaining = holdShortPressesLocked(&frame.buttons, frame.repeated, SCUptime());
             writeGamepadLocked(&frame);
             menuPressed = (frame.buttons & gPauseMask) && !(shownBefore & gPauseMask);
             atomic_fetch_add(&gCount.pushes, 1);
@@ -1587,6 +1629,12 @@ static void selfTestHooks(GCController *target) {
                       motion.hasRotationRate, motion.hasAttitude, motion.hasGravityAndUserAcceleration, deprecatedFlag);
     }
 
+    GCDeviceBattery *battery = target.battery;
+    selfTestCheck([battery isKindOfClass:[GCDeviceBattery class]] && battery.batteryLevel >= 0.0f && battery.batteryLevel <= 1.0f &&
+                  [[battery copy] isKindOfClass:[GCDeviceBattery class]], @"G15 battery hook",
+                  @"%@ level=%.2f state=%ld (-1 unknown, 0 in use, 1 charging, 2 full)", battery ? NSStringFromClass([battery class]) : @"nil",
+                  battery.batteryLevel, (long)battery.batteryState);
+
     GCController *capture = [target capture];
     selfTestCheck(capture && capture != target && capture.extendedGamepad.buttonA.value == 1.0f, @"F6 capture carries the element state",
                   @"capture=%@ Button A=%.2f", capture ? @"made" : @"nil", capture.extendedGamepad.buttonA.value);
@@ -1643,7 +1691,7 @@ static void runSelfTest(void) {
     selfTestCheck(targetPad.buttonA.value == 1.0f && targetPad.buttonA.isPressed, @"F2 button setValue:",
                   @"value=%.2f pressed=%d", targetPad.buttonA.value, targetPad.buttonA.isPressed);
     [targetPad.leftTrigger setValue:0.02f];
-    selfTestInfo(@"trigger threshold", @"a trigger at 0.02 reads pressed=%d (triggers below the configured floor are snapped to 0 before they get here)",
+    selfTestInfo(@"trigger threshold", @"a trigger at 0.02 reads pressed=%d (a trigger's range, which cuts off what lies below it, has been applied before values get here)",
                  targetPad.leftTrigger.isPressed);
     GCControllerDirectionPad *stick = targetPad.leftThumbstick;
     [stick setValueForXAxis:0.5f yAxis:-0.25f];
@@ -1889,13 +1937,13 @@ NSString *SCGCStatusLine(void) {
          selfTestState == 1 ? @"..." : @""];
     return [NSString stringWithFormat:
             @"gc %@ pub=%d cur=%d link=%d native=%@ enum=%d frames=%llu push=%llu follow=%llu motion=%llu foreign=%llu pubs=%llu/%llu lossReleases=%llu "
-            @"calls[controllers=%llu current=%llu capture=%llu input=%llu motionFlags=%llu framework=%llu] "
+            @"calls[controllers=%llu current=%llu capture=%llu input=%llu battery=%llu motionFlags=%llu framework=%llu] "
             @"observers[connect=%llu current=%llu late=%llu skipped=%llu] selftest=%@",
             gIdentityName, atomic_load(&gPublished), atomic_load(&gFakeIsCurrent), atomic_load(&gLinkReady),
             nativeNames[atomic_load(&gNativeState) & 3], atomic_load(&gEnumeratedSincePublish),
             SC_GC_COUNT(frames), SC_GC_COUNT(pushes), SC_GC_COUNT(followUps), SC_GC_COUNT(motionPushes), SC_GC_COUNT(foreignMotionWrites),
             SC_GC_COUNT(publishes), SC_GC_COUNT(unpublishes), SC_GC_COUNT(linkLossReleases),
-            SC_GC_COUNT(controllers), SC_GC_COUNT(current), SC_GC_COUNT(capture), SC_GC_COUNT(input), SC_GC_COUNT(motionFlags),
+            SC_GC_COUNT(controllers), SC_GC_COUNT(current), SC_GC_COUNT(capture), SC_GC_COUNT(input), SC_GC_COUNT(battery), SC_GC_COUNT(motionFlags),
             SC_GC_COUNT(frameworkCalls),
             SC_GC_COUNT(connectObservers), SC_GC_COUNT(currentObservers), SC_GC_COUNT(lateDelivered), SC_GC_COUNT(lateSkipped), selfTest];
 #undef SC_GC_COUNT

@@ -15,6 +15,6 @@
 #define SC_EMBEDDED_SETTINGS_H
 
 #define SC_EMBEDDED_MAGIC    "SCTWEAK-EMBEDDED-SETTINGS-1\n"
-#define SC_EMBEDDED_CAPACITY 8192     // the whole block: magic, text and the closing zero byte
+#define SC_EMBEDDED_CAPACITY 65536    // the whole block: magic, text and the closing zero byte
 
 #endif

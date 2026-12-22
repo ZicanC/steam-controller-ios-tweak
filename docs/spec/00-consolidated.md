@@ -370,7 +370,9 @@ TRI:178-179). Only SDL's *identifier names* are swapped (`TRITON_LBUTTON_VIEW = 
 `[0]` charge state (1 discharging, 2 charging, 4 charging done / on external power; 0 reset,
 3 source-validate), `[1]` percent 0..100 (pinned to 100 on the charger, Android `BatteryStatus.kt:19-23`),
 then u16 LE: `[2]` battery mV, `[4]` system mV, `[6]` input mV, `[8]` battery mA, `[10]` input mA,
-`[12]` temperature in thousandths of a degree C. Only consumer: optional `GCDeviceBattery`.
+`[12]` temperature in thousandths of a degree C. Consumers: `GCDeviceBattery` (G7) and the
+floating menu. When the controller sends it is UNKNOWN; without one 3 s after the link is ready
+the characteristic is read once, if it can be.
 
 ---
 
@@ -621,11 +623,11 @@ SRC MFI:1703-1710 Paddle 1/2 = right 1/2, Paddle 3/4 = left 1/2). Do **not** mir
 | G4 | `-[GCController capture]` | for `gFake`: call `orig`, add the result to a weak `NSHashTable` so G3 answers for it too | Unreal polls captures ([MEM] in 08); F6 |
 | G5 | `-[GCMotion hasRotationRate]`, `-hasAttitude`, `-hasGravityAndUserAcceleration`, `-hasAttitudeAndRotationRate` | YES for `gFake.motion` and motions of our captures, else `orig` | SDL gyro gate (SRC MFI:902); F7 |
 | G6 | `-[NSNotificationCenter addObserverForName:object:queue:usingBlock:]`, `-addObserver:selector:name:object:` | record observers of `GCControllerDidConnectNotification` / `DidBecomeCurrent` for the late-observer rule (7.5) | Unreal (notification-only, [MEM]) |
-| G7 | `-[GCController battery]` (optional) | `GCDeviceBattery` subclass overriding `batteryLevel`, `batteryState`, `copyWithZone:` (verified in 07 `exp_g`) | SDL power info |
+| G7 | `-[GCController battery]` | `GCDeviceBattery` subclass overriding `batteryLevel`, `batteryState`, `copyWithZone:` (verified in 07 `exp_g`) | SDL power info |
 | G8 | `controllerPausedHandler` (no hook; optional, default OFF) | on Start down-edge call the stored block on `gFake.handlerQueue` | old Unity trampoline only |
 
-Not provided: `controller.input` (F8, log when a game reads it), haptics, light, UIKit focus/press
-events, `GCVirtualController` (plan B only).
+Not provided: `controller.input` (F8, log when a game reads it), light, UIKit focus/press
+events, `GCVirtualController` (plan B only). (`-haptics` was added later: `SCHaptics.h`.)
 
 Identity (C10, DECISION): config `identity`, default **`xbox`**:
 
