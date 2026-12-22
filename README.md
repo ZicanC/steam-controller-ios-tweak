@@ -3,6 +3,12 @@
 A LiveContainer tweak (one dylib) that lets games running inside LiveContainer on a
 non-jailbroken iPad use the 2026 Steam Controller, including its gyro.
 
+![The mapping menu floating over a running app](docs/images/floating-menu.png)
+
+The mapping menu over a running app. That is this project's test app in the iOS Simulator, fed
+with generated controller reports; it goes on getting the controller's input while the menu is
+open.
+
 What it does inside the game's process:
 
 1. connects to the controller over Bluetooth LE with CoreBluetooth and keeps its gyro
@@ -78,6 +84,11 @@ trackpad is a d-pad, sliding on the right trackpad turns the view as with a mous
 back buttons are the paddles of an Xbox Elite controller, which most games do not know:
 give them ordinary buttons.
 
+| Commands of an input | What a command presses | What happens when | A trackpad as a d-pad |
+|:---:|:---:|:---:|:---:|
+| <img src="docs/images/editor-commands.png" width="190" alt="The list of buttons, with the menu of a command open"> | <img src="docs/images/editor-buttons.png" width="190" alt="The controls a command can press, laid out like a controller"> | <img src="docs/images/editor-timing.png" width="190" alt="A time line of the commands of the B button"> | <img src="docs/images/editor-trackpad.png" width="190" alt="The settings of the left trackpad with a picture of its areas"> |
+| B is B, held it is X, pressed twice it is Y. The gear changes a command or adds one. | Several at once if you like: here R4 presses LB and RB. | The same three commands while B is held for 0.9 seconds. | The directions, the dead zone and the outer ring as they are set. |
+
 - **In the game.** Tap the round button at the edge of the screen, or press the controller's
   "..." button. Changes hold at once, for that game only, and are there again the next time
   (`SCTweak.<bundle id>.conf` next to the dylib). Drag the button to move it; the ring around
@@ -87,6 +98,9 @@ give them ordinary buttons.
 - **In the test app.** Tap **按键映射 / 生成插件** (button mapping / make the tweak): it saves
   a copy of `SCTweak.dylib` with the chosen settings built in, straight into a LiveContainer
   tweak folder if you like. For settings that all games share.
+
+  <img src="docs/images/test-app.png" width="480" alt="The settings screen of the test app, asking where to save the tweak">
+
 - **In a file**, `SCTweak.conf` in the same folder as the dylib;
   [SCTweak.conf.example](SCTweak.conf.example) explains every key. The log says at each
   launch where it looked for the file, which values it rejected and which keys it did not know.
