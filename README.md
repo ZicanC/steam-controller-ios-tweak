@@ -84,10 +84,17 @@ trackpad is a d-pad, sliding on the right trackpad turns the view as with a mous
 back buttons are the paddles of an Xbox Elite controller, which most games do not know:
 give them ordinary buttons.
 
-| Commands of an input | What a command presses | What happens when | A trackpad as a d-pad |
-|:---:|:---:|:---:|:---:|
-| <img src="docs/images/editor-commands.png" width="190" alt="The list of buttons, with the menu of a command open"> | <img src="docs/images/editor-buttons.png" width="190" alt="The controls a command can press, laid out like a controller"> | <img src="docs/images/editor-timing.png" width="190" alt="A time line of the commands of the B button"> | <img src="docs/images/editor-trackpad.png" width="190" alt="The settings of the left trackpad with a picture of its areas"> |
-| B is B, held it is X, pressed twice it is Y. The gear changes a command or adds one. | Several at once if you like: here R4 presses LB and RB. | The same three commands while B is held for 0.9 seconds. | The directions, the dead zone and the outer ring as they are set. |
+<p>
+  <img src="docs/images/editor-commands.png" width="24%" alt="The list of buttons, with the menu of a command open">
+  <img src="docs/images/editor-buttons.png" width="24%" alt="The controls a command can press, laid out like a controller">
+  <img src="docs/images/editor-timing.png" width="24%" alt="A time line of the commands of the B button">
+  <img src="docs/images/editor-trackpad.png" width="24%" alt="The settings of the left trackpad with a picture of its areas">
+</p>
+
+From left to right: the buttons with the menu behind a command's gear (here B is B, held it is
+X, pressed twice it is Y); choosing what a command presses, several controls at once if you
+like; what each command of B does while B is held for 0.9 seconds; and the settings of a
+trackpad used as a d-pad, with its directions, dead zone and outer ring.
 
 - **In the game.** Tap the round button at the edge of the screen, or press the controller's
   "..." button. Changes hold at once, for that game only, and are there again the next time
