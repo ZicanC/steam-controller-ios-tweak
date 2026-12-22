@@ -67,13 +67,14 @@ build/sim/SCTweak.dylib: $(TWEAK_SRCS) $(HEADERS)
 # The app carries the tweak as built (SCTweak.template), which its settings screen copies
 # with the chosen settings written into it.
 APP_SRCS  := TestApp/main.m TestApp/SCSettingsViewController.m TestApp/SCDylibMaker.m $(EDITOR_SRCS) src/SCLayout.c src/SCEngine.c src/SCMath.c
-APP_DEPS  := $(APP_SRCS) $(wildcard TestApp/*.h) $(HEADERS) TestApp/Info.plist
+APP_DEPS  := $(APP_SRCS) $(wildcard TestApp/*.h) $(HEADERS) TestApp/Info.plist TestApp/zh-Hans.lproj/InfoPlist.strings
 APP_FLAGS := -fobjc-arc $(WARNINGS) -O2 -Isrc -IEditor
 
 build/ios/SCTestApp.app/SCTestApp: $(APP_DEPS) build/ios/SCTweak.dylib
 	@mkdir -p $(@D)
 	$(IOS_CC) $(APP_FLAGS) $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -framework CoreHaptics -o $@ $(APP_SRCS)
 	cp TestApp/Info.plist $(@D)/Info.plist
+	cp -R TestApp/zh-Hans.lproj $(@D)/
 	cp build/ios/SCTweak.dylib $(@D)/SCTweak.template
 	codesign -f -s - $(@D)
 
@@ -88,13 +89,14 @@ build/sim/SCTestApp.app/SCTestApp: $(APP_DEPS) build/sim/SCTweak.dylib
 	@mkdir -p $(@D)
 	$(SIM_CC) $(APP_FLAGS) $(APP_LDFLAGS) $(APP_FRAMEWORKS) -framework UniformTypeIdentifiers -framework CoreHaptics -o $@ $(APP_SRCS)
 	cp TestApp/Info.plist $(@D)/Info.plist
+	cp -R TestApp/zh-Hans.lproj $(@D)/
 	cp build/sim/SCTweak.dylib $(@D)/SCTweak.template
 	/usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 iPhoneSimulator" $(@D)/Info.plist
 	codesign -f -s - $(@D)
 
 # Opens every page of the editor and looks it over, or uses the floating menu; injected by
 # the simulator test.
-WALK_SRCS := tests/editor_walk.m tests/overlay_walk.m src/SCLayout.c
+WALK_SRCS := tests/editor_walk.m tests/overlay_walk.m Editor/SCLanguage.m src/SCLayout.c
 build/sim/EditorWalk.dylib: $(WALK_SRCS) tests/walk.h $(HEADERS)
 	@mkdir -p $(@D)
 	$(SIM_CC) $(CFLAGS_COMMON) -IEditor -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -framework GameController -o $@ $(WALK_SRCS)
@@ -126,13 +128,13 @@ build/mac/core_tests: $(CORE_TEST_SRCS) $(HEADERS)
 
 # The settings as a player edits them, their names on the screen, and the configured copy of
 # the tweak, against the device builds.
-SETTINGS_TEST_SRCS := tests/settings_tests.m Editor/SCTweakSettings.m Editor/SCLayoutTitles.m TestApp/SCDylibMaker.m src/SCLayout.c
+SETTINGS_TEST_SRCS := tests/settings_tests.m Editor/SCTweakSettings.m Editor/SCLayoutTitles.m Editor/SCLanguage.m TestApp/SCDylibMaker.m src/SCLayout.c
 build/mac/settings_tests: $(SETTINGS_TEST_SRCS) TestApp/SCDylibMaker.h $(HEADERS)
 	@mkdir -p $(@D)
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -IEditor -ITestApp -framework Foundation -o $@ $(SETTINGS_TEST_SRCS)
 
 # The real SCConfig.m with files on the disk, against the editor's settings.
-CONFIG_TEST_SRCS := tests/config_tests.m src/SCConfig.m Editor/SCTweakSettings.m src/SCLayout.c
+CONFIG_TEST_SRCS := tests/config_tests.m src/SCConfig.m Editor/SCTweakSettings.m Editor/SCLanguage.m src/SCLayout.c
 build/mac/config_tests: $(CONFIG_TEST_SRCS) $(HEADERS)
 	@mkdir -p $(@D)
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -IEditor -framework Foundation -o $@ $(CONFIG_TEST_SRCS)

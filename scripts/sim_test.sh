@@ -9,6 +9,7 @@
 #   scripts/sim_test.sh yaw pitch       just these
 #   scripts/sim_test.sh editor          every page of the settings editor (3 to 4 minutes)
 #   scripts/sim_test.sh editor-game     the same for the editor inside the floating menu
+#   SCWALK_LANGUAGE=en scripts/sim_test.sh editor overlay       the walks in English (or zh)
 #   SIM_DEVICE=<udid> scripts/sim_test.sh
 #
 # Settings can be overridden per run through the environment, e.g.
@@ -88,17 +89,19 @@ walk() {
     rm -rf "$WALK"
     [ "$pattern" = editor ] || libraries="$libraries:$RUN/SCTweak.dylib"
     if [ "$pattern" = overlay ]; then
-        printf '# below what is changed in the menu\nrightPad = floating\nmapY = lb | long(time=500): rb\n' > "$RUN/SCTweak.conf"
+        printf '# below what is changed in the menu\nlanguage = %s\nrightPad = floating\nmapY = lb | long(time=500): rb\n' "${SCWALK_LANGUAGE:-zh}" > "$RUN/SCTweak.conf"
         printf 'gcMinPress = 0.06           # by hand\noverlayPosition = left 0.50\n' > "$RUN/SCTweak.$BUNDLE.conf"
     fi
     ( forward_settings
       export SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$libraries"
       setting SOURCE=synthetic
       case "$pattern" in
-        overlay)     export SIMCTL_CHILD_SCWALK=overlay; setting SYNTHPATTERN=tap ;;
-        editor)      export SIMCTL_CHILD_SCWALK=editor SIMCTL_CHILD_SCWALK_WIDTH="${SCWALK_WIDTH:-400}" ;;
+        overlay)     export SIMCTL_CHILD_SCWALK=overlay SIMCTL_CHILD_SCWALK_LANGUAGE="${SCWALK_LANGUAGE:-zh}"; setting SYNTHPATTERN=tap ;;
+        editor)      export SIMCTL_CHILD_SCWALK=editor SIMCTL_CHILD_SCWALK_LANGUAGE="${SCWALK_LANGUAGE:-zh}" \
+                            SIMCTL_CHILD_SCWALK_WIDTH="${SCWALK_WIDTH:-400}" ;;
         editor-game) export SIMCTL_CHILD_SCWALK=editor SIMCTL_CHILD_SCWALK_GAME=1 SIMCTL_CHILD_SCWALK_DARK=1 \
-                            SIMCTL_CHILD_SCWALK_WIDTH="${SCWALK_WIDTH:-375}"; setting SYNTHPATTERN=idle ;;
+                            SIMCTL_CHILD_SCWALK_LANGUAGE="${SCWALK_LANGUAGE:-en}" SIMCTL_CHILD_SCWALK_WIDTH="${SCWALK_WIDTH:-375}"
+                     setting SYNTHPATTERN=idle ;;
       esac
       [ -n "${SCWALK_TEXT:-}" ] && export SIMCTL_CHILD_SCWALK_TEXT="$SCWALK_TEXT"
       xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
@@ -111,7 +114,7 @@ walk() {
 }
 
 run() {
-    local pattern="$1"
+    local pattern="$1" system=en-US         # and the language of the system
     RUN="$BUILT/runs/$pattern"
     xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1
     rm -rf "$RUN" && mkdir -p "$RUN" && cp "$BUILT/SCTweak.dylib" "$RUN/" || return 1
@@ -138,12 +141,12 @@ run() {
             hold)        setting MAPB="b | long(time=600): x" SYNTHPATTERN=hold ;;
             # The app rumbles the fake controller like a game does.
             rumble)      export SIMCTL_CHILD_SCTEST_RUMBLE=1; setting SYNTHPATTERN=idle ;;
-            battery-low) setting SYNTHBATTERY=12 SYNTHPATTERN=idle ;;
+            battery-low) system=zh-Hans-CN; setting SYNTHBATTERY=12 SYNTHPATTERN=idle ;;
             # The controller says 100 for as long as it is charging, whatever is in it.
             charging)    setting SYNTHBATTERY=100 SYNTHCHARGING=1 SYNTHPATTERN=idle ;;
             *)           setting SYNTHPATTERN="$pattern" ;;
           esac
-          xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
+          xcrun simctl launch "$DEVICE" "$BUNDLE" -AppleLanguages "($system)" >/dev/null )
     fi
     if [ "$pattern" = stall ]; then
         # The stall pattern turns for 3 s and then pauses for 3 s, and must be looked at in
@@ -176,9 +179,9 @@ run() {
             for attempt in $(seq 1 24); do grep -qF "overlay: menu closed" "$RUN/SCTweak.log" && break; sleep 0.5; done
             log_has "overlay: menu closed" "and closed it when it was pressed again" ;;
         battery-low)
-            log_has 'overlay: says "手柄已连接  12%"' "the player is told on connecting" ;;
+            log_has 'overlay: says "手柄已连接  12%"' "the player is told on connecting, in the language of the system" ;;
         charging)
-            log_has 'overlay: says "手柄已连接  充电中"' "the player is told that it charges, not that it is full" ;;
+            log_has 'overlay: says "Controller connected  Charging"' "the player is told that it charges, not that it is full" ;;
     esac
 }
 

@@ -18,6 +18,8 @@
 # ---------------------------------------------------------------- General
 
 # enabled = 1               # 0: load but do nothing (to compare with / without the tweak)
+# language = auto           # auto | zh | en    of the floating menu; auto is Chinese on a
+#                           # Chinese iPad and English on any other
 
 # ---------------------------------------------------------------- The floating menu
 

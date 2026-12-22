@@ -2,6 +2,8 @@
 
 #import "SCForm.h"
 
+#import "SCLanguage.h"
+
 #pragma mark - Rows
 
 @implementation SCRow
@@ -86,6 +88,8 @@ static UIButton *iconButton(NSString *symbol, NSString *name) {
     button.frame = CGRectMake(0, 0, 40, 40);
     return button;
 }
+
+static NSString *resetName(SCRow *row) { return [NSString stringWithFormat:SCText(@"恢复默认：%@", @"Reset %@ to default"), row.title ?: @""]; }
 
 // Above and below what is in a cell. Numbers of our own, because the system's margins are not
 // the same before and after the table is in a window, and the rows would differ in height.
@@ -198,12 +202,12 @@ static CGSize textSize(UILabel *label, CGFloat width) {
     // At the very right: the way back to the default, the gear, a switch.
     NSMutableArray<UIView *> *extras = [NSMutableArray array];
     if (row.changed && row.reset) {
-        UIButton *back = iconButton(@"arrow.counterclockwise", [@"恢复默认：" stringByAppendingString:row.title ?: @""]);
+        UIButton *back = iconButton(@"arrow.counterclockwise", resetName(row));
         [back addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
         [extras addObject:back];
     }
     if (row.hasGear) {
-        UIButton *gear = iconButton(@"gearshape", [@"设置：" stringByAppendingString:row.title ?: @""]);
+        UIButton *gear = iconButton(@"gearshape", [NSString stringWithFormat:SCText(@"设置：%@", @"Settings of %@"), row.title ?: @""]);
         gear.accessibilityIdentifier = row.identifier ? [row.identifier stringByAppendingString:@".gear"] : nil;
         gear.enabled = row.gearMenu || row.gearAction;
         if (row.gearMenu) {
@@ -313,7 +317,7 @@ static CGSize textSize(UILabel *label, CGFloat width) {
         [self setNeedsLayout];
         [self layoutIfNeeded];
     }];
-    _value.accessibilityLabel = [NSString stringWithFormat:@"%@：%@，点按输入数值", _row.title, text];
+    _value.accessibilityLabel = [NSString stringWithFormat:SCText(@"%@：%@，点按输入数值", @"%@: %@, tap to type a number"), _row.title, text];
     _slider.accessibilityValue = text;
 }
 
@@ -330,9 +334,9 @@ static CGSize textSize(UILabel *label, CGFloat width) {
     _slider.value = (float)row.number;
     _slider.accessibilityLabel = row.title;
     _slider.accessibilityIdentifier = row.identifier;
-    _less.accessibilityLabel = [row.title stringByAppendingString:@"：减少一点"];
-    _more.accessibilityLabel = [row.title stringByAppendingString:@"：增加一点"];
-    _back.accessibilityLabel = [@"恢复默认：" stringByAppendingString:row.title ?: @""];
+    _less.accessibilityLabel = [NSString stringWithFormat:SCText(@"%@：减少一点", @"%@: a little less"), row.title];
+    _more.accessibilityLabel = [NSString stringWithFormat:SCText(@"%@：增加一点", @"%@: a little more"), row.title];
+    _back.accessibilityLabel = resetName(row);
     _value.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:_title.font.pointSize weight:UIFontWeightMedium];
     [self showNumber];
 }
@@ -440,7 +444,7 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section { return _sections[(NSUInteger)section].footer; }
 
 - (void)tableView:(UITableView *)tableView willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {
-    // Chinese has no capitals to shout with, but "LT" and "Steam" are to stay as they are.
+    // As it is written, without the capitals of older systems.
     if (![view isKindOfClass:[UITableViewHeaderFooterView class]]) return;
     UITableViewHeaderFooterView *header = (UITableViewHeaderFooterView *)view;
     if ([header.contentConfiguration isKindOfClass:[UIListContentConfiguration class]]) return;
@@ -492,12 +496,12 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 - (void)typeNumberOf:(SCRow *)row {
     NSString *(^plain)(double) = ^(double n) { return [NSString stringWithFormat:@"%.10g", n]; };
     __weak SCFormController *weakSelf = self;
-    [self ask:row.title ?: @"" message:[NSString stringWithFormat:@"%@ 到 %@", plain(row.typedMinimum), plain(row.typedMaximum)]
+    [self ask:row.title ?: @"" message:[NSString stringWithFormat:SCText(@"%@ 到 %@", @"%@ to %@"), plain(row.typedMinimum), plain(row.typedMaximum)]
          text:plain(row.number) numeric:YES done:^(NSString *text) {
         NSScanner *scanner = [NSScanner scannerWithString:[text stringByReplacingOccurrencesOfString:@"," withString:@"."]];
         double number = 0;
         if (![scanner scanDouble:&number] || !scanner.isAtEnd || !isfinite(number)) {
-            [weakSelf alert:@"这不是一个数字" message:text];
+            [weakSelf alert:SCText(@"这不是一个数字", @"This Is Not a Number") message:text];
             return;
         }
         // Taken as typed: the steps are the slider's.
@@ -515,13 +519,13 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 
 - (void)alert:(NSString *)title message:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:SCText(@"好", @"OK") style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)confirm:(NSString *)title message:(NSString *)message action:(NSString *)action destructive:(BOOL)destructive then:(void (^)(void))then {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:SCText(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:action style:destructive ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) { then(); }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -536,8 +540,8 @@ static CGSize textSize(UILabel *label, CGFloat width) {
         field.autocorrectionType = UITextAutocorrectionTypeNo;
         if (numeric) field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
     }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) { [self didType]; }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [alert addAction:[UIAlertAction actionWithTitle:SCText(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) { [self didType]; }]];
+    [alert addAction:[UIAlertAction actionWithTitle:SCText(@"好", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self didType];
         done(weakAlert.textFields.firstObject.text ?: @"");
     }]];

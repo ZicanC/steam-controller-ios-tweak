@@ -20,6 +20,7 @@
 #import "SCCore.h"
 #import "SCEditor.h"
 #import "SCHaptics.h"
+#import "SCLanguage.h"
 #import "SCLog.h"
 
 typedef NS_ENUM(int, SCOverlayMode) {
@@ -156,8 +157,8 @@ static UIViewController *decider(UIViewController *game, SEL child) {
 static NSString *batteryText(const SCCoreBattery *battery) {
     switch (battery->state) {
         // The controller is known to say 100 all the time while it is charging.
-        case SCCoreBatteryCharging: return @"充电中";
-        case SCCoreBatteryFull:     return @"已充满";
+        case SCCoreBatteryCharging: return SCText(@"充电中", @"Charging");
+        case SCCoreBatteryFull:     return SCText(@"已充满", @"Full");
         default:                    return [NSString stringWithFormat:@"%d%%", battery->percent];
     }
 }
@@ -205,7 +206,6 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
         [self.layer addSublayer:layer];
     }
     _track.strokeColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
-    self.accessibilityLabel = @"手柄菜单";
     self.accessibilityIdentifier = @"sctweak.button";
     return self;
 }
@@ -213,7 +213,9 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
 - (void)showBattery:(const SCCoreBattery *)battery ready:(BOOL)ready {
     self.imageView.alpha = ready ? 1 : 0.4;
     _ring.hidden = !battery;
-    self.accessibilityValue = !ready ? @"手柄未连接" : battery ? [@"电量 " stringByAppendingString:batteryText(battery)] : nil;
+    self.accessibilityLabel = SCText(@"手柄菜单", @"Controller menu");
+    self.accessibilityValue = !ready ? SCText(@"手柄未连接", @"Not connected")
+                            : battery ? [NSString stringWithFormat:SCText(@"电量 %@", @"Battery %@"), batteryText(battery)] : nil;
     if (!battery) return;
     BOOL plugged = battery->state == SCCoreBatteryCharging || battery->state == SCCoreBatteryFull;
     _ring.strokeEnd = plugged ? 1 : battery->percent / 100.0;
@@ -253,14 +255,15 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
 }
 
 - (void)showBattery:(const SCCoreBattery *)battery ready:(BOOL)ready {
-    _name.text = ready ? @"手柄已连接" : @"手柄未连接";
+    _name.text = ready ? SCText(@"手柄已连接", @"Controller Connected") : SCText(@"手柄未连接", @"Controller Not Connected");
     _name.textColor = ready ? [UIColor labelColor] : [UIColor secondaryLabelColor];
-    _battery.text = battery ? batteryText(battery) : ready ? @"电量未知" : nil;
+    _battery.text = battery ? batteryText(battery) : ready ? SCText(@"电量未知", @"Battery Unknown") : nil;
     _battery.textColor = battery ? batteryColor(battery) : [UIColor secondaryLabelColor];
     _symbol.image = battery ? [UIImage systemImageNamed:batterySymbol(battery)] : nil;
     _symbol.tintColor = _battery.textColor;
     _symbol.hidden = battery == NULL;
-    self.accessibilityLabel = [NSString stringWithFormat:@"%@，电量 %@", _name.text, _battery.text ?: @"未知"];
+    self.accessibilityLabel = battery ? [NSString stringWithFormat:SCText(@"%@，电量 %@", @"%@, Battery %@"), _name.text, _battery.text]
+                            : _battery.text ? [NSString stringWithFormat:SCText(@"%@，%@", @"%@, %@"), _name.text, _battery.text] : _name.text;
 }
 
 @end
@@ -324,6 +327,9 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
 }
 
 - (void)readMode {
+    NSString *language = SCConfigString(@"language", @"auto").lowercaseString;
+    if (![@[@"auto", @"zh", @"en"] containsObject:language]) SCLogOnce(@"overlay.language", @"overlay: WARNING: language = '%@' is not one of auto, zh, en; using the system's", language);
+    SCLanguageChoose(language);
     NSString *mode = SCConfigString(@"overlay", @"button").lowercaseString;
     if ([mode isEqualToString:@"off"]) _mode = SCOverlayOff;
     else if ([mode isEqualToString:@"qam"]) {
@@ -362,25 +368,34 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
         _readyAt = now;
         _greeted = NO;
     }
-    if (!ready && _wasReady) [self say:@"手柄已断开" symbol:@"gamecontroller" tint:nil];
+    if (!ready && _wasReady) [self say:SCText(@"手柄已断开", @"Controller disconnected") symbol:@"gamecontroller" tint:nil];
     if (ready) _lastReady = now;
     _wasReady = ready;
     _everReady = _everReady || ready;
 
     [self showWhatIsNeeded];
     if (!_window) return;
-    [_button showBattery:hasBattery ? &battery : NULL ready:ready];
-    [_status showBattery:hasBattery ? &battery : NULL ready:ready];
+    [self showState];
     [_root followGame];
 
     if (ready && !_greeted && (hasBattery || now - _readyAt > kGreetingWaitSeconds)) {
         _greeted = YES;
-        [self say:hasBattery ? [@"手柄已连接  " stringByAppendingString:batteryText(&battery)] : @"手柄已连接"
+        NSString *connected = SCText(@"手柄已连接", @"Controller connected");
+        [self say:hasBattery ? [NSString stringWithFormat:@"%@  %@", connected, batteryText(&battery)] : connected
            symbol:hasBattery ? batterySymbol(&battery) : @"gamecontroller.fill" tint:hasBattery ? batteryColor(&battery) : nil];
         if (hasBattery) [self noteLow:&battery silently:battery.percent > kVeryLowPercent];
     } else if (hasBattery) {
         [self noteLow:&battery silently:NO];
     }
+}
+
+// On the button and in the menu; asked for as well when the language is another one.
+- (void)showState {
+    BOOL ready = SCCoreLinkIsReady();
+    SCCoreBattery battery;
+    BOOL hasBattery = ready && SCCoreCopyBattery(&battery);
+    [_button showBattery:hasBattery ? &battery : NULL ready:ready];
+    [_status showBattery:hasBattery ? &battery : NULL ready:ready];
 }
 
 - (void)noteLow:(const SCCoreBattery *)battery silently:(BOOL)silently {
@@ -393,7 +408,8 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
     _saidLow = YES;
     _saidVeryLow = veryLow;
     if (silently) return;
-    [self say:[NSString stringWithFormat:veryLow ? @"手柄快没电了  %d%%" : @"手柄电量低  %d%%", battery->percent]
+    [self say:[NSString stringWithFormat:veryLow ? SCText(@"手柄快没电了  %d%%", @"Controller battery almost empty  %d%%")
+                                                 : SCText(@"手柄电量低  %d%%", @"Controller battery low  %d%%"), battery->percent]
        symbol:batterySymbol(battery) tint:batteryColor(battery)];
 }
 
@@ -713,7 +729,7 @@ static UIWindowScene *frontScene(void) {
 }
 
 - (void)saved:(NSString *)problem {
-    if (problem && !_problem) [self say:@"设置没能保存，只在这次运行中有效" symbol:@"exclamationmark.triangle" tint:nil];
+    if (problem && !_problem) [self say:SCText(@"设置没能保存，只在这次运行中有效", @"The settings could not be saved. They hold until the game is closed") symbol:@"exclamationmark.triangle" tint:nil];
     _problem = problem;
 }
 
@@ -742,18 +758,21 @@ static UIWindowScene *frontScene(void) {
 #pragma mark What the editor asks of its host
 
 - (NSArray<SCFormSection *> *)editorTopSections:(SCFormController *)page {
+    [self showState];
     SCRow *row = [SCRow view:_status height:30];
-    return @[[SCFormSection header:nil footer:@"改动马上在游戏里生效。" rows:@[row]]];
+    return @[[SCFormSection header:nil footer:SCText(@"改动马上在游戏里生效。", @"Changes take effect in the game at once.") rows:@[row]]];
 }
 
 - (NSArray<SCFormSection *> *)editorBottomSections:(SCFormController *)page {
-    NSString *footer = @"在这里改的设置只属于这个 App，下次打开还在。";
-    if (_problem) footer = [NSString stringWithFormat:@"没能保存到文件，这次关掉游戏后就没有了：%@", _problem];
+    NSString *footer = SCText(@"在这里改的设置只属于这个 App，下次打开还在。", @"What you change here is for this app only. It is still there next time.");
+    if (_problem) footer = [NSString stringWithFormat:SCText(@"没能保存到文件，这次关掉游戏后就没有了：%@", @"This could not be saved to a file and will be gone once the game is closed: %@"), _problem];
     if (![_own textOverBase:_base] && !_kept.count) return @[[SCFormSection header:nil footer:footer rows:@[]]];
     __weak SCTweakOverlay *weakSelf = self;
     __weak SCFormController *weakPage = page;
-    SCRow *back = [SCRow button:@"用回插件自带的设置" action:^(UIView *source) {
-        [weakPage confirm:@"用回插件自带的设置？" message:@"在这个 App 里改过的设置会全部清除。" action:@"清除" destructive:YES then:^{
+    SCRow *back = [SCRow button:SCText(@"用回插件自带的设置", @"Go Back to the Tweak's Own Settings") action:^(UIView *source) {
+        [weakPage confirm:SCText(@"用回插件自带的设置？", @"Go Back to the Tweak's Own Settings?")
+                  message:SCText(@"在这个 App 里改过的设置会全部清除。", @"Everything you changed in this app will be cleared.")
+                   action:SCText(@"清除", @"Clear") destructive:YES then:^{
             [weakSelf forgetOwn];
             [weakPage reload];
         }];

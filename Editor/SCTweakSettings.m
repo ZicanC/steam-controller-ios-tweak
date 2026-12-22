@@ -2,6 +2,7 @@
 
 #import "SCTweakSettings.h"
 
+#import "SCLanguage.h"
 #include "SCOptions.h"
 
 #pragma mark - Options
@@ -22,7 +23,7 @@
             NSUInteger index = [self.choices indexOfObject:value];
             return index == NSNotFound ? value : self.choiceTitles[index];
         }
-        case SCOptionSwitch: return value.boolValue ? @"开" : @"关";
+        case SCOptionSwitch: return value.boolValue ? SCText(@"开", @"On") : SCText(@"关", @"Off");
         case SCOptionNumber: return [value stringByAppendingString:self.unit];
     }
     return value;
@@ -74,6 +75,64 @@ static SCOptionSection *section(NSString *title, NSString *footer, NSArray<SCOpt
     return s;
 }
 
+static NSArray<SCOptionSection *> *makeOptionSections(void) {
+    NSString *off = SCText(@"关闭", @"Off"), *always = SCText(@"始终", @"Always");
+    return @[
+        section(SCText(@"手柄", @"Controller"),
+                SCText(@"很多游戏只认 Xbox 手柄和 DualSense，图标不对时可以换一个试试。",
+                       @"Many games only know the Xbox controller and the DualSense. If a game shows the wrong button icons, try another one."), @[
+            atStart(choice(@"identity", SCText(@"游戏里显示为", @"Shown to Games As"),
+                           SCText(@"决定游戏看到的手柄名称和按键图标", @"The controller name and button icons a game shows"), @"xbox",
+                           @[@"xbox", SCText(@"Xbox 手柄", @"Xbox Controller"), @"dualsense", @"DualSense", @"steam", @"Steam Controller",
+                             @"mfi", SCText(@"通用 MFi 手柄", @"Generic MFi Controller")])),
+            atStart(onOff(@"swapMenuView", SCText(@"交换 Menu 和 View", @"Swap Menu and View"), nil, NO)),
+            number(@"stickDeadZone", SCText(@"摇杆统一死区", @"Dead Zone of the Sticks"),
+                   SCText(@"没有自己选死区的摇杆都用它", @"For each stick that has no dead zone of its own"), @"0.08", SC_STICK_DEAD_ZONE_LIMITS, 0.0, 0.3, 0.01, @""),
+            choice(@"overlay", SCText(@"游戏里的悬浮菜单", @"Floating Menu in Games"),
+                   SCText(@"在游戏里直接改映射，也能看手柄电量", @"Changes the mapping inside a game, and shows the battery"), @"button",
+                   @[@"button", SCText(@"悬浮按钮和“…”键", @"Floating Button and “…”"), @"qam", SCText(@"只用“…”键", @"Only the “…” Button"), @"off", off]),
+        ]),
+        section(SCText(@"震动", @"Rumble and Haptics"),
+                SCText(@"关掉键盘模式后，手柄不再自己给触控板震感，由插件来模拟按下和滑动的手感。",
+                       @"With its keyboard mode off, the controller no longer gives the trackpads a feel of its own. The tweak does it instead, for clicks and slides."), @[
+            onOff(@"rumble", SCText(@"游戏震动", @"Game Rumble"), SCText(@"游戏发出的震动转到手柄的两个马达", @"Rumble from the game goes to the controller's two motors"), YES),
+            number(@"rumbleStrength", SCText(@"游戏震动强度", @"Game Rumble Strength"), nil, @"1", SC_RUMBLE_STRENGTH_LIMITS, 0.0, 2.0, 0.1, @""),
+            onOff(@"padHaptics", SCText(@"触控板震感", @"Trackpad Haptics"),
+                  SCText(@"按下、滑动和指令的震感总开关", @"The main switch for the haptics of clicks, slides and commands"), YES),
+            number(@"padHapticStrength", SCText(@"触控板震感强度", @"Trackpad Haptics Strength"), nil, @"1", SC_PAD_HAPTIC_STRENGTH_LIMITS, 0.1, 3.0, 0.1, @""),
+            number(@"padTickDistance", SCText(@"滑动震感的间距", @"Distance Between Slide Ticks"),
+                   SCText(@"占触控板半宽的比例，越小越密", @"As a fraction of half the trackpad's width. Smaller is denser"), @"0.1", SC_PAD_TICK_DISTANCE_LIMITS, 0.02, 0.5, 0.01, @""),
+        ]),
+        section(SCText(@"陀螺仪", @"Gyro"),
+                SCText(@"陀螺仪总是作为独立的体感交给游戏。“推右摇杆”只给完全不支持陀螺仪的游戏用，自带陀螺仪瞄准的游戏请保持关闭。",
+                       @"Games always get the gyro as motion of its own. Moving the right stick with it is only for games without any gyro support. Leave it off in games that have gyro aiming."), @[
+            choice(@"gyroStick", SCText(@"陀螺仪推右摇杆", @"Gyro Moves the Right Stick"), nil, @"off",
+                   @[@"off", off, @"always", always, @"hold", SCText(@"按住下面的键时", @"While the Gyro Button Is Held"),
+                     @"release", SCText(@"松开下面的键时", @"While It Is Not Held")]),
+            choice(@"gyroStickButton", SCText(@"控制键", @"Gyro Button"), nil, @"rpadTouch",
+                   @[@"rpadTouch", SCText(@"触摸右触控板", @"Right Trackpad Touch"), @"lpadTouch", SCText(@"触摸左触控板", @"Left Trackpad Touch"),
+                     @"rstickTouch", SCText(@"触摸右摇杆", @"Right Stick Touch"), @"lstickTouch", SCText(@"触摸左摇杆", @"Left Stick Touch"),
+                     @"rgrip", SCText(@"握住右握把", @"Right Grip"), @"lgrip", SCText(@"握住左握把", @"Left Grip"),
+                     @"rt", @"RT", @"lt", @"LT", @"rb", @"RB", @"lb", @"LB", @"r4", @"R4", @"r5", @"R5", @"l4", @"L4", @"l5", @"L5",
+                     @"rpadClick", SCText(@"按下右触控板", @"Right Trackpad Click"), @"lpadClick", SCText(@"按下左触控板", @"Left Trackpad Click"),
+                     @"r3", SCText(@"按下右摇杆", @"Right Stick Click"), @"l3", SCText(@"按下左摇杆", @"Left Stick Click"),
+                     @"a", @"A", @"b", @"B", @"x", @"X", @"y", @"Y", @"qam", SCText(@"“…”键", @"“…” Button")]),
+            number(@"gyroStickFullScale", SCText(@"推到底所需的转速", @"Turning Speed for Full Tilt"), SCText(@"越小越灵敏", @"Lower is more sensitive"),
+                   @"200", SC_GYRO_FULL_SCALE_LIMITS, 50, 500, 10, SCText(@"°/秒", @"°/s")),
+            onOff(@"gyroStickInvertX", SCText(@"左右反转", @"Invert Horizontal Axis"), nil, NO),
+            onOff(@"gyroStickInvertY", SCText(@"上下反转", @"Invert Vertical Axis"), nil, NO),
+            atStart(choice(@"cm", SCText(@"替换 iPad 自身的陀螺仪", @"Replace the iPad's Own Gyro"),
+                           SCText(@"给只读取 iPad 陀螺仪的游戏用", @"For games that only read the gyro of the iPad"), @"whenConnected",
+                           @[@"whenConnected", SCText(@"手柄陀螺仪工作时", @"While the Controller's Works"), @"always", always, @"off", SCText(@"不替换", @"Never")])),
+        ]),
+        section(SCText(@"语言", @"Language"), nil, @[
+            // Whoever cannot read the one finds the way by the other.
+            choice(@"language", SCText(@"语言 Language", @"Language 语言"), nil, @"auto",
+                   @[@"auto", SCText(@"跟随系统", @"Same as the System"), @"zh", @"中文", @"en", @"English"]),
+        ]),
+    ];
+}
+
 #pragma mark - Templates
 
 @interface SCLayoutTemplate ()
@@ -89,6 +148,26 @@ static SCLayoutTemplate *template(NSString *title, NSString *detail, NSString *t
     return t;
 }
 
+static NSArray<SCLayoutTemplate *> *makeTemplates(void) {
+    return @[
+        template(SCText(@"默认", @"Default"),
+                 SCText(@"和 Steam 一样：右触控板滑动转视角，按下是 R3；左触控板是十字键",
+                        @"As on Steam: sliding on the right trackpad turns the view and clicking it is R3. The left trackpad is a d-pad"), @""),
+        template(SCText(@"浮动右摇杆", @"Floating Right Stick"),
+                 SCText(@"右触控板是摇杆，手指落在哪里，哪里就是中心；和 0.1.0 版相同",
+                        @"The right trackpad is a stick whose center is wherever the thumb lands, as in version 0.1.0"),
+                 @"rightPad = floating\nmapRPadClick = none\n"),
+        template(SCText(@"背键当 ABXY", @"Back Buttons as ABXY"),
+                 SCText(@"上排 L4 是 X、R4 是 Y，下排 L5 是 A、R5 是 B；其余同默认",
+                        @"In the upper row L4 is X and R4 is Y, in the lower row L5 is A and R5 is B. Everything else as in Default"),
+                 @"mapL4 = x\nmapR4 = y\nmapL5 = a\nmapR5 = b\n"),
+        template(SCText(@"触控板当双摇杆", @"Trackpads as Two Sticks"),
+                 SCText(@"左触控板是左摇杆，右触控板是右摇杆，都以手指落下处为中心",
+                        @"The left trackpad is the left stick and the right one the right stick, each with its center where the thumb lands"),
+                 @"leftPad = floating\nrightPad = floating\n"),
+    ];
+}
+
 #pragma mark - The settings
 
 @implementation SCTweakSettings {
@@ -96,43 +175,12 @@ static SCLayoutTemplate *template(NSString *title, NSString *detail, NSString *t
     NSMutableDictionary<NSString *, NSString *> *_options;     // those that differ from their default
 }
 
+// Made once for each language.
 + (NSArray<SCOptionSection *> *)optionSections {
-    static NSArray *sections;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        sections = @[
-            section(@"手柄", @"很多游戏只认 Xbox 手柄和 DualSense，图标不对时可以换一个试试。", @[
-                atStart(choice(@"identity", @"游戏里显示为", @"决定游戏看到的手柄名称和按键图标", @"xbox",
-                               @[@"xbox", @"Xbox 手柄", @"dualsense", @"DualSense", @"steam", @"Steam Controller", @"mfi", @"通用 MFi 手柄"])),
-                atStart(onOff(@"swapMenuView", @"交换 Menu 和 View", nil, NO)),
-                number(@"stickDeadZone", @"摇杆统一死区", @"没有自己选死区的摇杆都用它", @"0.08", SC_STICK_DEAD_ZONE_LIMITS, 0.0, 0.3, 0.01, @""),
-                choice(@"overlay", @"游戏里的悬浮菜单", @"在游戏里直接改映射，也能看手柄电量", @"button",
-                       @[@"button", @"悬浮按钮和“…”键", @"qam", @"只用“…”键", @"off", @"关闭"]),
-            ]),
-            section(@"震动", @"关掉键盘模式后，手柄不再自己给触控板震感，由插件来模拟按下和滑动的手感。", @[
-                onOff(@"rumble", @"游戏震动", @"游戏发出的震动转到手柄的两个马达", YES),
-                number(@"rumbleStrength", @"游戏震动强度", nil, @"1", SC_RUMBLE_STRENGTH_LIMITS, 0.0, 2.0, 0.1, @""),
-                onOff(@"padHaptics", @"触控板震感", @"按下、滑动和指令的震感总开关", YES),
-                number(@"padHapticStrength", @"触控板震感强度", nil, @"1", SC_PAD_HAPTIC_STRENGTH_LIMITS, 0.1, 3.0, 0.1, @""),
-                number(@"padTickDistance", @"滑动震感的间距", @"占触控板半宽的比例，越小越密", @"0.1", SC_PAD_TICK_DISTANCE_LIMITS, 0.02, 0.5, 0.01, @""),
-            ]),
-            section(@"陀螺仪", @"陀螺仪总是作为独立的体感交给游戏。“推右摇杆”只给完全不支持陀螺仪的游戏用，自带陀螺仪瞄准的游戏请保持关闭。", @[
-                choice(@"gyroStick", @"陀螺仪推右摇杆", nil, @"off",
-                       @[@"off", @"关闭", @"always", @"始终", @"hold", @"按住下面的键时", @"release", @"松开下面的键时"]),
-                choice(@"gyroStickButton", @"控制键", nil, @"rpadTouch",
-                       @[@"rpadTouch", @"触摸右触控板", @"lpadTouch", @"触摸左触控板", @"rstickTouch", @"触摸右摇杆", @"lstickTouch", @"触摸左摇杆",
-                         @"rgrip", @"握住右握把", @"lgrip", @"握住左握把", @"rt", @"RT", @"lt", @"LT", @"rb", @"RB", @"lb", @"LB",
-                         @"r4", @"R4", @"r5", @"R5", @"l4", @"L4", @"l5", @"L5", @"rpadClick", @"按下右触控板", @"lpadClick", @"按下左触控板",
-                         @"r3", @"按下右摇杆", @"l3", @"按下左摇杆", @"a", @"A", @"b", @"B", @"x", @"X", @"y", @"Y", @"qam", @"“…”键"]),
-                number(@"gyroStickFullScale", @"推到底所需的转速", @"越小越灵敏", @"200", SC_GYRO_FULL_SCALE_LIMITS, 50, 500, 10, @"°/秒"),
-                onOff(@"gyroStickInvertX", @"左右反转", nil, NO),
-                onOff(@"gyroStickInvertY", @"上下反转", nil, NO),
-                atStart(choice(@"cm", @"替换 iPad 自身的陀螺仪", @"给只读取 iPad 陀螺仪的游戏用", @"whenConnected",
-                               @[@"whenConnected", @"手柄陀螺仪工作时", @"always", @"始终", @"off", @"不替换"])),
-            ]),
-        ];
-    });
-    return sections;
+    static NSArray<SCOptionSection *> *made[SCLanguageCount];
+    SCLanguage language = SCLanguageNow();
+    if (!made[language]) made[language] = makeOptionSections();
+    return made[language];
 }
 
 + (SCOption *)optionForKey:(NSString *)key {
@@ -143,20 +191,10 @@ static SCLayoutTemplate *template(NSString *title, NSString *detail, NSString *t
 }
 
 + (NSArray<SCLayoutTemplate *> *)templates {
-    static NSArray *templates;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        templates = @[
-            template(@"默认", @"和 Steam 一样：右触控板滑动转视角，按下是 R3；左触控板是十字键", @""),
-            template(@"浮动右摇杆", @"右触控板是摇杆，手指落在哪里，哪里就是中心；和上一版相同",
-                     @"rightPad = floating\nmapRPadClick = none\n"),
-            template(@"背键当 ABXY", @"上排 L4 是 X、R4 是 Y，下排 L5 是 A、R5 是 B；其余同默认",
-                     @"mapL4 = x\nmapR4 = y\nmapL5 = a\nmapR5 = b\n"),
-            template(@"触控板当双摇杆", @"左触控板是左摇杆，右触控板是右摇杆，都以手指落下处为中心",
-                     @"leftPad = floating\nrightPad = floating\n"),
-        ];
-    });
-    return templates;
+    static NSArray<SCLayoutTemplate *> *made[SCLanguageCount];
+    SCLanguage language = SCLanguageNow();
+    if (!made[language]) made[language] = makeTemplates();
+    return made[language];
 }
 
 - (instancetype)init {

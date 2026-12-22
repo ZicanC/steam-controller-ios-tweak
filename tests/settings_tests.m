@@ -8,6 +8,7 @@
 #import <mach-o/loader.h>
 
 #import "SCDylibMaker.h"
+#import "SCLanguage.h"
 #import "SCLayoutTitles.h"
 #import "SCTweakSettings.h"
 #import "SCEmbeddedSettings.h"
@@ -30,6 +31,15 @@ static SCTweakSettings *settingsFrom(NSString *text) {
     [settings applyConfigurationText:text problems:problems];
     check(problems.count == 0, @"\"%@\" is understood: %@", text, problems);
     return settings;
+}
+
+static NSString *source(NSString *path) { return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @""; }
+
+static void inEveryLanguage(void (^block)(void)) {
+    for (NSString *language in @[@"zh", @"en"]) {
+        SCLanguageChoose(language);
+        block();
+    }
 }
 
 static int value(SCTweakSettings *settings, SCSource source, SCSettingID setting) { return settings.layout->values[source][setting]; }
@@ -55,11 +65,13 @@ static void testOptions(void) {
     check([s.configurationText containsString:@"identity = dualsense\n"] && [s.configurationText containsString:@"swapMenuView = 1\n"], @"changes are written");
     check([s setOption:@"swapMenuView" value:@"0"] && ![s.configurationText containsString:@"swapMenuView"], @"choosing the default writes nothing");
     check([s setOption:@"identity" value:nil] && [[s valueOfOption:@"identity"] isEqualToString:@"xbox"], @"nil goes back to the default");
+}
 
+static void testOptionsAreTheTweaks(void) {
     // Every option the app offers is one the tweak reads, and so is every choice of it.
     NSMutableString *sources = [NSMutableString string];
     for (NSString *file in @[@"SCCore.m", @"SCGameController.m", @"SCMotion.m", @"SCHaptics.m", @"SCOverlay.m"]) {
-        [sources appendString:[NSString stringWithContentsOfFile:[@"src/" stringByAppendingString:file] encoding:NSUTF8StringEncoding error:nil] ?: @""];
+        [sources appendString:source([@"src/" stringByAppendingString:file])];
     }
     NSMutableSet<NSString *> *keys = [NSMutableSet set];
     for (SCOptionSection *section in [SCTweakSettings optionSections]) {
@@ -236,11 +248,11 @@ static NSString *commentOn(NSString *key, NSString *example) {
 
 // SCTweak.conf.example shows every setting with its default as "# key = value".
 static void testExample(void) {
-    NSString *example = [NSString stringWithContentsOfFile:@"SCTweak.conf.example" encoding:NSUTF8StringEncoding error:nil];
+    NSString *example = source(@"SCTweak.conf.example");
     check(example.length > 0, @"there is an example");
     NSMutableString *sources = [NSMutableString string];
     for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"src" error:nil]) {
-        if ([file hasSuffix:@".m"]) [sources appendString:[NSString stringWithContentsOfFile:[@"src/" stringByAppendingString:file] encoding:NSUTF8StringEncoding error:nil] ?: @""];
+        if ([file hasSuffix:@".m"]) [sources appendString:source([@"src/" stringByAppendingString:file])];
     }
     NSRegularExpression *shown = [NSRegularExpression regularExpressionWithPattern:@"^# ([A-Za-z0-9]+) =(?: ([^#\n]*))?" options:NSRegularExpressionAnchorsMatchLines error:nil];
     NSMutableDictionary<NSString *, NSString *> *defaults = [NSMutableDictionary dictionary];
@@ -394,10 +406,94 @@ static void testTitles(void) {
     SCCommand command = SCCommandMake(SCInputA, SCPressLong);
     command.targets[command.targetCount++] = SCTargetA;
     command.targets[command.targetCount++] = SCTargetDpadUp;
-    check([SCCommandTitle(&command) isEqualToString:@"A + 十字键 上"], @"a command is called what it presses: %@", SCCommandTitle(&command));
-    check([SCCommandNotes(SCInputA, &command) isEqualToString:@"长按 400 毫秒"], @"with what is special about it: %@", SCCommandNotes(SCInputA, &command));
+    NSString *presses = SCText(@"A + 十字键 上", @"A + D-Pad Up");
+    check([SCCommandTitle(&command) isEqualToString:presses], @"a command is called what it presses: %@", SCCommandTitle(&command));
+    check([SCCommandNotes(SCInputA, &command) isEqualToString:SCText(@"长按 400 毫秒", @"Long Press 400 ms")], @"with what is special about it: %@", SCCommandNotes(SCInputA, &command));
     snprintf(command.name, SC_NAME_BYTES, "%s", "跳");
-    check([SCCommandTitle(&command) isEqualToString:@"跳"] && [SCCommandNotes(SCInputA, &command) containsString:@"A + 十字键 上"], @"or what the player calls it");
+    check([SCCommandTitle(&command) isEqualToString:@"跳"] && [SCCommandNotes(SCInputA, &command) containsString:presses], @"or what the player calls it");
+}
+
+#pragma mark - Languages
+
+static BOOL hasChinese(NSString *text) { return [text rangeOfString:@"[\\u3000-\\u303f\\u4e00-\\u9fff\\uff00-\\uffef]" options:NSRegularExpressionSearch].location != NSNotFound; }
+
+// Goes through a source file and calls back for every text in it: which half of an SCText(…)
+// it is in, 0 for the Chinese, 1 for the English, or -1 for a text outside of one.
+static void eachText(NSString *code, void (^found)(NSString *text, int half, NSUInteger line)) {
+    NSUInteger length = code.length, line = 1;
+    NSInteger depth = 0, opened = -1;       // brackets now, and where the SCText( began
+    int half = -1;
+    for (NSUInteger i = 0; i < length; i++) {
+        unichar c = [code characterAtIndex:i], next = i + 1 < length ? [code characterAtIndex:i + 1] : 0;
+        if (c == '\n') { line++; continue; }
+        if (c == '/' && next == '/') {
+            while (i + 1 < length && [code characterAtIndex:i + 1] != '\n') i++;
+        } else if (c == '/' && next == '*') {
+            for (i += 2; i + 1 < length && !([code characterAtIndex:i] == '*' && [code characterAtIndex:i + 1] == '/'); i++) line += [code characterAtIndex:i] == '\n';
+            i++;
+        } else if (c == '\'') {
+            i += next == '\\' ? 3 : 2;
+        } else if (c == '"') {
+            NSUInteger begin = i + 1;
+            for (i++; i < length && [code characterAtIndex:i] != '"'; i++) if ([code characterAtIndex:i] == '\\') i++;
+            found([code substringWithRange:NSMakeRange(begin, i - begin)], half, line);
+        } else if (c == '(' || c == '[' || c == '{') {
+            if (half < 0 && c == '(' && i >= 6 && [[code substringWithRange:NSMakeRange(i - 6, 6)] isEqualToString:@"SCText"]) {
+                opened = depth;
+                half = 0;
+            }
+            depth++;
+        } else if (c == ')' || c == ']' || c == '}') {
+            depth--;
+            if (half >= 0 && depth == opened) half = -1;
+        } else if (c == ',' && half == 0 && depth == opened + 1) {
+            half = 1;
+        }
+    }
+    check(depth == 0 && half == -1, @"the brackets of a source file match");
+}
+
+static void testLanguages(void) {
+    SCLanguageChoose(@"zh");
+    check(SCLanguageNow() == SCLanguageChinese && [SCText(@"好", @"OK") isEqualToString:@"好"], @"language = zh is Chinese");
+    SCLanguageChoose(@"EN");
+    check(SCLanguageNow() == SCLanguageEnglish && [SCText(@"好", @"OK") isEqualToString:@"OK"], @"language = en is English");
+    SCLanguage systems = [[NSLocale preferredLanguages].firstObject hasPrefix:@"zh"] ? SCLanguageChinese : SCLanguageEnglish;
+    for (NSString *other in @[@"auto", @"", @"klingon"]) {
+        SCLanguageChoose(@"zh");
+        SCLanguageChoose(other);
+        check(SCLanguageNow() == systems, @"language = %@ is the system's", other);
+    }
+    SCTweakSettings *s = [SCTweakSettings new];
+    check([[s valueOfOption:@"language"] isEqualToString:@"auto"], @"language = auto by default");
+    [s setOption:@"language" value:@"en"];
+    check([[settingsFrom(s.configurationText) valueOfOption:@"language"] isEqualToString:@"en"], @"and what was chosen is written: %@", s.configurationText);
+
+    // In whatever language the app is, the choice is to be found.
+    inEveryLanguage(^{
+        SCOption *option = [SCTweakSettings optionForKey:@"language"];
+        check([option.title containsString:@"语言"] && [option.title containsString:@"Language"], @"the choice of the language is readable in both: %@", option.title);
+        check([[option titleForValue:@"zh"] isEqualToString:@"中文"] && [[option titleForValue:@"en"] isEqualToString:@"English"], @"and each is called what it calls itself");
+    });
+
+    // Every text there is on the screen is there in both.
+    NSMutableArray<NSString *> *files = [NSMutableArray arrayWithObjects:@"src/SCOverlay.m", nil];
+    for (NSString *folder in @[@"Editor", @"TestApp"]) {
+        for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]) {
+            if ([file hasSuffix:@".m"]) [files addObject:[folder stringByAppendingPathComponent:file]];
+        }
+    }
+    __block int texts = 0;
+    NSSet<NSString *> *both = [NSSet setWithObjects:@"中文", @"Language 语言", nil];
+    for (NSString *file in files) {
+        eachText(source(file), ^(NSString *text, int half, NSUInteger line) {
+            texts += half == 0;
+            if ([both containsObject:text]) return;
+            if (half == 0) check(hasChinese(text) || [text rangeOfString:@"[A-Za-z]{4}" options:NSRegularExpressionSearch].location == NSNotFound, @"%@:%lu: not Chinese: %@", file, (unsigned long)line, text);
+            else check(!hasChinese(text), @"%@:%lu: %@: %@", file, (unsigned long)line, half ? @"Chinese among the English" : @"in Chinese only", text);
+        });
+    }
+    check(files.count > 8 && texts > 300, @"%d texts in %lu files were looked at", texts, (unsigned long)files.count);
 }
 
 #pragma mark - The configured dylib
@@ -489,7 +585,7 @@ static void testDylib(NSData *template) {
     check([cleared isEqualToData:plainUnsigned], @"empty settings give back the plain build, unsigned");
 
     error = nil;
-    check([SCDylibMaker configuredDylibFromTemplate:template settings:@"a\0b" error:&error] == nil && [error containsString:@"零"],
+    check([SCDylibMaker configuredDylibFromTemplate:template settings:@"a\0b" error:&error] == nil && [error containsString:SCText(@"零", @"null")],
           @"a zero character is refused with its own reason");
     NSString *tooLong = [@"" stringByPaddingToLength:[SCDylibMaker capacity] + 1 withString:@"x" startingAtIndex:0];
     check([SCDylibMaker configuredDylibFromTemplate:template settings:tooLong error:&error] == nil && error.length, @"settings that do not fit are refused with a reason");
@@ -559,12 +655,14 @@ int main(int argc, const char *argv[]) {
         NSString *tweak = argc > 1 ? @(argv[1]) : @"build/ios/SCTweak.dylib";
         NSString *app = argc > 2 ? @(argv[2]) : @"build/ios/SCTestApp.app/SCTestApp";
         testOptions();
+        inEveryLanguage(^{ testOptionsAreTheTweaks(); });
         testLayoutText();
         testOverBase();
-        testTemplates();
+        inEveryLanguage(^{ testTemplates(); });
         testKeptBetweenLaunches();
         testExample();
-        testTitles();
+        inEveryLanguage(^{ testTitles(); });
+        testLanguages();
         testLargestLayoutFits();
         NSData *template = [NSData dataWithContentsOfFile:tweak];
         check(template.length > 100000, @"the template %@ can be read", tweak);

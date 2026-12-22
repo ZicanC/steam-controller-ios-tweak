@@ -8,6 +8,7 @@
 //   SCWALK=editor               walk (without it the library does nothing)
 //   SCWALK=overlay              use the floating menu instead: overlay_walk.m
 //   SCWALK_GAME=1               the copy of the editor that is in the tweak, for its floating menu
+//   SCWALK_LANGUAGE=en          in this language (zh or en)
 //   SCWALK_WIDTH=400            how wide the pages are
 //   SCWALK_DARK=1               in dark colours
 //   SCWALK_TEXT=<category>      text size, such as UICTContentSizeCategoryAccessibilityL
@@ -20,6 +21,7 @@
 
 #import "SCCommandPages.h"
 #import "SCEditor.h"
+#import "SCLanguage.h"
 #include "SCLayout.h"
 
 static BOOL gGame, gKeepPictures;
@@ -68,13 +70,38 @@ static UIScrollView *scrollIn(UIView *view) {
     return nil;
 }
 
+static NSString *const kNameGiven = @"换弹";        // by the player, in whatever language
+
+// In both languages: names of things, and the row where the language is chosen.
+static void checkLanguage(NSString *text, NSString *path) {
+    static NSRegularExpression *chinese, *english;
+    if (!chinese) {
+        chinese = [NSRegularExpression regularExpressionWithPattern:@"[\\u3000-\\u303f\\u4e00-\\u9fff\\uff00-\\uffef]" options:0 error:nil];
+        english = [NSRegularExpression regularExpressionWithPattern:@"\\b[A-Za-z]{4,}\\b" options:0 error:nil];
+    }
+    if (!text.length || [text containsString:@"语言"] || [text containsString:@"中文"]) return;
+    BOOL inEnglish = SCLanguageNow() == SCLanguageEnglish;
+    for (NSString *name in inEnglish ? @[kNameGiven] : @[@"Steam", @"Controller", @"Xbox", @"Elite", @"DualSense", @"LiveContainer", @"SCTweak", @"English", @"Joy-Con", @"ABXY", @"iPad", @"View", @"Menu"]) {
+        text = [text stringByReplacingOccurrencesOfString:name withString:@""];
+    }
+    if ([(inEnglish ? chinese : english) firstMatchInString:text options:0 range:NSMakeRange(0, text.length)]) problem(path, @"in the other language: \"%@\"", text);
+}
+
+// The system gives its symbols and its own parts names in its own language.
+static BOOL namedBySystem(UIView *view) {
+    return [view isKindOfClass:[UIImageView class]] || [view isKindOfClass:[UIToolbar class]] || [view isKindOfClass:[UINavigationBar class]] ||
+           [NSStringFromClass([view class]) hasPrefix:@"_"];
+}
+
 static void check(UIView *view, UIView *page, NSString *path) {
     if (view.hidden || view.alpha < 0.01 || view.bounds.size.width == 0) return;
+    if (!namedBySystem(view)) checkLanguage(view.accessibilityLabel, [NSString stringWithFormat:@"%@ (%@)", path, NSStringFromClass([view class])]);
     CGRect at = [view convertRect:view.bounds toView:page];
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *label = (UILabel *)view;
         NSString *text = label.text;
         if (text.length) {
+            checkLanguage(text, path);
             if ([text containsString:@"(null)"] || [text containsString:@"?"]) problem(path, @"a name is missing: \"%@\"", text);
             if ([view.superview isKindOfClass:[UIButton class]] && label.bounds.size.height > view.superview.bounds.size.height + 1) {
                 problem(path, @"does not fit on its button: \"%@\"", text);
@@ -113,6 +140,7 @@ static void lookAt(UIViewController *page, NSString *path) {
         NSString *kind = NSStringFromClass([page class]);
         gPages[kind] = @(gPages[kind].integerValue + 1);
         if (!page.title.length) problem(path, @"the page has no title");
+        checkLanguage(page.title, path);
         // As tall as what is on it, so that every row is there to be looked at.
         UIScrollView *scroll = scrollIn(page.view);
         for (int round = 0; round < 3; round++) {
@@ -235,12 +263,12 @@ static void useControls(SCRow *row, NSString *path) {
 static NSArray<dispatch_block_t> *doorsOf(SCRow *row, UIView *view) {
     NSMutableArray<dispatch_block_t> *doors = [NSMutableArray array];
     if (row.action && !row.buttonLike && !row.destructive && !row.placeholder) [doors addObject:^{ row.action(view); }];
-    else if (row.action && [row.value hasPrefix:@"添加"]) [doors addObject:^{ row.action(view); }];
+    else if (row.action && [row.value isEqualToString:SCText(@"添加指令", @"Add Command")]) [doors addObject:^{ row.action(view); }];
     if (row.gearAction) [doors addObject:^{ row.gearAction(view); }];
     for (UIMenuElement *part in row.gearMenu.children) {
         if (![part isKindOfClass:[UIMenu class]]) continue;
         for (UIMenuElement *item in ((UIMenu *)part).children) {
-            if (![item isKindOfClass:[UIAction class]] || ![item.title hasSuffix:@"…"] || [item.title hasPrefix:@"命名"]) continue;
+            if (![item isKindOfClass:[UIAction class]] || ![item.title hasSuffix:@"…"] || [item.title isEqualToString:SCText(@"命名…", @"Rename…")]) continue;
             UIAction *action = (UIAction *)item;
             if (action.attributes & UIMenuElementAttributesDisabled) continue;
             if (@available(iOS 16.0, *)) [doors addObject:^{ [action performWithSender:nil target:nil]; }];
@@ -359,18 +387,19 @@ static UIButton *buttonTitled(UIView *view, NSString *title) {
 // A page about a command knows it by its place in the list, which is the next one's when the
 // command is taken away. No such page may be left, on top or on the way back.
 static void checkRemoval(SCFormController *(^homeWith)(NSString *text)) {
-    static NSString *const kRemove = @"移除这个指令";
+    NSString *remove = SCText(@"移除这个指令", @"Remove This Command");
     NSString *three = @"mapL4 = a | long: b | double: y";
-    NSString *settings = @"mapL4>设置…", *timing = @"mapL4>看按下时的效果…";
+    NSString *settings = SCText(@"mapL4>设置…", @"mapL4>Settings…"), *timing = SCText(@"mapL4>看按下时的效果…", @"mapL4>Show It Over Time…");
+    NSString *overTime = SCText(@"看按下时的效果", @"Show It Over Time"), *presses = SCText(@"按什么", @"Presses");
     // The way there, the page it has to end on (counted from the first), and what is left.
     NSArray<NSArray *> *ways = @[
         @[@[@"page.buttons", @"mapL4.1"], @1, @"a | double: y"],
         @[@[@"page.buttons", settings], @1, @"long: b | double: y"],
-        @[@[@"page.buttons", settings, @"按什么"], @1, @"long: b | double: y"],
+        @[@[@"page.buttons", settings, presses], @1, @"long: b | double: y"],
         @[@[@"page.buttons", timing, @"B"], @2, @"a | double: y"],
-        @[@[@"page.buttons", timing, @"B", @"按什么"], @2, @"a | double: y"],
-        @[@[@"page.buttons", settings, @"看按下时的效果", @"Y"], @1, @"a | long: b"],
-        @[@[@"page.buttons", settings, @"看按下时的效果", @"Y", @"按什么"], @1, @"a | long: b"],
+        @[@[@"page.buttons", timing, @"B", presses], @2, @"a | double: y"],
+        @[@[@"page.buttons", settings, overTime, @"Y"], @1, @"a | long: b"],
+        @[@[@"page.buttons", settings, overTime, @"Y", presses], @1, @"a | long: b"],
     ];
     for (NSArray *way in ways) {
         NSString *path = [NSString stringWithFormat:@"remove: %@", [way[0] componentsJoinedByString:@" > "]];
@@ -387,9 +416,9 @@ static void checkRemoval(SCFormController *(^homeWith)(NSString *text)) {
             UIViewController *page = gNav.topViewController;
             // Tapped twice in a row, as an impatient thumb does.
             if ([page respondsToSelector:@selector(buildSections)]) {
-                for (SCRow *row in rowsOf((SCFormController *)page)) if ([row.title isEqualToString:kRemove]) { row.action(page.view); row.action(page.view); return; }
+                for (SCRow *row in rowsOf((SCFormController *)page)) if ([row.title isEqualToString:remove]) { row.action(page.view); row.action(page.view); return; }
             }
-            UIButton *button = buttonTitled(page.view, kRemove);
+            UIButton *button = buttonTitled(page.view, remove);
             [button sendActionsForControlEvents:UIControlEventTouchUpInside];
             [button sendActionsForControlEvents:UIControlEventTouchUpInside];
         });
@@ -410,6 +439,95 @@ static void checkRemoval(SCFormController *(^homeWith)(NSString *text)) {
             checkViews((SCFormController *)top, [path stringByAppendingString:@", then more"]);
         });
     }
+}
+
+#pragma mark - The test app around it
+
+static UIView *viewNamed(UIView *view, NSString *identifier) {
+    if ([view.accessibilityIdentifier isEqualToString:identifier]) return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = viewNamed(child, identifier);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIViewController *appsScreen(void) {
+    for (UIWindow *window in gWindow.windowScene.windows) if (window != gWindow && viewNamed(window, @"showSettings")) return window.rootViewController;
+    return nil;
+}
+
+static void checkButton(UIView *screen, NSString *identifier, NSString *title) {
+    UIButton *button = (UIButton *)viewNamed(screen, identifier);
+    NSString *now = [button isKindOfClass:[UIButton class]] ? button.configuration.title : nil;
+    if ([now isEqualToString:title]) passed([NSString stringWithFormat:@"the app's button %@ says \"%@\"", identifier, title]);
+    else problem(@"the app", @"the button %@ says \"%@\", not \"%@\"", identifier, now, title);
+}
+
+static void checkFirstScreen(void) {
+    usleep(500000);     // it looks ten times a second
+    onMain(^{
+        UIView *screen = appsScreen().view;
+        checkButton(screen, @"showSettings", SCText(@"按键映射 / 生成插件", @"Controller Layout / Make the Tweak"));
+        checkButton(screen, @"testRumble", SCText(@"震动测试", @"Test Rumble"));
+        checkButton(screen, @"recenter", SCText(@"陀螺仪圆点回中", @"Recenter the Gyro Dot"));
+        for (NSString *button in @[@"showSettings", @"testRumble", @"recenter", @"language"]) check(viewNamed(screen, button), screen, @"the app's first screen");
+        // In Chinese it is full of the names of things.
+        NSString *seen = ((UILabel *)viewNamed(screen, @"seen")).text;
+        if (![seen containsString:SCText(@"最近发生的事", @"EVENTS")]) problem(@"the app", @"what a game sees is not told in the language: %@", seen);
+        if (SCLanguageNow() == SCLanguageEnglish) checkLanguage(seen, @"the app's first screen");
+    });
+}
+
+// The language can be chosen on the app's first screen and in its editor, and each shows what
+// was chosen in the other.
+static void checkApp(void) {
+    static NSString *const kKept = @"SCTweakConfiguration";
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id before = [defaults objectForKey:kKept];
+    BOOL english = SCLanguageNow() == SCLanguageEnglish;
+    onMain(^{
+        UIMenu *menu = ((UIButton *)viewNamed(appsScreen().view, @"language")).menu;
+        if (menu.children.count != 3) { problem(@"the app", @"there are %lu languages to choose from", (unsigned long)menu.children.count); return; }
+        if (@available(iOS 16.0, *)) [(UIAction *)menu.children[english ? 2 : 1] performWithSender:nil target:nil];
+    });
+    checkFirstScreen();
+    __block UINavigationController *editor = nil;
+    onMain(^{
+        [(UIButton *)viewNamed(appsScreen().view, @"showSettings") sendActionsForControlEvents:UIControlEventTouchUpInside];
+        editor = (UINavigationController *)appsScreen().presentedViewController;
+    });
+    if (![editor isKindOfClass:[UINavigationController class]]) { problem(@"the app", @"its editor does not open"); return; }
+    usleep(700000);
+    for (int round = 0; round < 2; round++) {
+        onMain(^{
+            SCFormController *home = editor.viewControllers.firstObject;
+            NSString *title = SCText(@"手柄映射", @"Controller Layout");
+            if ([home.title isEqualToString:title]) passed([NSString stringWithFormat:@"the app's editor is called \"%@\"", title]);
+            else problem(@"the app", @"its editor is called \"%@\", not \"%@\"", home.title, title);
+            checkButton(editor.view, @"makeDylib", SCText(@"生成 SCTweak.dylib…", @"Make SCTweak.dylib…"));
+            check(editor.view, editor.view, @"the app's editor");
+            if (round) return;
+            for (SCRow *row in rowsOf(home)) if ([row.identifier isEqualToString:@"language"]) row.action(home.view);
+        });
+        if (round) break;
+        usleep(700000);
+        onMain(^{
+            SCFormController *choices = (SCFormController *)editor.topViewController;
+            SCRow *row = ends(choices, @"ChoicePage") ? rowsOf(choices)[english ? 1 : 2] : nil;
+            if (row) row.action(choices.view);
+            else problem(@"the app", @"the row with the language leads to %@", NSStringFromClass([choices class]));
+        });
+        SCLanguageChoose(english ? @"zh" : @"en");
+        usleep(700000);
+    }
+    checkFirstScreen();
+    onMain(^{
+        [editor dismissViewControllerAnimated:NO completion:nil];
+        if (before) [defaults setObject:before forKey:kKept];
+        else [defaults removeObjectForKey:kKept];
+    });
+    SCLanguageChoose(english ? @"en" : @"zh");
 }
 
 #pragma mark - The walk
@@ -472,6 +590,7 @@ static void walk(void) {
             gSettings = [settingsClass new];
             NSMutableArray<NSString *> *problems = [NSMutableArray array];
             [gSettings applyConfigurationText:text problems:problems];
+            [gSettings setOption:@"language" value:SCText(@"zh", @"en")];
             for (NSString *line in problems) problem(gWhere, @"not understood: %@", line);
             SCEditor *editor = [[editorClass alloc] initWithSettings:gSettings inGame:gGame host:host];
             home = [editor homePage];
@@ -486,10 +605,11 @@ static void walk(void) {
         visit(homeWith(scenario[1]), scenario[0], 5);
     }
     if (host.changes == 0) problem(@"end", @"the host was never told of a change");
+    if (!gGame) checkApp();
 }
 
 static void finish(BOOL whole) {
-    NSDictionary *report = @{ @"finished": @(whole), @"pages": gPages, @"controls": @(gControls), @"scrolled": @(gScrolled), @"problems": gProblems, @"passed": gPassed, @"pictures": @(gPictures),
+    NSDictionary *report = @{ @"finished": @(whole), @"language": SCText(@"zh", @"en"), @"pages": gPages, @"controls": @(gControls), @"scrolled": @(gScrolled), @"problems": gProblems, @"passed": gPassed, @"pictures": @(gPictures),
                               @"seconds": @(round(-gStarted.timeIntervalSinceNow * 10) / 10), @"width": @(gWidth), @"game": @(gGame) };
     NSData *data = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
     [data writeToFile:[gFolder stringByAppendingPathComponent:@"report.json"] atomically:YES];
@@ -547,6 +667,7 @@ __attribute__((constructor)) static void load(void) {
     if (!environment(@"SCWALK")) return;
     gGame = environment(@"SCWALK_GAME") != nil;
     gKeepPictures = environment(@"SCWALK_PICTURES") != nil;
+    SCLanguageChoose(environment(@"SCWALK_LANGUAGE") ?: @"zh");
     if (environment(@"SCWALK_WIDTH").doubleValue >= 200) gWidth = environment(@"SCWALK_WIDTH").doubleValue;
     gProblems = [NSMutableArray array];
     gPassed = [NSMutableArray array];

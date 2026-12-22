@@ -3,6 +3,7 @@
 #import "SCEditor.h"
 
 #import "SCCommandPages.h"
+#import "SCLanguage.h"
 #import "SCLayoutTitles.h"
 #import "SCSurfaceView.h"
 
@@ -30,6 +31,8 @@
 
 #pragma mark - The editor
 
+static NSString *homeTitle(void) { return SCText(@"手柄映射", @"Controller Layout"); }
+
 @implementation SCEditor
 
 - (instancetype)initWithSettings:(SCTweakSettings *)settings inGame:(BOOL)inGame host:(id<SCEditorHost>)host {
@@ -37,14 +40,18 @@
         _settings = settings;
         _inGame = inGame;
         _host = host;
+        SCLanguageChoose([settings valueOfOption:@"language"]);
     }
     return self;
 }
 
-- (SCFormController *)homePage { return [[SCHomePage alloc] initWithEditor:self title:@"手柄映射"]; }
+- (SCFormController *)homePage { return [[SCHomePage alloc] initWithEditor:self title:homeTitle()]; }
 
 - (void)changed { [self changing:YES]; }
-- (void)changing:(BOOL)finished { [_host editorChangedSettings:finished]; }
+- (void)changing:(BOOL)finished {
+    SCLanguageChoose([_settings valueOfOption:@"language"]);
+    [_host editorChangedSettings:finished];
+}
 
 - (void)changeCommandsOf:(SCInput)input with:(void (^)(SCCommandList *))change {
     SCCommandList list;
@@ -91,7 +98,7 @@ static UIViewController *behaviorPage(SCEditor *editor, SCSource source) {
         [details addObject:SCBehaviorDetail(source, behaviors[i])];
         [values addObject:@(behaviors[i])];
     }
-    return [[SCChoicePage alloc] initWithEditor:editor title:[SCSourceTitle(source) stringByAppendingString:@"的用法"]
+    return [[SCChoicePage alloc] initWithEditor:editor title:[NSString stringWithFormat:SCText(@"%@的用法", @"%@ Behavior"), SCSourceTitle(source)]
                                         choices:titles details:details selected:selected chosen:^(NSInteger index) {
         SCLayoutSetBehavior(editor.settings.layout, source, (SCBehavior)values[(NSUInteger)index].intValue);
         [editor changed];
@@ -204,7 +211,8 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
     row.identifier = key;
     row.detail = option.detail;
     if (editor.inGame && option.needsRestart) {
-        row.detail = [NSString stringWithFormat:@"%@重新打开游戏后生效", option.detail ? [option.detail stringByAppendingString:@"；"] : @""];
+        NSString *later = SCText(@"重新打开游戏后生效", @"Takes effect when the game is opened again");
+        row.detail = option.detail ? [NSString stringWithFormat:SCText(@"%@；%@", @"%@. %@"), option.detail, later] : later;
     }
     row.changed = ![value isEqualToString:option.defaultValue];
     row.reset = ^{ set(nil); };
@@ -213,13 +221,18 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
 
 #pragma mark - Home
 
+static NSString *changesText(NSInteger changes) {
+    if (!changes) return nil;
+    return changes == 1 ? SCText(@"1 处改动", @"1 Change") : [NSString stringWithFormat:SCText(@"%ld 处改动", @"%ld Changes"), (long)changes];
+}
+
 @implementation SCHomePage
 
 - (SCRow *)pageRow:(NSString *)title symbol:(NSString *)symbol detail:(NSString *)detail sources:(NSArray<NSNumber *> *)sources {
     SCEditor *editor = self.editor;
     NSInteger changes = 0;
     for (NSNumber *source in sources) changes += [editor.settings changesOfSource:(SCSource)source.intValue];
-    SCRow *row = [SCRow title:title value:changes ? [NSString stringWithFormat:@"%ld 处改动", (long)changes] : nil
+    SCRow *row = [SCRow title:title value:changesText(changes)
                         opens:^{ return [[SCSourcesPage alloc] initWithEditor:editor title:title sources:sources]; } from:self];
     row.changed = changes > 0;
     row.symbol = symbol;
@@ -233,7 +246,7 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
     SCOptionSection *section = [SCTweakSettings optionSections][index];
     NSInteger changes = 0;
     for (SCOption *option in section.options) changes += ![[editor.settings valueOfOption:option.key] isEqualToString:option.defaultValue];
-    SCRow *row = [SCRow title:section.title value:changes ? [NSString stringWithFormat:@"%ld 处改动", (long)changes] : nil
+    SCRow *row = [SCRow title:section.title value:changesText(changes)
                         opens:^{ return [[SCOptionsPage alloc] initWithEditor:editor section:section]; } from:self];
     row.changed = changes > 0;
     row.symbol = symbol;
@@ -243,7 +256,7 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
 }
 
 - (SCRow *)laterRow:(NSString *)title symbol:(NSString *)symbol {
-    SCRow *row = [SCRow title:title value:@"以后的版本" action:nil];
+    SCRow *row = [SCRow title:title value:SCText(@"以后的版本", @"In a Later Version") action:nil];
     row.symbol = symbol;
     row.dimmed = YES;
     return row;
@@ -253,52 +266,63 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
     SCEditor *editor = self.editor;
     SCTweakSettings *settings = editor.settings;
     id<SCEditorHost> host = editor.host;
+    self.title = homeTitle();       // the language is changed on this page
     NSMutableArray<SCFormSection *> *sections = [NSMutableArray array];
     if ([host respondsToSelector:@selector(editorTopSections:)]) [sections addObjectsFromArray:[host editorTopSections:self]];
 
     NSMutableArray<SCRow *> *quick = [NSMutableArray array];
     SCLayoutTemplate *template = settings.currentTemplate;
-    SCRow *templates = [SCRow title:@"模板" value:template ? template.title : @"自己改过的"
-                              opens:^{ return [[SCTemplatesPage alloc] initWithEditor:editor title:@"模板"]; } from:self];
+    SCRow *templates = [SCRow title:SCText(@"模板", @"Template") value:template ? template.title : SCText(@"自己改过的", @"Your Own")
+                              opens:^{ return [[SCTemplatesPage alloc] initWithEditor:editor title:SCText(@"模板", @"Templates")]; } from:self];
     templates.identifier = @"templates";
     [quick addObject:templates];
-    [quick addObject:behaviorRow(self, SCSourceRightPad, @"右触控板")];
+    [quick addObject:behaviorRow(self, SCSourceRightPad, SCSourceTitle(SCSourceRightPad))];
     if (settings.layout->behavior[SCSourceRightPad] == SCBehaviorAsJoystick) {
         SCRow *speed = settingRow(self, SCSourceRightPad, SCSetSensitivity, nil);
-        speed.title = @"转视角的灵敏度";
+        speed.title = SCText(@"转视角的灵敏度", @"Camera Sensitivity");
         speed.detail = nil;
         [quick addObject:speed];
     }
-    [quick addObject:behaviorRow(self, SCSourceLeftPad, @"左触控板")];
+    [quick addObject:behaviorRow(self, SCSourceLeftPad, SCSourceTitle(SCSourceLeftPad))];
     for (int input = SCInputL4; input <= SCInputR5; input++) [quick addObjectsFromArray:SCInputRows(self, (SCInput)input)];
-    [sections addObject:[SCFormSection header:@"快捷设置"
-                                       footer:@"点名称选要按的键，点齿轮设置长按、双击、连发等。背键默认是它们自己的信号，很多游戏不认识，映射到普通按键就能用。"
+    [sections addObject:[SCFormSection header:SCText(@"快捷设置", @"Quick Settings")
+                                       footer:SCText(@"点名称选要按的键，点齿轮设置长按、双击、连发等。背键默认是它们自己的信号，很多游戏不认识，映射到普通按键就能用。",
+                                                     @"Tap a name to choose what it presses, and the gear for long press, double press, turbo and more. By default the back buttons send signals of their own, which many games do not know. Mapped to ordinary buttons they work everywhere.")
                                          rows:quick]];
 
-    [sections addObject:[SCFormSection header:@"编辑布局" footer:nil rows:@[
-        [self pageRow:@"按键" symbol:@"circle.grid.cross" detail:@"ABXY、肩键、背键、握把、菜单键" sources:@[@(SCSourceButtons)]],
-        [self pageRow:@"十字键" symbol:@"dpad" detail:nil sources:@[@(SCSourceDpad)]],
-        [self pageRow:@"扳机" symbol:@"arrow.down.to.line" detail:@"行程、轻扣、扣到底" sources:@[@(SCSourceRightTrigger), @(SCSourceLeftTrigger)]],
-        [self pageRow:@"摇杆" symbol:@"l.joystick" detail:@"死区、曲线、按下和触摸" sources:@[@(SCSourceRightStick), @(SCSourceLeftStick)]],
-        [self pageRow:@"触控板" symbol:@"rectangle.dashed" detail:@"滑动、摇杆、十字键或按键" sources:@[@(SCSourceRightPad), @(SCSourceLeftPad)]],
-        [self optionsRow:2 symbol:@"gyroscope" detail:@"独立的体感输入"],
-        [self laterRow:@"虚拟菜单" symbol:@"circle.grid.3x3"],
-        [self laterRow:@"动作集" symbol:@"square.stack.3d.up"],
+    [sections addObject:[SCFormSection header:SCText(@"编辑布局", @"Edit Layout") footer:nil rows:@[
+        [self pageRow:SCSourceTitle(SCSourceButtons) symbol:@"circle.grid.cross"
+               detail:SCText(@"ABXY、肩键、背键、握把、菜单键", @"ABXY, bumpers, back buttons, grips, menu buttons") sources:@[@(SCSourceButtons)]],
+        [self pageRow:SCSourceTitle(SCSourceDpad) symbol:@"dpad" detail:nil sources:@[@(SCSourceDpad)]],
+        [self pageRow:SCText(@"扳机", @"Triggers") symbol:@"arrow.down.to.line"
+               detail:SCText(@"行程、轻扣、扣到底", @"Range, soft pull, full pull") sources:@[@(SCSourceRightTrigger), @(SCSourceLeftTrigger)]],
+        [self pageRow:SCText(@"摇杆", @"Sticks") symbol:@"l.joystick"
+               detail:SCText(@"死区、曲线、按下和触摸", @"Dead zone, curve, click and touch") sources:@[@(SCSourceRightStick), @(SCSourceLeftStick)]],
+        [self pageRow:SCText(@"触控板", @"Trackpads") symbol:@"rectangle.dashed"
+               detail:SCText(@"滑动、摇杆、十字键或按键", @"Sliding, stick, d-pad or buttons") sources:@[@(SCSourceRightPad), @(SCSourceLeftPad)]],
+        [self optionsRow:2 symbol:@"gyroscope" detail:SCText(@"独立的体感输入", @"Motion input of its own")],
+        [self laterRow:SCText(@"虚拟菜单", @"Virtual Menus") symbol:@"circle.grid.3x3"],
+        [self laterRow:SCText(@"动作集", @"Action Sets") symbol:@"square.stack.3d.up"],
     ]]];
-    [sections addObject:[SCFormSection header:@"手柄" footer:nil rows:@[
-        [self optionsRow:0 symbol:@"gamecontroller" detail:@"游戏里显示为什么、死区、悬浮菜单"],
-        [self optionsRow:1 symbol:@"waveform" detail:@"游戏震动和触控板震感"],
+    SCRow *language = optionRow(self, [SCTweakSettings optionForKey:@"language"]);
+    language.symbol = @"globe";
+    [sections addObject:[SCFormSection header:SCText(@"手柄", @"Controller") footer:nil rows:@[
+        [self optionsRow:0 symbol:@"gamecontroller" detail:SCText(@"游戏里显示为什么、死区、悬浮菜单", @"What games see, dead zone, floating menu")],
+        [self optionsRow:1 symbol:@"waveform" detail:SCText(@"游戏震动和触控板震感", @"Game rumble and trackpad haptics")],
+        language,
     ]]];
 
     __weak SCHomePage *weakSelf = self;
-    SCRow *copy = [SCRow button:@"复制全部设置" action:^(UIView *source) {
+    SCRow *copy = [SCRow button:SCText(@"复制全部设置", @"Copy All Settings") action:^(UIView *source) {
         [UIPasteboard generalPasteboard].string = settings.configurationText;
-        [weakSelf alert:@"已复制" message:@"在测试 App 或别的游戏的悬浮菜单里选“粘贴设置”，就能用上同样的设置。"];
+        [weakSelf alert:SCText(@"已复制", @"Copied")
+                message:SCText(@"在测试 App 或别的游戏的悬浮菜单里选“粘贴设置”，就能用上同样的设置。",
+                               @"Choose “Paste Settings” in the test app or in the floating menu of another game to use the same settings there.")];
     }];
-    SCRow *paste = [SCRow button:@"粘贴设置" action:^(UIView *source) { [weakSelf paste]; }];
+    SCRow *paste = [SCRow button:SCText(@"粘贴设置", @"Paste Settings") action:^(UIView *source) { [weakSelf paste]; }];
     copy.identifier = @"copy";
     paste.identifier = @"paste";
-    [sections addObject:[SCFormSection header:@"搬到别处" footer:nil rows:@[copy, paste]]];
+    [sections addObject:[SCFormSection header:SCText(@"搬到别处", @"Take Them Elsewhere") footer:nil rows:@[copy, paste]]];
     if ([host respondsToSelector:@selector(editorBottomSections:)]) [sections addObjectsFromArray:[host editorBottomSections:self]];
     return sections;
 }
@@ -311,21 +335,25 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
     // Text that is something else altogether has no line that is understood.
     BOOL ours = [text containsString:@"SCTweak"] || ![pasted isEqualToSettings:[SCTweakSettings new]];
     if (!text.length || !ours) {
-        [self alert:@"剪贴板里没有手柄设置" message:@"先在测试 App 或别的游戏的悬浮菜单里选“复制全部设置”。"];
+        [self alert:SCText(@"剪贴板里没有手柄设置", @"No Controller Settings on the Clipboard")
+            message:SCText(@"先在测试 App 或别的游戏的悬浮菜单里选“复制全部设置”。",
+                           @"Choose “Copy All Settings” in the test app or in the floating menu of another game first.")];
         return;
     }
-    NSString *message = @"现在的全部设置会被替换。";
+    NSString *message = SCText(@"现在的全部设置会被替换。", @"All present settings are replaced.");
     if (problems.count) {
         NSArray *shown = problems.count > 5 ? [problems subarrayWithRange:NSMakeRange(0, 5)] : problems;
-        message = [message stringByAppendingFormat:@"\n有 %lu 行没看懂，会跳过：\n%@", (unsigned long)problems.count, [shown componentsJoinedByString:@"\n"]];
+        message = [message stringByAppendingFormat:SCText(@"\n有 %lu 行没看懂，会跳过：\n%@", @"\nLines that are not understood and are left out: %lu\n%@"), (unsigned long)problems.count, [shown componentsJoinedByString:@"\n"]];
     }
     __weak SCHomePage *weakSelf = self;
-    [self confirm:@"使用剪贴板里的设置？" message:message action:@"使用" destructive:NO then:^{
+    [self confirm:SCText(@"使用剪贴板里的设置？", @"Use the Settings on the Clipboard?") message:message action:SCText(@"使用", @"Use") destructive:NO then:^{
         SCEditor *editor = weakSelf.editor;
         SCTweakSettings *settings = editor.settings;
-        NSString *overlay = [settings valueOfOption:@"overlay"];
+        NSString *overlay = [settings valueOfOption:@"overlay"], *language = [settings valueOfOption:@"language"];
         [settings resetToDefaults];
         [settings applyConfigurationText:text problems:nil];
+        // Whoever made them may read another language than whoever uses them.
+        [settings setOption:@"language" value:language];
         // Switched off inside a game, the menu could not be switched on again there.
         if (editor.inGame && [[settings valueOfOption:@"overlay"] isEqualToString:@"off"]) [settings setOption:@"overlay" value:overlay];
         [editor changed];
@@ -352,14 +380,16 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
                 [weakSelf.navigationController popViewControllerAnimated:YES];
             };
             if (settings.currentTemplate) use();
-            else [weakSelf confirm:[NSString stringWithFormat:@"换成“%@”？", template.title] message:@"你自己改过的布局会被替换。陀螺仪、震动等其他设置不变。"
-                            action:@"换" destructive:YES then:use];
+            else [weakSelf confirm:[NSString stringWithFormat:SCText(@"换成“%@”？", @"Change to “%@”?"), template.title]
+                           message:SCText(@"你自己改过的布局会被替换。陀螺仪、震动等其他设置不变。",
+                                          @"The layout you changed yourself is replaced. Gyro, rumble and the other settings stay as they are.")
+                            action:SCText(@"换", @"Change") destructive:YES then:use];
         }];
         row.detail = template.detail;
         row.checked = template == current;
         [rows addObject:row];
     }
-    return @[[SCFormSection header:nil footer:@"选一个最接近的开始，再改成自己的。" rows:rows]];
+    return @[[SCFormSection header:nil footer:SCText(@"选一个最接近的开始，再改成自己的。", @"Start with the closest one and make it your own.") rows:rows]];
 }
 
 @end
@@ -453,18 +483,23 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
 
 - (NSArray<SCFormSection *> *)buttonSections {
     return @[
-        [self header:@"主按键" footer:nil inputs:@[@(SCInputA), @(SCInputB), @(SCInputX), @(SCInputY)]],
-        [self header:@"肩键" footer:nil inputs:@[@(SCInputLB), @(SCInputRB)]],
-        [self header:@"背键" footer:@"默认是背键自己的信号（Elite 手柄的拨片），很多游戏不认识。" inputs:@[@(SCInputL4), @(SCInputR4), @(SCInputL5), @(SCInputR5)]],
-        [self header:@"握把" footer:@"手掌贴着握把时就算按下。" inputs:@[@(SCInputLGrip), @(SCInputRGrip)]],
-        [self header:@"菜单键" footer:@"“…”键默认打开和收起游戏里的悬浮菜单。" inputs:@[@(SCInputView), @(SCInputMenu), @(SCInputSteam), @(SCInputQAM)]],
+        [self header:SCText(@"主按键", @"Face Buttons") footer:nil inputs:@[@(SCInputA), @(SCInputB), @(SCInputX), @(SCInputY)]],
+        [self header:SCText(@"肩键", @"Bumpers") footer:nil inputs:@[@(SCInputLB), @(SCInputRB)]],
+        [self header:SCText(@"背键", @"Back Buttons")
+              footer:SCText(@"默认是背键自己的信号（Elite 手柄的拨片），很多游戏不认识。",
+                            @"By default they send signals of their own, the paddles of an Elite controller, which many games do not know.")
+              inputs:@[@(SCInputL4), @(SCInputR4), @(SCInputL5), @(SCInputR5)]],
+        [self header:SCText(@"握把", @"Grips") footer:SCText(@"手掌贴着握把时就算按下。", @"Pressed while a hand is on the grip.") inputs:@[@(SCInputLGrip), @(SCInputRGrip)]],
+        [self header:SCText(@"菜单键", @"Menu Buttons")
+              footer:SCText(@"“…”键默认打开和收起游戏里的悬浮菜单。", @"By default the “…” button opens and closes the floating menu in a game.")
+              inputs:@[@(SCInputView), @(SCInputMenu), @(SCInputSteam), @(SCInputQAM)]],
     ];
 }
 
 - (SCFormSection *)sectionOf:(SCSource)source {
     SCLayout *layout = self.editor.settings.layout;
     SCBehavior behavior = (SCBehavior)layout->behavior[source];
-    NSMutableArray<SCRow *> *rows = [NSMutableArray arrayWithObject:behaviorRow(self, source, @"用法")];
+    NSMutableArray<SCRow *> *rows = [NSMutableArray arrayWithObject:behaviorRow(self, source, SCText(@"用法", @"Behavior"))];
     // The directions first, then the click, the touch and the ring.
     NSMutableArray<NSNumber *> *inputs = [NSMutableArray array];
     NSUInteger directions = 0;
@@ -495,7 +530,7 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
 }
 
 - (instancetype)initWithEditor:(SCEditor *)editor source:(SCSource)source {
-    if ((self = [super initWithEditor:editor title:[SCSourceTitle(source) stringByAppendingString:@"的设置"]])) {
+    if ((self = [super initWithEditor:editor title:[NSString stringWithFormat:SCText(@"%@的设置", @"%@ Settings"), SCSourceTitle(source)]])) {
         _source = source;
         _picture = [[SCSurfaceView alloc] initWithSource:source controls:editor.controls];
     }
@@ -541,7 +576,7 @@ static SCRow *optionRow(SCEditorPage *page, SCOption *option) {
         if (rows.count) [sections addObject:[SCFormSection header:group.title footer:nil rows:rows]];
     }
     if (changes) {
-        SCRow *all = [SCRow button:@"全部恢复默认" action:^(UIView *view) {
+        SCRow *all = [SCRow button:SCText(@"全部恢复默认", @"Reset All to Default") action:^(UIView *view) {
             // Which settings matter depends on their values: decided before the first one changes.
             BOOL shown[SCSettingCount];
             for (int setting = 0; setting < SCSettingCount; setting++) shown[setting] = SCSettingApplies(layout, source, (SCSettingID)setting);

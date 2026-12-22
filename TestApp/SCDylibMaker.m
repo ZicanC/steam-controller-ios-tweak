@@ -4,6 +4,8 @@
 
 #import <mach-o/loader.h>
 
+#import "SCLanguage.h"
+
 #include "SCEmbeddedSettings.h"
 
 static const NSUInteger kMagicLength = sizeof(SC_EMBEDDED_MAGIC) - 1;
@@ -36,15 +38,15 @@ static NSUInteger findBlock(NSData *dylib, NSUInteger *count) {
 // signature the check fails, and LiveContainer signs the copy before the game starts.
 // Returns NO (and leaves `data` alone) when the layout is not what this expects.
 static BOOL stripCodeSignature(NSMutableData *data, NSString **error) {
-    if (data.length < sizeof(struct mach_header_64)) { if (error) *error = @"文件太小，不是插件。"; return NO; }
+    if (data.length < sizeof(struct mach_header_64)) { if (error) *error = SCText(@"文件太小，不是插件。", @"The file is too small to be the tweak."); return NO; }
     uint8_t *base = data.mutableBytes;
     struct mach_header_64 *header = (struct mach_header_64 *)base;
     if (header->magic != MH_MAGIC_64) {
-        if (error) *error = @"插件不是单一架构的 64 位文件，无法处理签名。";
+        if (error) *error = SCText(@"插件不是单一架构的 64 位文件，无法处理签名。", @"The tweak is not a 64-bit file for one architecture, so its signature cannot be removed.");
         return NO;
     }
     uint64_t commandsEnd = sizeof(*header) + (uint64_t)header->sizeofcmds;
-    if (commandsEnd > data.length) { if (error) *error = @"插件的文件头已损坏。"; return NO; }
+    if (commandsEnd > data.length) { if (error) *error = SCText(@"插件的文件头已损坏。", @"The header of the tweak is damaged."); return NO; }
 
     struct linkedit_data_command *signature = NULL;
     struct segment_command_64 *linkedit = NULL;
@@ -53,7 +55,7 @@ static BOOL stripCodeSignature(NSMutableData *data, NSString **error) {
         struct load_command *command = (struct load_command *)cursor;
         if (cursor + sizeof(*command) > base + commandsEnd || command->cmdsize < sizeof(*command) ||
             cursor + command->cmdsize > base + commandsEnd) {
-            if (error) *error = @"插件的加载命令已损坏。";
+            if (error) *error = SCText(@"插件的加载命令已损坏。", @"The load commands of the tweak are damaged.");
             return NO;
         }
         if (command->cmd == LC_CODE_SIGNATURE && command->cmdsize >= sizeof(*signature)) {
@@ -69,7 +71,7 @@ static BOOL stripCodeSignature(NSMutableData *data, NSString **error) {
     if (!linkedit || end > data.length || start < linkedit->fileoff || end > linkedit->fileoff + linkedit->filesize ||
         end != linkedit->fileoff + linkedit->filesize) {
         // The signature is not the last thing in the file, as codesign always places it.
-        if (error) *error = @"插件的签名不在预期的位置，无法去掉。";
+        if (error) *error = SCText(@"插件的签名不在预期的位置，无法去掉。", @"The signature of the tweak is not where it should be and cannot be removed.");
         return NO;
     }
 
@@ -105,21 +107,21 @@ static BOOL stripCodeSignature(NSMutableData *data, NSString **error) {
     NSUInteger count = 0;
     NSUInteger start = findBlock(templateDylib, &count);
     if (count != 1) {
-        if (error) *error = count == 0 ? @"这个文件里没有设置区（不是本插件，或者版本太旧）。"
-                                       : @"这个文件里有不止一个设置区，无法确定写在哪里。";
+        if (error) *error = count == 0 ? SCText(@"这个文件里没有设置区（不是本插件，或者版本太旧）。", @"This file has no place for settings (it is not this tweak, or too old).")
+                                       : SCText(@"这个文件里有不止一个设置区，无法确定写在哪里。", @"This file has more than one place for settings, and it is not clear which one to write to.");
         return nil;
     }
     if (start + SC_EMBEDDED_CAPACITY > templateDylib.length) {
-        if (error) *error = @"设置区不完整（文件被截断了？）。";
+        if (error) *error = SCText(@"设置区不完整（文件被截断了？）。", @"The place for settings is not complete (has the file been cut short?).");
         return nil;
     }
     NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
     if (memchr(bytes.bytes, 0, bytes.length)) {
-        if (error) *error = @"设置里有不可见的零字符。";
+        if (error) *error = SCText(@"设置里有不可见的零字符。", @"The settings contain an invisible null character.");
         return nil;
     }
     if (bytes.length > [self capacity]) {
-        if (error) *error = [NSString stringWithFormat:@"设置太长：%lu 字节，最多 %lu 字节。",
+        if (error) *error = [NSString stringWithFormat:SCText(@"设置太长：%lu 字节，最多 %lu 字节。", @"The settings are too long: %lu bytes of %lu."),
                                                        (unsigned long)bytes.length, (unsigned long)[self capacity]];
         return nil;
     }

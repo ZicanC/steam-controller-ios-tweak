@@ -51,8 +51,7 @@ def fake_present(s):
           f"the fake controller is the one the game uses (vendor {s.get('vendor')!r}, {s['controllerCount']} controllers)")
     check(s.get("currentVendor") == FAKE_VENDOR, f"+current is the fake (got {s.get('currentVendor')!r})")
     check(s.get("hasExtendedGamepad"), "it has an extended gamepad profile")
-    check(any(FAKE_VENDOR in e and "connect" in e for e in s["events"]),
-          f"a connect notification named it (events {s['events']})")
+    check(FAKE_VENDOR in s["connectedNames"], f"a connect notification named it (events {s['events']})")
 
 
 def motion_overridden(s):

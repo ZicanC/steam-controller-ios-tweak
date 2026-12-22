@@ -19,6 +19,7 @@
 #import <CoreMotion/CoreMotion.h>
 #import <CoreHaptics/CoreHaptics.h>
 
+#import "SCLanguage.h"
 #import "SCSettingsViewController.h"
 #import "SCTweakSettings.h"
 
@@ -56,6 +57,9 @@
 
 #pragma mark - View controller
 
+// What happened, told in the language that is chosen when it is looked at.
+typedef NSString *(^SCTold)(void);
+
 @interface SCTestViewController : UIViewController
 @end
 
@@ -63,11 +67,14 @@
     UILabel *_label;
     SCAimView *_aim;
     UIScrollView *_scroll;
+    UIButton *_reset, *_settings, *_rumble, *_language;
+    NSNumber *_shown;           // the SCLanguage the buttons are in
     CADisplayLink *_link;
     CMMotionManager *_motion;
     NSOperationQueue *_motionQueue;
 
-    NSMutableArray<NSString *> *_events;
+    NSMutableArray<SCTold> *_events;
+    NSMutableArray<NSString *> *_connectedNames;
     NSUInteger _connectNotes, _disconnectNotes, _currentNotes;
     NSUInteger _profileHandlerCalls, _elementHandlerCalls, _pressHandlerCalls;
     NSString *_lastHandlerElement;
@@ -88,6 +95,7 @@
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     _events = [NSMutableArray array];
+    _connectedNames = [NSMutableArray array];
     _lock = [NSLock new];
 
     _aim = [[SCAimView alloc] initWithFrame:CGRectZero];
@@ -95,31 +103,12 @@
     _aim.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_aim];
 
-    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
-    [reset setTitle:@"Recenter gyro dot" forState:UIControlStateNormal];
-    [reset addTarget:self action:@selector(recenter) forControlEvents:UIControlEventTouchUpInside];
-    reset.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:reset];
-
-    UIButtonConfiguration *filled = [UIButtonConfiguration filledButtonConfiguration];
-    filled.title = @"按键映射 / 生成插件";
-    filled.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
-    filled.imagePadding = 6;
-    UIButtonConfiguration *tinted = [UIButtonConfiguration tintedButtonConfiguration];
-    tinted.title = @"震动测试";
-    tinted.image = [UIImage systemImageNamed:@"waveform"];
-    tinted.imagePadding = 6;
-    UIButton *rumble = [UIButton buttonWithConfiguration:tinted primaryAction:nil];
-    [rumble addTarget:self action:@selector(testRumble) forControlEvents:UIControlEventTouchUpInside];
-    rumble.accessibilityIdentifier = @"testRumble";
-    rumble.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:rumble];
-
-    UIButton *settings = [UIButton buttonWithConfiguration:filled primaryAction:nil];
-    [settings addTarget:self action:@selector(showSettings) forControlEvents:UIControlEventTouchUpInside];
-    settings.accessibilityIdentifier = @"showSettings";
-    settings.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:settings];
+    _reset = [self button:[UIButtonConfiguration plainButtonConfiguration] symbol:nil name:@"recenter" action:@selector(recenter)];
+    _settings = [self button:[UIButtonConfiguration filledButtonConfiguration] symbol:@"slider.horizontal.3" name:@"showSettings" action:@selector(showSettings)];
+    _rumble = [self button:[UIButtonConfiguration tintedButtonConfiguration] symbol:@"waveform" name:@"testRumble" action:@selector(testRumble)];
+    _language = [self button:[UIButtonConfiguration tintedButtonConfiguration] symbol:@"globe" name:@"language" action:NULL];
+    _language.showsMenuAsPrimaryAction = YES;
+    [self showLanguage];
 
     _scroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
     _scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -129,7 +118,15 @@
     _label.numberOfLines = 0;
     _label.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     _label.translatesAutoresizingMaskIntoConstraints = NO;
+    _label.accessibilityIdentifier = @"seen";
     [_scroll addSubview:_label];
+
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[_settings, _rumble, _language, _reset]];
+    buttons.axis = UILayoutConstraintAxisVertical;
+    buttons.alignment = UIStackViewAlignmentLeading;
+    buttons.spacing = 12;
+    buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:buttons];
 
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -137,12 +134,9 @@
         [_aim.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
         [_aim.widthAnchor constraintEqualToConstant:200],
         [_aim.heightAnchor constraintEqualToConstant:200],
-        [reset.leadingAnchor constraintEqualToAnchor:_aim.trailingAnchor constant:16],
-        [reset.topAnchor constraintEqualToAnchor:_aim.topAnchor],
-        [settings.leadingAnchor constraintEqualToAnchor:reset.leadingAnchor],
-        [settings.topAnchor constraintEqualToAnchor:reset.bottomAnchor constant:12],
-        [rumble.leadingAnchor constraintEqualToAnchor:reset.leadingAnchor],
-        [rumble.topAnchor constraintEqualToAnchor:settings.bottomAnchor constant:12],
+        [buttons.leadingAnchor constraintEqualToAnchor:_aim.trailingAnchor constant:16],
+        [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:g.trailingAnchor constant:-12],
+        [buttons.topAnchor constraintEqualToAnchor:_aim.topAnchor],
         [_scroll.topAnchor constraintEqualToAnchor:_aim.bottomAnchor constant:8],
         [_scroll.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
         [_scroll.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12],
@@ -161,7 +155,8 @@
 
     // Engines enumerate what is already there at startup, then rely on notifications.
     for (GCController *c in [GCController controllers]) {
-        [self event:[NSString stringWithFormat:@"found at launch: %@", c.vendorName]];
+        NSString *name = c.vendorName;
+        [self event:^{ return [NSString stringWithFormat:SCText(@"启动时已有：%@", @"found at launch: %@"), name]; }];
         [self attachHandlers:c];
     }
     [GCController startWirelessControllerDiscoveryWithCompletionHandler:nil];
@@ -178,6 +173,50 @@
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
+- (UIButton *)button:(UIButtonConfiguration *)look symbol:(NSString *)symbol name:(NSString *)name action:(SEL)action {
+    look.image = symbol ? [UIImage systemImageNamed:symbol] : nil;
+    look.imagePadding = 6;
+    UIButton *button = [UIButton buttonWithConfiguration:look primaryAction:nil];
+    button.accessibilityIdentifier = name;
+    if (action) [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+#pragma mark Language
+
+static void nameButton(UIButton *button, NSString *title) {
+    UIButtonConfiguration *look = button.configuration;
+    look.title = title;
+    button.configuration = look;
+}
+
+// The language is one of the settings: what is chosen here holds for the tweak that is made as well.
+- (void)showLanguage {
+    _shown = @(SCLanguageNow());
+    nameButton(_reset, SCText(@"陀螺仪圆点回中", @"Recenter the Gyro Dot"));
+    nameButton(_settings, SCText(@"按键映射 / 生成插件", @"Controller Layout / Make the Tweak"));
+    nameButton(_rumble, SCText(@"震动测试", @"Test Rumble"));
+    SCOption *option = [SCTweakSettings optionForKey:@"language"];
+    nameButton(_language, option.title);
+    SCTweakSettings *settings = [SCTweakSettings new];
+    [settings loadFromUserDefaults:[NSUserDefaults standardUserDefaults]];
+    NSString *now = [settings valueOfOption:option.key];
+    NSMutableArray<UIAction *> *choices = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+    for (NSString *choice in option.choices) {
+        UIAction *each = [UIAction actionWithTitle:[option titleForValue:choice] image:nil identifier:nil handler:^(UIAction *action) {
+            [settings loadFromUserDefaults:[NSUserDefaults standardUserDefaults]];
+            [settings setOption:option.key value:choice];
+            [settings saveToUserDefaults:[NSUserDefaults standardUserDefaults]];
+            SCLanguageChoose(choice);
+            [weakSelf showLanguage];
+        }];
+        each.state = [choice isEqualToString:now] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [choices addObject:each];
+    }
+    _language.menu = [UIMenu menuWithTitle:@"" children:choices];
+}
+
 - (void)recenter { _gyroAim = CGPointZero; }
 
 // Rumbles the current controller the way games do: GCDeviceHaptics -> CoreHaptics engine ->
@@ -185,11 +224,16 @@
 - (void)testRumble {
     GCController *c = [GCController current] ?: [GCController controllers].firstObject;
     GCDeviceHaptics *haptics = c.haptics;
-    if (!haptics) { [self event:[NSString stringWithFormat:@"rumble: %@ has no haptics", c.vendorName ?: @"no controller"]]; return; }
+    NSString *name = c.vendorName;
+    if (!haptics) {
+        [self event:^{ return [NSString stringWithFormat:SCText(@"震动：%@ 没有震动功能", @"rumble: %@ has no haptics"), name ?: SCText(@"（没有手柄）", @"(no controller)")]; }];
+        return;
+    }
     _rumbleEngine = [haptics createEngineWithLocality:GCHapticsLocalityDefault];
     NSError *error = nil;
     if (!_rumbleEngine || ![_rumbleEngine startAndReturnError:&error]) {
-        [self event:[NSString stringWithFormat:@"rumble: no engine (%@)", error.localizedDescription]];
+        NSString *why = error.localizedDescription;
+        [self event:^{ return [NSString stringWithFormat:SCText(@"震动：无法启动（%@）", @"rumble: no engine (%@)"), why]; }];
         return;
     }
     NSArray *events = @[
@@ -203,11 +247,12 @@
     CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
     id<CHHapticPatternPlayer> player = pattern ? [_rumbleEngine createPlayerWithPattern:pattern error:&error] : nil;
     if (![player startAtTime:CHHapticTimeImmediate error:&error]) {
-        [self event:[NSString stringWithFormat:@"rumble: could not play (%@)", error.localizedDescription]];
+        NSString *why = error.localizedDescription;
+        [self event:^{ return [NSString stringWithFormat:SCText(@"震动：无法播放（%@）", @"rumble: could not play (%@)"), why]; }];
         return;
     }
     _rumbleTests++;
-    [self event:[NSString stringWithFormat:@"rumble: playing on %@", c.vendorName]];
+    [self event:^{ return [NSString stringWithFormat:SCText(@"震动：正在 %@ 上播放", @"rumble: playing on %@"), name]; }];
 }
 
 - (void)showSettings {
@@ -218,9 +263,9 @@
     [self presentViewController:settings animated:YES completion:nil];
 }
 
-- (void)event:(NSString *)text {
-    NSLog(@"[SCTestApp] %@", text);
-    [_events addObject:text];
+- (void)event:(SCTold)text {
+    NSLog(@"[SCTestApp] %@", text());
+    [_events addObject:[text copy]];
     if (_events.count > 8) [_events removeObjectAtIndex:0];
 }
 
@@ -229,14 +274,16 @@
 - (void)controllerConnected:(NSNotification *)note {
     _connectNotes++;
     GCController *c = note.object;
-    [self event:[NSString stringWithFormat:@"connect note: %@", c.vendorName]];
+    NSString *name = c.vendorName;
+    [_connectedNames addObject:name ?: @""];
+    [self event:^{ return [NSString stringWithFormat:SCText(@"通知：%@ 已连接", @"connect note: %@"), name]; }];
     [self attachHandlers:c];
 }
 
 - (void)controllerDisconnected:(NSNotification *)note {
     _disconnectNotes++;
-    GCController *c = note.object;
-    [self event:[NSString stringWithFormat:@"disconnect note: %@", c.vendorName]];
+    NSString *name = ((GCController *)note.object).vendorName;
+    [self event:^{ return [NSString stringWithFormat:SCText(@"通知：%@ 已断开", @"disconnect note: %@"), name]; }];
 }
 
 - (void)controllerBecameCurrent:(NSNotification *)note {
@@ -307,10 +354,10 @@ static BOOL Paddle(GCController *c, NSArray<NSString *> *names) {
 
 // What a game that shows the controller's battery would show.
 static NSString *Battery(GCDeviceBattery *battery) {
-    if (!battery) return @"(not reported)";
-    NSString *state = battery.batteryState == GCDeviceBatteryStateDischarging ? @"in use"
-                    : battery.batteryState == GCDeviceBatteryStateCharging ? @"charging"
-                    : battery.batteryState == GCDeviceBatteryStateFull ? @"full" : @"state unknown";
+    if (!battery) return SCText(@"（没有报告）", @"(not reported)");
+    NSString *state = battery.batteryState == GCDeviceBatteryStateDischarging ? SCText(@"使用中", @"in use")
+                    : battery.batteryState == GCDeviceBatteryStateCharging ? SCText(@"充电中", @"charging")
+                    : battery.batteryState == GCDeviceBatteryStateFull ? SCText(@"已充满", @"full") : SCText(@"状态未知", @"state unknown");
     return [NSString stringWithFormat:@"%.0f%% %@", battery.batteryLevel * 100, state];
 }
 
@@ -361,59 +408,63 @@ static NSString *Btn(GCControllerButtonInput *b) {
 
     if (now - _lastTextUpdate < 0.1) return;
     _lastTextUpdate = now;
+    if (_shown.integerValue != SCLanguageNow()) [self showLanguage];       // changed in the editor
 
+    NSString *yes = SCText(@"有", @"yes"), *no = SCText(@"无", @"no");
     NSMutableString *t = [NSMutableString string];
-    [t appendFormat:@"GAMECONTROLLER\ncontrollers: %lu   current: %@\n", (unsigned long)all.count, [GCController current].vendorName ?: @"(nil)"];
+    [t appendFormat:SCText(@"游戏看到的手柄（GameController）\n手柄 %lu 个   当前：%@\n", @"GAMECONTROLLER\ncontrollers: %lu   current: %@\n"),
+        (unsigned long)all.count, [GCController current].vendorName ?: @"(nil)"];
     for (GCController *x in all) {
-        [t appendFormat:@"  - %@ / %@  ext:%@ motion:%@\n", x.vendorName, x.productCategory,
-            x.extendedGamepad ? @"yes" : @"no", x.motion ? @"yes" : @"no"];
+        [t appendFormat:SCText(@"  - %@ / %@  完整按键：%@  体感：%@\n", @"  - %@ / %@  ext:%@ motion:%@\n"), x.vendorName, x.productCategory,
+            x.extendedGamepad ? yes : no, x.motion ? yes : no];
     }
-    [t appendFormat:@"notes: connect %lu  disconnect %lu  current %lu\n",
+    [t appendFormat:SCText(@"通知：连接 %lu 次  断开 %lu 次  成为当前 %lu 次\n", @"notes: connect %lu  disconnect %lu  current %lu\n"),
         (unsigned long)_connectNotes, (unsigned long)_disconnectNotes, (unsigned long)_currentNotes];
-    if (c) [t appendFormat:@"battery %@\n", Battery(c.battery)];
+    if (c) [t appendFormat:SCText(@"电量 %@\n", @"battery %@\n"), Battery(c.battery)];
     if (pad) {
-        [t appendFormat:@"L stick %+.2f %+.2f   R stick %+.2f %+.2f\n",
+        [t appendFormat:SCText(@"左摇杆 %+.2f %+.2f   右摇杆 %+.2f %+.2f\n", @"L stick %+.2f %+.2f   R stick %+.2f %+.2f\n"),
             pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value,
             pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value];
-        [t appendFormat:@"dpad    %+.0f %+.0f      LT %.2f  RT %.2f\n",
+        [t appendFormat:SCText(@"十字键 %+.0f %+.0f      LT %.2f  RT %.2f\n", @"dpad    %+.0f %+.0f      LT %.2f  RT %.2f\n"),
             pad.dpad.xAxis.value, pad.dpad.yAxis.value, pad.leftTrigger.value, pad.rightTrigger.value];
         [t appendFormat:@"A%@ B%@ X%@ Y%@  LB%@ RB%@  L3%@ R3%@\n",
             Btn(pad.buttonA), Btn(pad.buttonB), Btn(pad.buttonX), Btn(pad.buttonY),
             Btn(pad.leftShoulder), Btn(pad.rightShoulder),
             Btn(pad.leftThumbstickButton), Btn(pad.rightThumbstickButton)];
-        [t appendFormat:@"menu%@ options%@ home%@\n", Btn(pad.buttonMenu), Btn(pad.buttonOptions), Btn(pad.buttonHome)];
-        [t appendFormat:@"paddles P1%@ P2%@ P3%@ P4%@\n",
+        [t appendFormat:SCText(@"菜单%@ 选项%@ 主页%@\n", @"menu%@ options%@ home%@\n"), Btn(pad.buttonMenu), Btn(pad.buttonOptions), Btn(pad.buttonHome)];
+        [t appendFormat:SCText(@"背键 P1%@ P2%@ P3%@ P4%@\n", @"paddles P1%@ P2%@ P3%@ P4%@\n"),
             Paddle(c, @[GCInputXboxPaddleOne, @"Back Right Button 0"]) ? @"*" : @"-",
             Paddle(c, @[GCInputXboxPaddleTwo, @"Back Right Button 1"]) ? @"*" : @"-",
             Paddle(c, @[GCInputXboxPaddleThree, @"Back Left Button 0"]) ? @"*" : @"-",
             Paddle(c, @[GCInputXboxPaddleFour, @"Back Left Button 1"]) ? @"*" : @"-"];
-        [t appendFormat:@"handlers: profile %lu  rStick %lu  A-press %lu  last: %@\n",
+        [t appendFormat:SCText(@"回调：整个手柄 %lu  右摇杆 %lu  A 键 %lu  最近：%@\n", @"handlers: profile %lu  rStick %lu  A-press %lu  last: %@\n"),
             (unsigned long)_profileHandlerCalls, (unsigned long)_elementHandlerCalls,
             (unsigned long)_pressHandlerCalls, _lastHandlerElement ?: @"-"];
         if (c.motion) {
             GCRotationRate r = c.motion.rotationRate;
-            [t appendFormat:@"GCMotion rot %+.2f %+.2f %+.2f\n", r.x, r.y, r.z];
+            [t appendFormat:SCText(@"手柄体感的转速 %+.2f %+.2f %+.2f\n", @"GCMotion rot %+.2f %+.2f %+.2f\n"), r.x, r.y, r.z];
         }
     } else {
-        [t appendString:@"(no extended gamepad)\n"];
+        [t appendString:SCText(@"（没有手柄）\n", @"(no extended gamepad)\n")];
     }
 
-    [t appendFormat:@"\nCOREMOTION\ngyroAvailable %d active %d   deviceMotionAvailable %d active %d\n",
+    [t appendFormat:SCText(@"\n游戏看到的 iPad 体感（CoreMotion）\n陀螺仪：有 %d 在用 %d   设备运动：有 %d 在用 %d\n",
+                           @"\nCOREMOTION\ngyroAvailable %d active %d   deviceMotionAvailable %d active %d\n"),
         _motion.gyroAvailable, _motion.gyroActive, _motion.deviceMotionAvailable, _motion.deviceMotionActive];
-    [t appendFormat:@"gyro push  n=%lu  %+.2f %+.2f %+.2f\n", (unsigned long)gyroPush, gp.x, gp.y, gp.z];
-    if (gyroPull) [t appendFormat:@"gyro pull       %+.2f %+.2f %+.2f\n", gyroPull.rotationRate.x, gyroPull.rotationRate.y, gyroPull.rotationRate.z];
-    else [t appendString:@"gyro pull       (nil)\n"];
-    [t appendFormat:@"dm   push  n=%lu  %+.2f %+.2f %+.2f\n", (unsigned long)dmPush, dp.x, dp.y, dp.z];
+    [t appendFormat:SCText(@"陀螺仪 推送 %lu 次  %+.2f %+.2f %+.2f\n", @"gyro push  n=%lu  %+.2f %+.2f %+.2f\n"), (unsigned long)gyroPush, gp.x, gp.y, gp.z];
+    if (gyroPull) [t appendFormat:SCText(@"陀螺仪 读取  %+.2f %+.2f %+.2f\n", @"gyro pull       %+.2f %+.2f %+.2f\n"), gyroPull.rotationRate.x, gyroPull.rotationRate.y, gyroPull.rotationRate.z];
+    else [t appendString:SCText(@"陀螺仪 读取  （没有）\n", @"gyro pull       (nil)\n")];
+    [t appendFormat:SCText(@"设备运动 推送 %lu 次  %+.2f %+.2f %+.2f\n", @"dm   push  n=%lu  %+.2f %+.2f %+.2f\n"), (unsigned long)dmPush, dp.x, dp.y, dp.z];
     if (dmPull) {
-        [t appendFormat:@"dm   pull       %+.2f %+.2f %+.2f\n", dmPull.rotationRate.x, dmPull.rotationRate.y, dmPull.rotationRate.z];
-        [t appendFormat:@"gravity         %+.2f %+.2f %+.2f\n", dmPull.gravity.x, dmPull.gravity.y, dmPull.gravity.z];
-        [t appendFormat:@"attitude rpy    %+.2f %+.2f %+.2f\n", dmPull.attitude.roll, dmPull.attitude.pitch, dmPull.attitude.yaw];
+        [t appendFormat:SCText(@"设备运动 读取  %+.2f %+.2f %+.2f\n", @"dm   pull       %+.2f %+.2f %+.2f\n"), dmPull.rotationRate.x, dmPull.rotationRate.y, dmPull.rotationRate.z];
+        [t appendFormat:SCText(@"重力  %+.2f %+.2f %+.2f\n", @"gravity         %+.2f %+.2f %+.2f\n"), dmPull.gravity.x, dmPull.gravity.y, dmPull.gravity.z];
+        [t appendFormat:SCText(@"姿态（横滚 俯仰 偏航）  %+.2f %+.2f %+.2f\n", @"attitude rpy    %+.2f %+.2f %+.2f\n"), dmPull.attitude.roll, dmPull.attitude.pitch, dmPull.attitude.yaw];
     } else {
-        [t appendString:@"dm   pull       (nil)\n"];
+        [t appendString:SCText(@"设备运动 读取  （没有）\n", @"dm   pull       (nil)\n")];
     }
 
-    [t appendString:@"\nEVENTS\n"];
-    for (NSString *e in _events) [t appendFormat:@"%@\n", e];
+    [t appendString:SCText(@"\n最近发生的事\n", @"\nEVENTS\n")];
+    for (SCTold event in _events) [t appendFormat:@"%@\n", event()];
     _label.text = t;
 
     if (now - _lastStatusWrite >= 1.0) {
@@ -478,7 +529,10 @@ static NSString *Btn(GCControllerButtonInput *b) {
         @"gravity": dmPull ? @[@(dmPull.gravity.x), @(dmPull.gravity.y), @(dmPull.gravity.z)] : [NSNull null],
     };
     d[@"gyroAim"] = @[@(_gyroAim.x), @(_gyroAim.y)];
-    d[@"events"] = [_events copy];
+    NSMutableArray<NSString *> *events = [NSMutableArray array];
+    for (SCTold event in _events) [events addObject:event()];
+    d[@"events"] = events;
+    d[@"connectedNames"] = [_connectedNames copy];
 
     NSData *json = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -508,6 +562,9 @@ static NSString *Btn(GCControllerButtonInput *b) {
 
 @implementation SCTestAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    SCTweakSettings *settings = [SCTweakSettings new];
+    [settings loadFromUserDefaults:[NSUserDefaults standardUserDefaults]];
+    SCLanguageChoose([settings valueOfOption:@"language"]);
     [self makeTweakForTestIfAsked];
     return YES;
 }

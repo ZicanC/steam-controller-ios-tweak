@@ -6,6 +6,7 @@
 
 #import "SCDylibMaker.h"
 #import "SCEditor.h"
+#import "SCLanguage.h"
 #import "SCTweakSettings.h"
 
 static NSString *const kTemplateName = @"SCTweak";
@@ -19,7 +20,7 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
     NSURL *templateURL = SCBundledTweakTemplateURL();
     NSData *template = templateURL ? [NSData dataWithContentsOfURL:templateURL] : nil;
     if (!template) {
-        if (error) *error = @"这个测试 App 里没有附带插件（构建时缺少 SCTweak.template）。";
+        if (error) *error = SCText(@"这个测试 App 里没有附带插件（构建时缺少 SCTweak.template）。", @"This test app was built without the tweak in it (SCTweak.template is missing).");
         return nil;
     }
     NSData *made = [SCDylibMaker configuredDylibFromTemplate:template settings:settings.configurationText error:error];
@@ -28,7 +29,7 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
     [[NSFileManager defaultManager] createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
     NSURL *out = [directory URLByAppendingPathComponent:@"SCTweak.dylib"];
     if (![made writeToURL:out options:NSDataWritingAtomic error:&fileError]) {
-        if (error) *error = [NSString stringWithFormat:@"写文件失败：%@", fileError.localizedDescription];
+        if (error) *error = [NSString stringWithFormat:SCText(@"写文件失败：%@", @"The file could not be written: %@"), fileError.localizedDescription];
         return nil;
     }
     return out;
@@ -55,12 +56,12 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
 
     // What the whole screen is for stays in reach at the bottom of the first page.
     UIButtonConfiguration *look = [UIButtonConfiguration filledButtonConfiguration];
-    look.title = @"生成 SCTweak.dylib…";
     look.image = [UIImage systemImageNamed:@"square.and.arrow.down"];
     look.imagePadding = 6;
     _make = [UIButton buttonWithConfiguration:look primaryAction:nil];
     _make.accessibilityIdentifier = @"makeDylib";
     [_make addTarget:self action:@selector(makeDylib) forControlEvents:UIControlEventTouchUpInside];
+    [self nameButton];
     UIBarButtonItem *(^space)(void) = ^{ return [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil]; };
     _home.toolbarItems = @[space(), [[UIBarButtonItem alloc] initWithCustomView:_make], space()];
 
@@ -68,6 +69,12 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
     self.delegate = self;
     self.toolbarHidden = NO;
     return self;
+}
+
+- (void)nameButton {
+    UIButtonConfiguration *look = _make.configuration;
+    look.title = SCText(@"生成 SCTweak.dylib…", @"Make SCTweak.dylib…");
+    _make.configuration = look;
 }
 
 - (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
@@ -78,17 +85,23 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
 
 #pragma mark What the editor asks of its host
 
-- (void)editorChangedSettings:(BOOL)finished { [_settings saveToUserDefaults:[NSUserDefaults standardUserDefaults]]; }
+- (void)editorChangedSettings:(BOOL)finished {
+    [_settings saveToUserDefaults:[NSUserDefaults standardUserDefaults]];
+    if (finished) [self nameButton];        // in another language now, perhaps
+}
 
 - (NSArray<SCFormSection *> *)editorBottomSections:(SCFormController *)page {
     __weak SCSettingsViewController *weakSelf = self;
-    SCRow *conf = [SCRow button:@"只导出 SCTweak.conf…" action:^(UIView *source) { [weakSelf exportConfFrom:source]; }];
-    SCRow *preview = [SCRow button:@"查看将写入的设置" action:^(UIView *source) { [weakSelf preview]; }];
-    SCRow *reset = [SCRow button:@"全部恢复默认" action:^(UIView *source) {
-        [weakSelf.home confirm:@"全部恢复默认？" message:nil action:@"恢复默认" destructive:YES then:^{
+    SCRow *conf = [SCRow button:SCText(@"只导出 SCTweak.conf…", @"Export Only SCTweak.conf…") action:^(UIView *source) { [weakSelf exportConfFrom:source]; }];
+    SCRow *preview = [SCRow button:SCText(@"查看将写入的设置", @"Show the Settings to Be Written") action:^(UIView *source) { [weakSelf preview]; }];
+    SCRow *reset = [SCRow button:SCText(@"全部恢复默认", @"Reset Everything to Default") action:^(UIView *source) {
+        [weakSelf.home confirm:SCText(@"全部恢复默认？", @"Reset Everything to Default?") message:nil action:SCText(@"恢复默认", @"Reset") destructive:YES then:^{
             SCSettingsViewController *screen = weakSelf;
             if (!screen) return;
+            // All but the language: the page stays as readable as it was.
+            NSString *language = [screen->_settings valueOfOption:@"language"];
             [screen->_settings resetToDefaults];
+            [screen->_settings setOption:@"language" value:language];
             [screen->_editor changed];
             [screen->_home reload];
         }];
@@ -96,10 +109,13 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
     reset.destructive = YES;
     preview.identifier = @"preview";
     reset.identifier = @"reset";
-    NSString *footer = @"生成的 SCTweak.dylib 带着上面的设置。保存到“文件”里 LiveContainer > Tweaks > 你的插件文件夹，替换原来的 "
-                       @"SCTweak.dylib，再从 LiveContainer 启动游戏即可生效（文件故意不带签名，LiveContainer 会在启动前自动签名）。"
-                       @"同一文件夹里如果有 SCTweak.conf，它的设置优先；在游戏的悬浮菜单里改过的又优先于它。";
-    return @[[SCFormSection header:@"生成" footer:footer rows:@[conf, preview, reset]]];
+    NSString *footer = SCText(@"生成的 SCTweak.dylib 带着上面的设置。保存到“文件”里 LiveContainer > Tweaks > 你的插件文件夹，替换原来的 "
+                              @"SCTweak.dylib，再从 LiveContainer 启动游戏即可生效（文件故意不带签名，LiveContainer 会在启动前自动签名）。"
+                              @"同一文件夹里如果有 SCTweak.conf，它的设置优先；在游戏的悬浮菜单里改过的又优先于它。",
+                              @"The SCTweak.dylib made here carries the settings above. In Files, save it to LiveContainer > Tweaks > your tweak's folder in place of "
+                              @"the old SCTweak.dylib, then start the game from LiveContainer again. (The file has no signature on purpose: LiveContainer signs it before the game starts.) "
+                              @"The settings of an SCTweak.conf in the same folder win over these, and what was changed in the floating menu of a game wins over both.");
+    return @[[SCFormSection header:SCText(@"生成", @"Make") footer:footer rows:@[conf, preview, reset]]];
 }
 
 - (SCFormController *)home { return _home; }
@@ -115,20 +131,20 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
 - (void)offerFile:(NSURL *)file from:(UIView *)source {
     _exported = file;
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:file.lastPathComponent
-                                                                   message:@"保存到 LiveContainer 的插件文件夹，或分享到别处。"
+                                                                   message:SCText(@"保存到 LiveContainer 的插件文件夹，或分享到别处。", @"Save it to the tweak's folder in LiveContainer, or share it.")
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"保存到“文件”…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [sheet addAction:[UIAlertAction actionWithTitle:SCText(@"保存到“文件”…", @"Save to Files…") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[file] asCopy:YES];
         picker.delegate = self;
         [self presentViewController:picker animated:YES completion:nil];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"分享…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [sheet addAction:[UIAlertAction actionWithTitle:SCText(@"分享…", @"Share…") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
         share.popoverPresentationController.sourceView = source;
         share.popoverPresentationController.sourceRect = source.bounds;
         [self presentViewController:share animated:YES completion:nil];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [sheet addAction:[UIAlertAction actionWithTitle:SCText(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = source;
     sheet.popoverPresentationController.sourceRect = source.bounds;
     [self presentViewController:sheet animated:YES completion:nil];
@@ -137,7 +153,7 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
 - (void)makeDylib {
     NSString *error = nil;
     NSURL *file = SCWriteConfiguredTweak(_settings, [self freshExportDirectory], &error);
-    if (!file) { [_home alert:@"无法生成" message:error]; return; }
+    if (!file) { [_home alert:SCText(@"无法生成", @"It Could Not Be Made") message:error]; return; }
     [self offerFile:file from:_make];
 }
 
@@ -146,7 +162,7 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
     [[NSFileManager defaultManager] createDirectoryAtURL:file.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
     NSError *error = nil;
     if (![_settings.configurationText writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
-        [_home alert:@"无法导出" message:error.localizedDescription];
+        [_home alert:SCText(@"无法导出", @"It Could Not Be Exported") message:error.localizedDescription];
         return;
     }
     [self offerFile:file from:source];
@@ -155,16 +171,21 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
 - (void)preview {
     NSString *text = _settings.configurationText;
     BOOL nothing = [_settings isEqualToSettings:[SCTweakSettings new]];
-    [_home alert:@"将写入的设置" message:nothing ? @"全部是默认设置，生成的 dylib 和原版的行为相同。" : text];
+    [_home alert:SCText(@"将写入的设置", @"Settings to Be Written")
+         message:nothing ? SCText(@"全部是默认设置，生成的 dylib 和原版的行为相同。", @"Everything is at its default. The dylib will do the same as the original.") : text];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     BOOL dylib = [_exported.pathExtension isEqualToString:@"dylib"];
-    [_home alert:@"已保存"
-         message:dylib ? @"如果保存在 LiveContainer 的插件文件夹里，请确认选的是“替换”而不是“保留两者”：同一文件夹里有两个插件会互相冲突。"
-                         @"然后重新从 LiveContainer 启动游戏即可。"
-                         @"如果保存在别处，到 LiveContainer > Tweaks > 你的文件夹 > “+” 导入它（先删掉旧的那个）。"
-                       : @"把 SCTweak.conf 放在插件文件夹里 SCTweak.dylib 的旁边，重新启动游戏即可生效。"];
+    [_home alert:SCText(@"已保存", @"Saved")
+         message:dylib ? SCText(@"如果保存在 LiveContainer 的插件文件夹里，请确认选的是“替换”而不是“保留两者”：同一文件夹里有两个插件会互相冲突。"
+                                @"然后重新从 LiveContainer 启动游戏即可。"
+                                @"如果保存在别处，到 LiveContainer > Tweaks > 你的文件夹 > “+” 导入它（先删掉旧的那个）。",
+                                @"If you saved it to the tweak's folder in LiveContainer, make sure that you chose “Replace” and not “Keep Both”: two of them in one folder get in each other's way. "
+                                @"Then start the game from LiveContainer again. "
+                                @"If you saved it somewhere else, import it with LiveContainer > Tweaks > your folder > “+” (delete the old one first).")
+                       : SCText(@"把 SCTweak.conf 放在插件文件夹里 SCTweak.dylib 的旁边，重新启动游戏即可生效。",
+                                @"Put SCTweak.conf next to SCTweak.dylib in the tweak's folder and start the game again.")];
 }
 
 @end

@@ -1,7 +1,8 @@
 // SCTweakSettings — the tweak's settings as a player edits them, in the test app and in the
 // floating menu: the layout of the controls (SCLayout) and the options around it.
 //
-// Foundation only, so the macOS tests can use it too.
+// Foundation only, so the macOS tests can use it too. For the main thread: titles are in the
+// language that is in use (SCLanguage.h).
 
 #import <Foundation/Foundation.h>
 
@@ -66,7 +67,7 @@ typedef NS_ENUM(NSInteger, SCOptionKind) {
 // the behavior it has.
 - (NSInteger)changesOfSource:(SCSource)source;
 
-// Every option, in the order shown: the controller, rumble, gyro.
+// Every option, in the order shown: the controller, rumble, gyro, the language.
 + (NSArray<SCOptionSection *> *)optionSections;
 + (nullable SCOption *)optionForKey:(NSString *)key;
 - (NSString *)valueOfOption:(NSString *)key;

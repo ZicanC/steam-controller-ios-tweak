@@ -2,6 +2,8 @@
 
 #import "SCSurfaceView.h"
 
+#import "SCLanguage.h"
+
 static const double kFull = 32767.0;
 
 static BOOL isPad(SCSource s) { return s == SCSourceLeftPad || s == SCSourceRightPad; }
@@ -25,7 +27,7 @@ static BOOL isTrigger(SCSource s) { return s == SCSourceLeftTrigger || s == SCSo
         self.backgroundColor = [UIColor clearColor];
         self.contentMode = UIViewContentModeRedraw;
         self.isAccessibilityElement = YES;
-        self.accessibilityLabel = isTrigger(source) ? @"扳机行程示意图" : @"范围示意图";
+        self.accessibilityLabel = isTrigger(source) ? SCText(@"扳机行程示意图", @"Picture of the trigger's range") : SCText(@"范围示意图", @"Picture of the ranges");
     }
     return self;
 }

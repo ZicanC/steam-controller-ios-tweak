@@ -10,6 +10,11 @@
 	<string>SCTestApp</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.sctweak.testapp</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

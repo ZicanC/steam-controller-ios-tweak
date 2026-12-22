@@ -3,6 +3,7 @@
 //
 // scripts/sim_test.sh runs it with the synthetic pattern `tap` (A pressed for one report
 // twice a second), with this in SCTweak.conf:
+//   language = zh
 //   rightPad = floating
 //   mapY = lb | long(time=500): rb
 // and with this in the app's own settings file:
@@ -17,6 +18,7 @@
 #import <objc/runtime.h>
 
 #import "SCEditor.h"
+#import "SCLanguage.h"
 
 static NSInteger gA, gB, gX;        // presses, as the game counts them
 
@@ -123,7 +125,7 @@ static BOOL askForName(NSString *identifier) {
         for (UIMenuElement *part in rowNamed(identifier).gearMenu.children) {
             if (![part isKindOfClass:[UIMenu class]]) continue;
             for (UIMenuElement *item in ((UIMenu *)part).children) {
-                if (![item.title hasPrefix:@"命名"]) continue;
+                if (![item.title isEqualToString:SCText(@"命名…", @"Rename…")]) continue;
                 if (@available(iOS 16.0, *)) [(UIAction *)item performWithSender:nil target:nil];
                 there = YES;
             }
@@ -260,7 +262,7 @@ void walkOverlay(void) {
         pad.buttonB.valueChangedHandler = ^(GCControllerButtonInput *input, float value, BOOL pressed) { if (pressed) gB++; };
         pad.buttonX.valueChangedHandler = ^(GCControllerButtonInput *input, float value, BOOL pressed) { if (pressed) gX++; };
     });
-    check(waitUntil(5, ^BOOL { return [button.accessibilityValue isEqualToString:@"电量 76%"]; }), @"the button says how full the battery is");
+    check(waitUntil(5, ^BOOL { return [button.accessibilityValue isEqualToString:SCText(@"电量 76%", @"Battery 76%")]; }), @"the button says how full the battery is");
     check(only(pressesInTwoSeconds(), 0), @"the game sees A tapped");
 
     // Another button for A, while the game runs.
@@ -268,7 +270,7 @@ void walkOverlay(void) {
     onMain(^{ ok = inOverlay(@"sctweak.panel") != nil && button.hidden && [NSStringFromClass([pages().topViewController class]) hasSuffix:@"HomePage"]; });
     if (!check(ok, @"a tap opens the menu in place of the button")) return;
     check(gameIsKey(), @"the app's window stays the key window while the menu is open");
-    onMain(^{ ok = [inOverlay(@"sctweak.battery").accessibilityLabel isEqualToString:@"手柄已连接，电量 76%"]; });
+    onMain(^{ ok = [inOverlay(@"sctweak.battery").accessibilityLabel isEqualToString:SCText(@"手柄已连接，电量 76%", @"Controller Connected, Battery 76%")]; });
     check(ok, @"the menu says how full the battery is");
     check(only(pressesInTwoSeconds(), 0), @"the game goes on seeing the controller while the menu is open");
     tapRow(@"page.buttons");
@@ -286,7 +288,7 @@ void walkOverlay(void) {
             ((UIAlertController *)pages().presentedViewController).textFields.firstObject.text = @"跳 = 跑;";
         });
         check(ok, @"the menu's window is the key window while a name is typed");
-        answer(@"好");
+        answer(SCText(@"好", @"OK"));
         check(gameIsKey(), @"and the app's window is again afterwards");
         check(ownFileHas(@"mapA = press(name=跳%20%3D%20跑%3B): b"), @"the name is in the file, its signs written so that they cannot be mistaken");
         askForName(@"mapA");
@@ -295,7 +297,7 @@ void walkOverlay(void) {
             id overlay = button.allTargets.anyObject;
             object_setIvar(overlay, class_getInstanceVariable([overlay class], "_keyBefore"), nil);
         });
-        answer(@"取消");
+        answer(SCText(@"取消", @"Cancel"));
         check(ok && gameIsKey(), @"when the window that had the keyboard is gone by then, another one of the app's gets it");
     }
     onMain(^{
@@ -339,7 +341,7 @@ void walkOverlay(void) {
     // Settings brought along on the clipboard.
     tapButton(@"sctweak.button");
     onMain(^{
-        ok = [pages().topViewController.title isEqualToString:@"按键"];
+        ok = [pages().topViewController.title isEqualToString:SCText(@"按键", @"Buttons")];
         CGRect panel = [inOverlay(@"sctweak.panel") convertRect:inOverlay(@"sctweak.panel").bounds toView:overlayWindow()];
         ok = ok && CGRectGetMinX(panel) > overlayWindow().bounds.size.width / 2;
     });
@@ -349,26 +351,26 @@ void walkOverlay(void) {
     tapRow(@"copy");
     onMain(^{ ok = [[UIPasteboard generalPasteboard].string containsString:@"mapA = press(name="]; });
     check(ok, @"the settings can be copied");
-    answer(@"好");
+    answer(SCText(@"好", @"OK"));
     onMain(^{ [UIPasteboard generalPasteboard].string = @"the shopping list"; });
     tapRow(@"paste");
-    onMain(^{ ok = [((UIAlertController *)pages().presentedViewController).title isEqualToString:@"剪贴板里没有手柄设置"]; });
+    onMain(^{ ok = [((UIAlertController *)pages().presentedViewController).title isEqualToString:SCText(@"剪贴板里没有手柄设置", @"No Controller Settings on the Clipboard")]; });
     check(ok, @"a text that is something else is not taken for settings");
-    answer(@"好");
+    answer(SCText(@"好", @"OK"));
     onMain(^{ [UIPasteboard generalPasteboard].string = @"# SCTweak\nlayout = full\nmapA = x\nnonsense = 1\n"; });
     tapRow(@"paste");
-    answer(@"使用");
+    answer(SCText(@"使用", @"Use"));
     check(only(pressesInTwoSeconds(), 2), @"pasted settings hold at once: the game sees X tapped");
     check(ownFileHas(@"mapA = x") && ownFileHas(@"gcMinPress = 0.06"), @"and are in the file, beside the line written by hand");
 
     // Nothing may lock the player out of the menu.
     onMain(^{ [UIPasteboard generalPasteboard].string = @"overlay = off\nmapA = b\n"; });
     tapRow(@"paste");
-    answer(@"使用");
+    answer(SCText(@"使用", @"Use"));
     check(ownFileHas(@"mapA = b") && ![ownFile() containsString:@"overlay = "], @"settings that switch the menu off are taken without that");
     onMain(^{ [UIPasteboard generalPasteboard].string = @"overlay = qam\nmapQAM = steam\n"; });
     tapRow(@"paste");
-    answer(@"使用");
+    answer(SCText(@"使用", @"Use"));
     check(ownFileHas(@"overlay = qam") && ownFileHas(@"mapQAM = steam"), @"the menu is left to the \"…\" button, which does something else");
     onMain(^{ ((void (*)(id, SEL))objc_msgSend)(button.allTargets.anyObject, NSSelectorFromString(@"close")); });
     usleep(2500000);
@@ -376,9 +378,34 @@ void walkOverlay(void) {
     check(ok, @"so the button on the screen stays");
     tapButton(@"sctweak.button");
 
+    // Another language, from one moment to the next, and nothing but the player changes it.
+    BOOL english = SCLanguageNow() == SCLanguageEnglish;
+    tapRow(@"language");
+    onMain(^{
+        NSArray<SCRow *> *rows = [(SCFormController *)pages().topViewController buildSections].firstObject.rows;
+        ok = rows.count == 3;
+        if (ok) rows[english ? 1 : 2].action(pages().view);
+    });
+    check(ok, @"there are three languages to choose from");
+    usleep(700000);
+    SCLanguageChoose(english ? @"zh" : @"en");
+    BOOL (^speaks)(void) = ^BOOL {
+        return [pages().topViewController.title isEqualToString:SCText(@"手柄映射", @"Controller Layout")] &&
+               [inOverlay(@"sctweak.battery").accessibilityLabel hasPrefix:SCText(@"手柄已连接", @"Controller Connected")] &&
+               [button.accessibilityLabel isEqualToString:SCText(@"手柄菜单", @"Controller menu")];
+    };
+    check(waitUntil(1, speaks), @"the menu speaks the other language at once");
+    check(ownFileHas(english ? @"language = zh" : @"language = en"), @"which is in the file as well");
+    onMain(^{ [UIPasteboard generalPasteboard].string = english ? @"language = en\nmapA = b\n" : @"language = zh\nmapA = b\n"; });
+    tapRow(@"paste");
+    answer(SCText(@"使用", @"Use"));
+    check(ownFileHas(@"mapA = b") && ownFileHas(english ? @"language = zh" : @"language = en") && waitUntil(1, speaks), @"pasted settings leave the language as it is");
+
     // And back to what the tweak itself says.
     tapRow(@"forget");
-    answer(@"清除");
+    answer(SCText(@"清除", @"Clear"));
+    SCLanguageChoose(english ? @"en" : @"zh");
+    check(waitUntil(1, speaks), @"without this app's own settings it speaks the language the tweak was given");
     check(only(pressesInTwoSeconds(), 0), @"without this app's own settings the game sees A again");
     onMain(^{ ok = rowNamed(@"forget") == nil; });
     usleep(1500000);
@@ -391,7 +418,7 @@ void walkOverlay(void) {
     tapRow(@"overlay");
     onMain(^{
         NSArray<SCRow *> *rows = [(SCFormController *)pages().topViewController buildSections].firstObject.rows;
-        ok = rows.count == 2 && [rows[1].title hasPrefix:@"只用"];
+        ok = rows.count == 2 && [rows[1].title isEqualToString:SCText(@"只用“…”键", @"Only the “…” Button")];
         if (ok) rows[1].action(pages().view);
     });
     check(ok, @"the menu can be left to the \"…\" button, but not be switched off from inside");
