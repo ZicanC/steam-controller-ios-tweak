@@ -4,14 +4,10 @@
 
 #import "SCLanguage.h"
 #import "SCLayoutTitles.h"
+#import "SCSetPages.h"
 #include "SCEngine.h"
 
-static NSString *inputName(SCInput input) {
-    SCSource source = SCInputSource(input);
-    return source == SCSourceButtons ? SCInputTitle(input) : [NSString stringWithFormat:@"%@ · %@", SCSourceTitle(source), SCInputTitle(input)];
-}
-
-static BOOL isHeld(uint8_t type) { return type == SCPressRegular || type == SCPressLong || type == SCPressDouble; }
+static BOOL isHeld(uint8_t type) { return type == SCPressRegular || type == SCPressLong || type == SCPressDouble || type == SCPressChord; }
 static BOOL isTimed(uint8_t type) { return type == SCPressLong || type == SCPressDouble; }
 
 #pragma mark - Rows and the gear's menu
@@ -37,14 +33,8 @@ static void renameCommand(SCEditorPage *page, SCInput input, NSInteger index) {
     [page ask:SCText(@"指令的名称", @"Name of the Command")
       message:SCText(@"给自己看的，例如“换弹”。留空就显示它按的键。", @"For your own eyes, “Reload” for example. If it is empty, the buttons it presses are shown.")
          text:@(list.commands[index].name) numeric:NO done:^(NSString *text) {
-        NSString *name = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         [editor changeCommandsOf:input with:^(SCCommandList *commands) {
-            if (index >= commands->count) return;
-            // As much of it as fits, without splitting a character.
-            char bytes[SC_NAME_BYTES] = "";
-            [name getBytes:bytes maxLength:SC_NAME_BYTES - 1 usedLength:NULL encoding:NSUTF8StringEncoding options:0
-                     range:NSMakeRange(0, name.length) remainingRange:NULL];
-            memcpy(commands->commands[index].name, bytes, SC_NAME_BYTES);
+            if (index < commands->count) SCNameTake(commands->commands[index].name, text);
         }];
         [weakPage reload];
     }];
@@ -70,6 +60,25 @@ static void removeAndLeave(UIViewController *page, SCEditor *editor, SCInput inp
     else [navigation popToViewController:pages[first - 1] animated:YES];
 }
 
+// The button that is held first, for a chord.
+static UIViewController *partnerPage(SCEditor *editor, SCInput input, NSInteger index) {
+    SCCommandList list;
+    SCLayoutGetCommands(editor.settings.layout, input, &list);
+    return [[SCControlsPage alloc] initWithEditor:editor title:SCText(@"先按住哪个键", @"Which Button Is Held First")
+                                         selected:index < list.count ? (SCInput)list.commands[index].partner : SCInputCount
+                                          allowed:^BOOL(SCInput other) { return other != input; }
+                                           chosen:^(SCControlsPage *chooser, SCInput partner) {
+        [editor changeCommandsOf:input with:^(SCCommandList *commands) { if (index < commands->count) commands->commands[index].partner = (uint8_t)partner; }];
+        [chooser.navigationController popViewControllerAnimated:YES];
+    }];
+}
+
+static void setType(SCEditor *editor, SCInput input, NSInteger index, SCPressType type) {
+    [editor changeCommandsOf:input with:^(SCCommandList *commands) {
+        if (index < commands->count && commands->commands[index].type != type) SCCommandSetType(&commands->commands[index], input, type);
+    }];
+}
+
 static UIMenu *commandMenu(SCEditorPage *page, SCInput input, NSInteger index, const SCCommandList *list) {
     SCEditor *editor = page.editor;
     __weak SCEditorPage *weakPage = page;
@@ -77,10 +86,9 @@ static UIMenu *commandMenu(SCEditorPage *page, SCInput input, NSInteger index, c
     NSMutableArray<UIMenuElement *> *types = [NSMutableArray array];
     for (int type = 0; type < SCPressTypeCount; type++) {
         UIAction *choose = item(SCPressTitle((SCPressType)type), nil, 0, ^{
-            [editor changeCommandsOf:input with:^(SCCommandList *commands) {
-                if (index < commands->count) SCCommandSetType(&commands->commands[index], input, (SCPressType)type);
-            }];
+            setType(editor, input, index, (SCPressType)type);
             [weakPage reload];
+            if (type == SCPressChord) [weakPage push:partnerPage(editor, input, index)];
         });
         choose.state = command->type == type ? UIMenuElementStateOn : UIMenuElementStateOff;
         [types addObject:choose];
@@ -99,9 +107,10 @@ static UIMenu *commandMenu(SCEditorPage *page, SCInput input, NSInteger index, c
         item(SCText(@"看按下时的效果…", @"Show It Over Time…"), @"timeline.selection", 0, ^{ [weakPage push:[[SCTimingPage alloc] initWithEditor:editor input:input]]; }),
     ];
     NSMutableArray<UIMenuElement *> *end = [NSMutableArray array];
-    if (editor.settings.layout->custom[input]) {
-        [end addObject:item([NSString stringWithFormat:SCText(@"%@ 恢复默认", @"Reset %@ to Default"), SCInputTitle(input)], @"arrow.counterclockwise", 0, ^{
-            SCLayoutResetCommands(editor.settings.layout, input);
+    if ([editor.settings hasOwnCommands:input]) {
+        NSString *back = editor.settings.layer < 0 ? SCText(@"%@ 恢复默认", @"Reset %@ to Default") : SCText(@"%@ 和动作集一样", @"Make %@ as in the Set");
+        [end addObject:item([NSString stringWithFormat:back, SCInputTitle(input)], @"arrow.counterclockwise", 0, ^{
+            [editor.settings resetCommands:input];
             [editor changed];
             [weakPage reload];
         })];
@@ -124,13 +133,13 @@ SCRow *SCCommandRow(SCEditorPage *page, SCInput input, NSInteger index) {
     SCLayoutGetCommands(editor.settings.layout, input, &list);
     BOOL none = index >= list.count;
     __weak SCEditorPage *weakPage = page;
-    SCRow *row = [SCRow title:SCInputTitle(input) value:none ? SCText(@"添加指令", @"Add Command") : SCCommandTitle(&list.commands[index]) action:^(UIView *source) {
+    SCRow *row = [SCRow title:SCInputTitle(input) value:none ? SCText(@"添加指令", @"Add Command") : [editor titleOfCommand:&list.commands[index]] action:^(UIView *source) {
         [weakPage push:[[SCTargetsPage alloc] initWithEditor:editor input:input index:index mode:SCTargetsReplace]];
     }];
-    NSString *notes = none ? nil : SCCommandNotes(input, &list.commands[index]);
-    row.detail = notes ?: (index == 0 ? SCInputDetail(input) : nil);
+    NSString *notes = none ? nil : [editor notesOfCommand:&list.commands[index] on:input];
+    row.detail = notes ?: (index == 0 ? SCInputDetail(input, editor.settings.layout) : nil);
     row.placeholder = none;
-    row.changed = editor.settings.layout->custom[input] != 0;
+    row.changed = [editor.settings hasOwnCommands:input];
     row.hasGear = YES;
     row.gearMenu = none ? nil : commandMenu(page, input, index, &list);
     row.identifier = index ? [NSString stringWithFormat:@"%s.%ld", SCInputKey(input), (long)index] : @(SCInputKey(input));
@@ -151,6 +160,7 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
 
 @implementation SCTargetsPage {
     SCEditor *_editor;
+    SCPlace _place;                     // as in SCEditorPage
     SCInput _input;
     NSInteger _index;
     SCTargetsMode _mode;
@@ -158,17 +168,19 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     NSMutableDictionary<NSNumber *, UIButton *> *_keys;
     UILayoutGuide *_key;                // as wide as a key: narrower where two crosses would not fit side by side
     NSMutableArray<NSLayoutConstraint *> *_widths;      // what refers to it
+    UIButton *_switches;                // leads to the action sets and layers
     UILabel *_now;
 }
 
 - (instancetype)initWithEditor:(SCEditor *)editor input:(SCInput)input index:(NSInteger)index mode:(SCTargetsMode)mode {
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _editor = editor;
+        _place = (SCPlace){ editor.settings.set, editor.settings.layer };
         _input = input;
         _index = index;
         _mode = mode;
         _keys = [NSMutableDictionary dictionary];
-        self.title = inputName(input);
+        self.title = SCControlTitle(input);
     }
     return self;
 }
@@ -179,6 +191,13 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     if (_index >= list.count) { *command = SCCommandMake(_input, SCPressRegular); return NO; }
     *command = list.commands[_index];
     return YES;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [_editor.settings editSet:_place.set layer:_place.layer];
+    SCShowPlace(self, [_editor titleOfPlace:_place]);
+    [self showChosen];
 }
 
 - (void)viewDidLoad {
@@ -197,6 +216,11 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     _now.textColor = [UIColor secondaryLabelColor];
     _now.textAlignment = NSTextAlignmentCenter;
     _now.numberOfLines = 0;
+
+    _switches = [UIButton buttonWithType:UIButtonTypeSystem];
+    _switches.accessibilityIdentifier = @"target.switches";
+    [_switches addTarget:self action:@selector(switchesTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_switches.heightAnchor constraintEqualToConstant:kKeyHeight].active = YES;
 
     NSMutableArray<UIView *> *parts = [NSMutableArray arrayWithObject:_now];
     if (_mode == SCTargetsReplace) {
@@ -221,6 +245,7 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
         [self line:@[@(SCTargetView), @(SCTargetSteam), @(SCTargetMenu)]],
         [self group:SCText(@"背键自己的信号（很多游戏不认识）", @"The Back Buttons' Own Signals (Unknown to Many Games)")
                view:[self line:@[@(SCTargetPaddleL4), @(SCTargetPaddleL5), @(SCTargetPaddleR5), @(SCTargetPaddleR4)]]],
+        [self group:SCText(@"动作集和动作层", @"Action Sets and Layers") view:_switches],
         [self group:SCText(@"插件", @"The Tweak") view:[self line:@[@(SCTargetOverlay)]]],
     ]];
     if (exists && _mode == SCTargetsReplace) {
@@ -259,7 +284,6 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     [_widths addObject:[_key.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:1 / 6.0
                                                                   constant:-(4 * kKeyGap + kPairGap + 2 * kEdge) / 6]];
     [NSLayoutConstraint activateConstraints:_widths];
-    [self showChosen];
 }
 
 #pragma mark The picture of a controller
@@ -268,7 +292,7 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     SCTarget t = (SCTarget)target.intValue;
     UIButton *key = [UIButton buttonWithType:UIButtonTypeSystem];
     key.tag = t;
-    key.accessibilityLabel = SCTargetTitle(t);
+    key.accessibilityLabel = SCTargetTitle(t, NULL, 0);
     key.accessibilityIdentifier = [@"target." stringByAppendingString:@(SCTargetName(t))];
     [key addTarget:self action:@selector(picked:) forControlEvents:UIControlEventTouchUpInside];
     [_widths addObject:[key.widthAnchor constraintGreaterThanOrEqualToAnchor:_key.widthAnchor]];
@@ -332,27 +356,48 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     return pair;
 }
 
+static UIButtonConfiguration *lookOf(NSString *title, BOOL chosen) {
+    UIButtonConfiguration *look = chosen ? [UIButtonConfiguration filledButtonConfiguration] : [UIButtonConfiguration grayButtonConfiguration];
+    look.title = title;
+    look.titleLineBreakMode = NSLineBreakByTruncatingTail;      // one line
+    look.titleTextAttributesTransformer = ^(NSDictionary<NSAttributedStringKey, id> *attributes) {
+        NSMutableDictionary<NSAttributedStringKey, id> *own = [attributes mutableCopy];
+        // Larger with larger text, as far as "R3" fits on a key.
+        own[NSFontAttributeName] = [[UIFontMetrics defaultMetrics] scaledFontForFont:[UIFont systemFontOfSize:17] maximumPointSize:21];
+        return own;
+    };
+    look.contentInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
+    look.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    return look;
+}
+
+- (BOOL)isChosen:(SCTarget)target {
+    SCCommand command;
+    if (![self getCommand:&command]) return NO;
+    for (int i = 0; i < command.targetCount; i++) if (command.targets[i] == target) return YES;
+    return NO;
+}
+
 - (void)showChosen {
     SCCommand command;
     BOOL exists = [self getCommand:&command];
     command.name[0] = 0;
-    _now.text = _mode == SCTargetsAdd ? [NSString stringWithFormat:SCText(@"除了 %@，还要按：", @"Besides %@, also press:"), SCCommandTitle(&command)]
-              : exists ? [NSString stringWithFormat:SCText(@"现在：%@", @"Now: %@"), SCCommandTitle(&command)] : SCText(@"选一个要按的键", @"Choose a button to press");
+    NSString *title = [_editor titleOfCommand:&command];
+    _now.text = _mode == SCTargetsAdd ? [NSString stringWithFormat:SCText(@"除了 %@，还要按：", @"Besides %@, also press:"), title]
+              : exists ? [NSString stringWithFormat:SCText(@"现在：%@", @"Now: %@"), title] : SCText(@"选一个要按的键", @"Choose a button to press");
+    // The first of its sets and layers stands for them on the button that leads there.
+    SCCommand change = command;
+    change.targetCount = 0;
+    for (int i = 0; exists && i < command.targetCount && !change.targetCount; i++) if (command.targets[i] >= SCTargetSet) change.targets[change.targetCount++] = command.targets[i];
+    UIButtonConfiguration *look = lookOf(change.targetCount ? [_editor titleOfCommand:&change] : SCText(@"选择…", @"Choose…"), change.targetCount > 0);
+    look.contentInsets = NSDirectionalEdgeInsetsMake(4, 16, 4, 16);
+    if (!change.targetCount) look.baseForegroundColor = [UIColor labelColor];
+    _switches.configuration = look;
+    _switches.accessibilityLabel = [NSString stringWithFormat:SCText(@"动作集和动作层：%@", @"Action Sets and Layers: %@"), look.title];
     for (NSNumber *target in _keys) {
-        BOOL chosen = NO;
-        for (int i = 0; exists && i < command.targetCount; i++) chosen = chosen || command.targets[i] == target.intValue;
+        BOOL chosen = [self isChosen:(SCTarget)target.intValue];
         UIButton *key = _keys[target];
-        UIButtonConfiguration *look = chosen ? [UIButtonConfiguration filledButtonConfiguration] : [UIButtonConfiguration grayButtonConfiguration];
-        look.title = SCTargetShortTitle((SCTarget)target.intValue);
-        look.titleLineBreakMode = NSLineBreakByTruncatingTail;      // one line
-        look.titleTextAttributesTransformer = ^(NSDictionary<NSAttributedStringKey, id> *attributes) {
-            NSMutableDictionary<NSAttributedStringKey, id> *own = [attributes mutableCopy];
-            // Larger with larger text, as far as "R3" fits on a key.
-            own[NSFontAttributeName] = [[UIFontMetrics defaultMetrics] scaledFontForFont:[UIFont systemFontOfSize:17] maximumPointSize:21];
-            return own;
-        };
-        look.contentInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
-        look.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        look = lookOf(SCTargetShortTitle((SCTarget)target.intValue), chosen);
         if (!chosen) {
             UIColor *color = target.intValue == SCTargetA ? [UIColor systemGreenColor] : target.intValue == SCTargetB ? [UIColor systemRedColor]
                            : target.intValue == SCTargetX ? [UIColor systemBlueColor] : target.intValue == SCTargetY ? [UIColor systemOrangeColor] : [UIColor labelColor];
@@ -366,8 +411,26 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
 
 - (void)severalToggled:(UISwitch *)several { _several = several.on; }
 
-- (void)picked:(UIButton *)key {
-    uint8_t target = (uint8_t)key.tag;
+- (void)picked:(UIButton *)key { if (![self pick:(SCTarget)key.tag]) [self.navigationController popViewControllerAnimated:YES]; }
+
+- (void)switchesTapped {
+    __weak SCTargetsPage *weakSelf = self;
+    SCSwitchesPage *page = [[SCSwitchesPage alloc] initWithEditor:_editor chosen:^BOOL(SCTarget target) { return [weakSelf isChosen:target]; }
+                                                           picked:^(SCSwitchesPage *switches, SCTarget target) {
+        SCTargetsPage *targets = weakSelf;
+        if (!targets) return;
+        if ([targets pick:target]) { [switches reload]; return; }
+        // This page is done with, too.
+        NSArray<UIViewController *> *pages = targets.navigationController.viewControllers;
+        NSUInteger at = [pages indexOfObject:targets];
+        if (at != NSNotFound && at > 0) [targets.navigationController popToViewController:pages[at - 1] animated:YES];
+    }];
+    [self.navigationController pushViewController:page animated:YES];
+}
+
+// Whether there may be more to pick.
+- (BOOL)pick:(SCTarget)chosen {
+    uint8_t target = (uint8_t)chosen;
     SCInput input = _input;
     NSInteger index = _index;
     BOOL adding = _mode == SCTargetsAdd, several = _several;
@@ -392,8 +455,9 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
         }
         if (command->targetCount < 2) command->cycle = false;
     }];
-    if (several && !adding) [self showChosen];
-    else [self.navigationController popViewControllerAnimated:YES];
+    if (adding || !several) return NO;
+    [self showChosen];
+    return YES;
 }
 
 - (void)removeTapped { removeAndLeave(self, _editor, _input, _index); }
@@ -408,7 +472,7 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
 }
 
 - (instancetype)initWithEditor:(SCEditor *)editor input:(SCInput)input index:(NSInteger)index {
-    if ((self = [super initWithEditor:editor title:inputName(input)])) {
+    if ((self = [super initWithEditor:editor title:SCControlTitle(input)])) {
         _input = input;
         _index = index;
     }
@@ -463,13 +527,18 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
         NSMutableArray<NSString *> *titles = [NSMutableArray array], *details = [NSMutableArray array];
         for (int i = 0; i < SCPressTypeCount; i++) { [titles addObject:SCPressTitle((SCPressType)i)]; [details addObject:SCPressDetail((SCPressType)i)]; }
         return [[SCChoicePage alloc] initWithEditor:editor title:pressType choices:titles details:details selected:command.type chosen:^(NSInteger chosen) {
-            [editor changeCommandsOf:input with:^(SCCommandList *commands) {
-                if (index < commands->count) SCCommandSetType(&commands->commands[index], input, (SCPressType)chosen);
-            }];
+            setType(editor, input, index, (SCPressType)chosen);
         }];
     } from:self];
     type.detail = SCPressDetail((SCPressType)command.type);
     [what addObject:type];
+    if (command.type == SCPressChord) {
+        SCRow *partner = [SCRow title:SCText(@"先按住", @"Held Button") value:SCControlTitle((SCInput)command.partner)
+                                opens:^{ return partnerPage(editor, input, index); } from:self];
+        partner.detail = [NSString stringWithFormat:SCText(@"按住它的时候，再按 %@ 才触发", @"Pressing %@ while it is held starts the command"), SCControlTitle(input)];
+        partner.identifier = @"partner";
+        [what addObject:partner];
+    }
     if (isTimed(command.type)) {
         [what addObject:[self time:command.type == SCPressLong ? SCText(@"长按时间", @"Long Press Time") : SCText(@"两次按下的间隔", @"Double Press Time")
                             detail:command.type == SCPressLong ? SCText(@"按住这么久才算长按", @"Held this long, it is a long press")
@@ -479,7 +548,7 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
     }
     SCCommand plain = command;
     plain.name[0] = 0;
-    SCRow *targets = [SCRow title:SCText(@"按什么", @"Presses") value:SCCommandTitle(&plain) opens:^{
+    SCRow *targets = [SCRow title:SCText(@"按什么", @"Presses") value:[editor titleOfCommand:&plain] opens:^{
         return [[SCTargetsPage alloc] initWithEditor:editor input:input index:index mode:SCTargetsReplace];
     } from:self];
     [what addObject:targets];
@@ -514,9 +583,9 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
         [how addObject:[self toggle:SCText(@"轮流按", @"Cycle") detail:SCText(@"每次触发按下一个键，而不是同时按", @"Presses the next of the buttons each time instead of all at once") on:command.cycle set:^(SCCommand *c, BOOL on) { c->cycle = on; }]];
     }
     if (command.type == SCPressRegular || command.type == SCPressRelease) {
-        [how addObject:[self toggle:SCText(@"让长按和双击先判断", @"Wait for Long and Double Presses")
-                          detail:SCText(@"同一个键还有长按或双击时，等确定不是它们才触发；关闭后总是立即触发",
-                                        @"If the same button has a long or a double press too, this one waits until it is sure to be neither. Off: always at once")
+        [how addObject:[self toggle:SCText(@"给别的按法让路", @"Give Way to Other Presses")
+                          detail:SCText(@"同一个键还有长按、双击或组合键时，等确定不是它们才触发；关闭后总是立即触发",
+                                        @"If the same button has a long press, a double press or a chord too, this one waits until it is sure to be none of them. Off: always at once")
                               on:command.interruptable
                                 set:^(SCCommand *c, BOOL on) { c->interruptable = on; }]];
     }
@@ -554,8 +623,9 @@ static const CGFloat kKeyWidth = 50, kKeyHeight = 44, kKeyGap = 6, kPairGap = 16
 
 // Lanes with bars: when each command is on.
 @interface SCTimelineView : UIView
-// `spans` has for each lane the ranges (NSRange, in ms) in which it is on.
-- (void)showTitles:(NSArray<NSString *> *)titles spans:(NSArray<NSArray<NSValue *> *> *)spans length:(NSUInteger)length;
+// `spans` has for each lane the ranges (NSRange, in ms) in which it is on. The first `hands`
+// lanes are what the player does.
+- (void)showTitles:(NSArray<NSString *> *)titles spans:(NSArray<NSArray<NSValue *> *> *)spans hands:(NSUInteger)hands length:(NSUInteger)length;
 @end
 
 static const CGFloat kLane = 44, kAxis = 18;
@@ -563,7 +633,7 @@ static const CGFloat kLane = 44, kAxis = 18;
 @implementation SCTimelineView {
     NSArray<NSString *> *_titles;
     NSArray<NSArray<NSValue *> *> *_spans;
-    NSUInteger _length;
+    NSUInteger _hands, _length;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -575,9 +645,10 @@ static const CGFloat kLane = 44, kAxis = 18;
     return self;
 }
 
-- (void)showTitles:(NSArray<NSString *> *)titles spans:(NSArray<NSArray<NSValue *> *> *)spans length:(NSUInteger)length {
+- (void)showTitles:(NSArray<NSString *> *)titles spans:(NSArray<NSArray<NSValue *> *> *)spans hands:(NSUInteger)hands length:(NSUInteger)length {
     _titles = titles;
     _spans = spans;
+    _hands = hands;
     _length = MAX(length, 1);
     NSMutableArray<NSString *> *said = [NSMutableArray array];
     [titles enumerateObjectsUsingBlock:^(NSString *title, NSUInteger i, BOOL *stop) {
@@ -607,7 +678,7 @@ static const CGFloat kLane = 44, kAxis = 18;
     [_titles enumerateObjectsUsingBlock:^(NSString *title, NSUInteger i, BOOL *stop) {
         CGFloat top = i * kLane;
         [title drawInRect:CGRectMake(0, top + 2, width, 16) withAttributes:plain];
-        [(i == 0 ? [UIColor secondaryLabelColor] : self.tintColor) setFill];
+        [(i < self->_hands ? [UIColor secondaryLabelColor] : self.tintColor) setFill];
         for (NSValue *span in self->_spans[i]) {
             CGFloat from = at(span.rangeValue.location), to = at(NSMaxRange(span.rangeValue));
             [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(from, top + 20, MAX(to - from, 2), 14) cornerRadius:4] fill];
@@ -619,15 +690,17 @@ static const CGFloat kLane = 44, kAxis = 18;
 
 @implementation SCTimingPage {
     SCInput _input;
-    NSInteger _way;             // 0 a short press, 1 a long one, 2 two
+    NSInteger _way;             // 0 a short press, 1 a long one, 2 two, 3 with a chord's other button held
     UISegmentedControl *_ways;
     SCTimelineView *_timeline;
 }
 
 - (instancetype)initWithEditor:(SCEditor *)editor input:(SCInput)input {
-    if ((self = [super initWithEditor:editor title:[NSString stringWithFormat:SCText(@"%@ 的效果", @"%@ Over Time"), inputName(input)]])) {
+    // A title has room for some 38 letters. Next to the longest name of a control there is none for anything else.
+    NSString *control = SCControlTitle(input), *title = [NSString stringWithFormat:SCText(@"%@ 的效果", @"%@ Over Time"), control];
+    if ((self = [super initWithEditor:editor title:title.length > 36 ? control : title])) {
         _input = input;
-        _ways = [[UISegmentedControl alloc] initWithItems:SCText((@[@"短按", @"长按", @"按两下"]), (@[@"Short Press", @"Long Press", @"Two Presses"]))];
+        _ways = [[UISegmentedControl alloc] initWithItems:SCText((@[@"短按", @"长按", @"按两下"]), (@[@"Short", @"Long", @"Double"]))];
         _ways.selectedSegmentIndex = 0;
         [_ways addTarget:self action:@selector(wayChanged) forControlEvents:UIControlEventValueChanged];
         _timeline = [SCTimelineView new];
@@ -638,8 +711,9 @@ static const CGFloat kLane = 44, kAxis = 18;
 - (void)wayChanged { _way = _ways.selectedSegmentIndex; [self reload]; }
 
 // Lets the engine itself play the commands: each presses a button of its own, on a layout
-// that has nothing else.
-static NSArray<NSArray<NSValue *> *> *play(const SCCommandList *list, NSArray<NSValue *> *presses, NSUInteger length) {
+// that has nothing else. L4 stands in for the input and R4 for `held`, the other button of a
+// chord, which is pressed all the time (SCInputCount: none is).
+static NSArray<NSArray<NSValue *> *> *play(const SCCommandList *list, NSArray<NSValue *> *presses, SCInput held, NSUInteger length) {
     static const struct { SCTarget target; uint32_t bit; } lanes[SC_MAX_COMMANDS] = {
         { SCTargetA, SC_BTN_A }, { SCTargetB, SC_BTN_B }, { SCTargetX, SC_BTN_X }, { SCTargetY, SC_BTN_Y }, { SCTargetLB, SC_BTN_LB }, { SCTargetRB, SC_BTN_RB },
     };
@@ -650,6 +724,7 @@ static NSArray<NSArray<NSValue *> *> *play(const SCCommandList *list, NSArray<NS
         stand.commands[i].targetCount = 1;
         stand.commands[i].targets[0] = (uint8_t)lanes[i].target;
         stand.commands[i].cycle = false;
+        if (stand.commands[i].type == SCPressChord) stand.commands[i].partner = stand.commands[i].partner == held ? SCInputR4 : SCInputL5;
     }
     NSMutableData *storage = [NSMutableData dataWithLength:sizeof(SCLayout)];
     SCLayout *layout = storage.mutableBytes;
@@ -666,7 +741,7 @@ static NSArray<NSArray<NSValue *> *> *play(const SCCommandList *list, NSArray<NS
         BOOL down = NO;
         for (NSValue *press in presses) down = down || NSLocationInRange(ms, press.rangeValue);
         state.seq++;
-        state.buttons = down ? SC_BTN_L4 : 0;
+        state.buttons = (down ? SC_BTN_L4 : 0) | (held != SCInputCount ? SC_BTN_R4 : 0);
         SCEngineOutput out;
         SCEngineUpdate(engine, &state, 1 + ms / 1000.0, &out);
         for (int i = 0; i < list->count; i++) {
@@ -686,27 +761,42 @@ static NSArray<NSArray<NSValue *> *> *play(const SCCommandList *list, NSArray<NS
     SCCommandList list;
     SCLayoutGetCommands(self.editor.settings.layout, _input, &list);
     NSUInteger longest = 0, delays = 0, apart = 300;
+    SCInput partner = SCInputCount;     // the one of the first chord
     for (int i = 0; i < list.count; i++) {
         const SCCommand *c = &list.commands[i];
         if (c->type == SCPressLong) longest = MAX(longest, c->pressTime);
         if (c->type == SCPressDouble) apart = c->pressTime;
+        if (c->type == SCPressChord && partner == SCInputCount) partner = (SCInput)c->partner;
         delays = MAX(delays, (NSUInteger)c->startDelay + c->endDelay);
     }
+    if (partner != SCInputCount && _ways.numberOfSegments == 3) [_ways insertSegmentWithTitle:SCText(@"组合键", @"Chord") atIndex:3 animated:NO];
+    if (partner == SCInputCount && _ways.numberOfSegments == 4) {
+        [_ways removeSegmentAtIndex:3 animated:NO];
+        if (_way == 3) _ways.selectedSegmentIndex = _way = 0;
+    }
+    SCInput held = _way == 3 ? partner : SCInputCount;
     NSArray<NSValue *> *presses;
     if (_way == 0) presses = @[[NSValue valueWithRange:NSMakeRange(100, 100)]];
     else if (_way == 1) presses = @[[NSValue valueWithRange:NSMakeRange(100, MAX(longest, 400) + 300)]];
+    else if (_way == 3) presses = @[[NSValue valueWithRange:NSMakeRange(200, 300)]];
     else presses = @[[NSValue valueWithRange:NSMakeRange(100, MIN(80, apart / 4))], [NSValue valueWithRange:NSMakeRange(100 + MIN(200, apart * 2 / 3), 150)]];
     NSUInteger length = NSMaxRange(presses.lastObject.rangeValue) + delays + MAX(apart, 200) + 100;
     length = (length + 199) / 200 * 200;
 
-    NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithObject:[NSString stringWithFormat:SCText(@"手按住 %@", @"You hold %@"), inputName(_input)]];
+    NSString *hand = SCText(@"手按住 %@", @"You hold %@");
+    NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithObject:[NSString stringWithFormat:hand, SCControlTitle(_input)]];
+    NSMutableArray<NSArray<NSValue *> *> *spans = [NSMutableArray arrayWithObject:presses];
+    if (held != SCInputCount) {
+        [titles insertObject:[NSString stringWithFormat:hand, SCControlTitle(held)] atIndex:0];
+        [spans insertObject:@[[NSValue valueWithRange:NSMakeRange(0, length)]] atIndex:0];
+    }
+    NSUInteger hands = titles.count;
     for (int i = 0; i < list.count; i++) {
         SCCommand *c = &list.commands[i];
-        [titles addObject:[NSString stringWithFormat:SCText(@"%@：%@", @"%@: %@"), SCPressTitle((SCPressType)c->type), SCCommandTitle(c)]];
+        [titles addObject:[NSString stringWithFormat:SCText(@"%@：%@", @"%@: %@"), SCPressTitle((SCPressType)c->type), [self.editor titleOfCommand:c]]];
     }
-    NSMutableArray<NSArray<NSValue *> *> *spans = [NSMutableArray arrayWithObject:presses];
-    [spans addObjectsFromArray:play(&list, presses, length)];
-    [_timeline showTitles:titles spans:spans length:length];
+    [spans addObjectsFromArray:play(&list, presses, held, length)];
+    [_timeline showTitles:titles spans:spans hands:hands length:length];
 
     NSMutableArray<SCFormSection *> *sections = [NSMutableArray array];
     [sections addObject:[SCFormSection header:nil footer:SCText(@"横轴是毫秒。蓝色是每个指令按着的时间，用插件自己的判断逻辑算出来的，和游戏里一样。",
@@ -720,10 +810,10 @@ static NSArray<NSArray<NSValue *> *> *play(const SCCommandList *list, NSArray<NS
     for (int i = 0; i < list.count; i++) {
         SCCommand *c = &list.commands[i];
         int index = i;
-        SCRow *row = [SCRow title:SCCommandTitle(c) value:SCPressTitle((SCPressType)c->type) opens:^{
+        SCRow *row = [SCRow title:[editor titleOfCommand:c] value:SCPressTitle((SCPressType)c->type) opens:^{
             return [[SCCommandPage alloc] initWithEditor:editor input:input index:index];
         } from:self];
-        row.detail = SCCommandNotes(input, c);
+        row.detail = [editor notesOfCommand:c on:input];
         [rows addObject:row];
     }
     SCRow *add = [SCRow button:SCText(@"再加一个指令…", @"Add an Extra Command…") action:^(UIView *source) { if (weakSelf) addCommand(weakSelf, input); }];

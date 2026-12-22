@@ -21,6 +21,7 @@
 #import "SCEditor.h"
 #import "SCHaptics.h"
 #import "SCLanguage.h"
+#import "SCLayoutTitles.h"
 #import "SCLog.h"
 
 typedef NS_ENUM(int, SCOverlayMode) {
@@ -35,6 +36,7 @@ static const CGFloat kButtonSize = 44, kEdgeGap = 6, kPanelWidth = 400, kPanelGa
 static const double kStaysAfterLinkSeconds = 30;
 static const double kIdleSeconds = 4;
 static const double kPillSeconds = 3.5;
+static const double kSetNoticeSeconds = 0.4;        // at least so long between two about the action set
 // The battery level comes a moment after the link; a greeting without it is of little use.
 static const double kGreetingWaitSeconds = 3;
 static const int kLowPercent = 15, kVeryLowPercent = 5;
@@ -43,6 +45,8 @@ static const int kLowPercent = 15, kVeryLowPercent = 5;
 static _Atomic int gMode = SCOverlayOff;
 static _Atomic BOOL gShown, gOpen;
 static _Atomic int gOpened, gChanges;
+static _Atomic int gSetNow;             // the action set to tell of
+static _Atomic BOOL gSetWaits;          // that is going to happen
 
 #pragma mark - The window
 
@@ -298,7 +302,7 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
 
     dispatch_source_t _timer;
     BOOL _wasReady, _everReady, _greeted, _saidLow, _saidVeryLow;
-    double _readyAt, _lastReady, _pillUntil;
+    double _readyAt, _lastReady, _pillUntil, _setTold;
 }
 
 #pragma mark Start
@@ -333,10 +337,13 @@ static NSString *batterySymbol(const SCCoreBattery *battery) {
     NSString *mode = SCConfigString(@"overlay", @"button").lowercaseString;
     if ([mode isEqualToString:@"off"]) _mode = SCOverlayOff;
     else if ([mode isEqualToString:@"qam"]) {
-        // With nothing on the controller that opens the menu, there has to be the button.
+        // With an action set in which nothing on the controller opens the menu, there has to be the button.
         [self readSettings];
-        _mode = SCLayoutPresses(_own.layout, SCTargetOverlay) ? SCOverlayQAM : SCOverlayButton;
-        if (_mode == SCOverlayButton) SCLogOnce(@"overlay.unreachable", @"overlay: nothing on the controller opens the menu any more, so its button is shown in spite of overlay = qam");
+        const SCProfile *profile = _own.profile;
+        int without = -1;
+        for (int set = profile->setCount - 1; set >= 0; set--) if (!SCActionSetAlwaysPresses(profile->sets[set], SCTargetOverlay)) without = set;
+        _mode = without < 0 ? SCOverlayQAM : SCOverlayButton;
+        if (without >= 0) SCLogOnce(@"overlay.unreachable", @"overlay: in action set %d, or with one of its layers on, nothing on the controller opens the menu, so its button is shown in spite of overlay = qam", without + 1);
     } else {
         if (![mode isEqualToString:@"button"]) SCLogOnce(@"overlay.mode", @"overlay: WARNING: overlay = '%@' is not one of button, qam, off; using button", mode);
         _mode = SCOverlayButton;
@@ -576,6 +583,8 @@ static UIWindowScene *frontScene(void) {
         _pages.navigationBar.standardAppearance = _pages.navigationBar.scrollEdgeAppearance = _pages.navigationBar.compactAppearance = bar;
         _pages.navigationBar.tintColor = [UIColor systemBlueColor];
     }
+    // Who opens the menu means the buttons as they are right now, or wants to go on where they left off.
+    if (_pages.viewControllers.count == 1) [_editor choose:(SCPlace){ SCCoreCurrentSet(NULL), -1 }];
 
     _panel = [UIView new];
     _panel.accessibilityIdentifier = @"sctweak.panel";
@@ -685,6 +694,24 @@ static UIWindowScene *frontScene(void) {
     });
 }
 
+// Not for every change while they come one after another: then the news is where it went.
+- (void)setChanged {
+    double wait = _setTold + kSetNoticeSeconds - SCUptime();
+    if (wait > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC) + 1), dispatch_get_main_queue(), ^{ [self setChanged]; });
+        return;
+    }
+    _setTold = SCUptime();
+    atomic_store(&gSetWaits, NO);       // from here on a change is one more
+    int set = atomic_load(&gSetNow);
+    if (!SCConfigBool(@"setNotice", YES)) return;
+    SCProfile *profile = SCCoreCopyProfile();
+    if (profile && set < profile->setCount) {
+        [self say:[NSString stringWithFormat:SCText(@"动作集：%@", @"Action Set: %@"), SCSetTitle(profile, set)] symbol:@"square.stack.3d.up" tint:nil];
+    }
+    SCProfileFree(profile);
+}
+
 #pragma mark The settings
 
 - (SCTweakSettings *)readBase {
@@ -745,7 +772,8 @@ static UIWindowScene *frontScene(void) {
     if (!_applyWaits) return;
     _applyWaits = NO;
     [self store];
-    SCCoreReloadSettings();
+    SCCoreReloadSettings(_own.startsOver);
+    _own.startsOver = NO;
     SCHapticsReloadSettings();
     [self readMode];
 }
@@ -791,6 +819,8 @@ static UIWindowScene *frontScene(void) {
 }
 
 - (BOOL)editorCopyControls:(SCRawState *)state { return SCCoreCopyControls(state); }
+- (int)editorCurrentSet:(uint8_t *)layers { return SCCoreCurrentSet(layers); }
+- (BOOL)editorTurnCamera:(SCSource)source degrees:(double)degrees { return SCCoreTurnCamera(source, degrees); }
 
 - (void)editorWillType {
     if (_window.typing) return;
@@ -826,6 +856,17 @@ void SCOverlayRequested(void) {
         return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{ [gOverlay toggle]; });
+}
+
+void SCOverlaySetChanged(int set) {
+    if (atomic_load(&gMode) == SCOverlayOff) return;
+    atomic_store(&gSetNow, set);
+    if (atomic_exchange(&gSetWaits, YES)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // (Before the start there is nobody to tell.)
+        if (gOverlay) [gOverlay setChanged];
+        else atomic_store(&gSetWaits, NO);
+    });
 }
 
 NSString *SCOverlayStatusLine(void) {

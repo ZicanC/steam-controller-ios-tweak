@@ -6,6 +6,7 @@
 //   2. a gesture per input tells a regular press from a long and a double one
 //   3. the commands the gestures set off press their targets, with delays, toggling, repeats
 //   4. sticks and triggers are shaped and added
+//   5. a command that changes the set or the layers does so for the updates after this one
 //
 // Steam publishes no numbers for most of what follows, so the constants are this file's own.
 
@@ -25,6 +26,7 @@ static const uint16_t kClickMicros = 450, kUnclickMicros = 250;     // a trackpa
 
 // Triggers
 static const double kTriggerSlack = 1000;           // released this far below the threshold
+static const double kTriggerHeld = 0.3 * FULL;      // pulled this far it is held, as the partner of a chord and for the gyro
 static const double kTriggerLowest = 300;           // a threshold of zero still needs a touch
 static const double kHairTravel = 1500;             // a hair trigger answers to a change of direction this large
 static const double kHipWindow[] = { [SCTriggerHipAggressive] = 0.10, [SCTriggerHipNormal] = 0.20,
@@ -45,8 +47,20 @@ static const double kFlickSpeed = 0.5;              // slower than this at relea
 static const double kBallStops = 0.1;
 static const double kFriction[] = { [SCFrictionOff] = 0, [SCFrictionLow] = 1.0, [SCFrictionMedium] = 2.2,
                                     [SCFrictionHigh] = 5.0, [SCFrictionNone] = 0 };     // of its speed, lost per second
+// Swipes and the wheel
+static const double kNotchOn = 0.05, kNotchOff = 0.04;      // seconds: each is a tap a game notices, also at 30 frames a second
+static const int kNotchesWaiting = 3;               // more than that and it would still be tapping long after the thumb has stopped
+static const double kSwipeRest = 0.15;              // the gyro has to be calm for so long between two swipes: the way back is none
+
+// A flick stick, and the tilted controller
+static const double kFlickSettle = 0.025;           // seconds in which the camera gets to where it should be, if the game is quick enough
+static const double kFlickTremble = 0.4;            // degrees a stick at rest seems to go round
+static const double kFlickTick = 10.0;              // degrees from tick to tick
+static const double kTiltRamp = 2.0;                // degrees in which the minimum output comes in
+
 static const int kLostReportsKept = 2;              // a touch gone for this many reports may still be the same one
 static const double kStaleSeconds = 0.05;           // without a report for this long the thumb counts as resting
+static const double kStickRest = 0.12;              // well past what a stick reads at rest
 
 enum { Up, Down, Left, Right };                     // as the direction inputs follow each other in SCInput
 #define BIT(direction) (1u << (direction))
@@ -86,11 +100,25 @@ typedef struct {
     double tapUntil;
 } Trigger;
 
-// A stick or a trackpad.
+// Taps of a direction that are still to come.
+typedef struct {
+    int    waiting;
+    double until, next;         // the end of the one that is shown, and when the next may begin
+} Taps;
+
+// A stick, a trackpad or the gyro.
 typedef struct {
     unsigned directions;
     double   pulsesSince;       // analog emulation: when the first direction was pressed
     bool     beyondRing;
+    bool     engaged;           // wheel: it is being turned; flick stick: it is pushed out
+    double   angle;             // ... and stood there last, degrees clockwise from the far side
+    double   travelled;         // degrees since the last notch, or the last tick
+    double   toTurn;            // flick stick: what the camera still has to turn
+    Taps     taps[4];
+    bool     swiped;            // with this touch
+    double   fromX, fromY;      // where the way of the next swipe begins
+    double   calmSince;         // gyro
     SCPadFeel feel;
     // Trackpads only from here on
     bool   touching;            // and x, y are known
@@ -106,6 +134,12 @@ typedef struct {
     SCPadSwipe swipe;
 } Surface;
 
+// Who says whether an input is down. A layer can change the very control that holds it on:
+// switch it off, or move the point from which on it counts. What is in effect then does not see
+// the press that is going on; the layer would end, the press be back, and so on with every
+// report. In that case the control itself has the say, until it is let go.
+typedef enum { ByLayout, Unsure, ByControl } Judge;     // Unsure: the next update will show
+
 // How long one report lasts. Reports arrive several at a time over Bluetooth, so the time
 // between two arrivals says little; their numbers and a second of patience say it all.
 typedef struct {
@@ -119,15 +153,31 @@ typedef struct {
 } Pace;
 
 struct SCEngine {
-    SCLayout layout;
+    SCProfile *profile;
+    int      set;                               // the one in use
+    unsigned added, on;                         // its layers: put on to stay, and all that are on now
+    uint8_t  order[SC_MAX_LAYERS];              // the latter, the topmost last
+    int      layerCount;
+    SCLayout layout;                            // what all that comes to
     SCEngineOptions options;
-    SCCommandList commands[SCInputCount];       // in effect, with what their source says about them
+    SCCommandList next[SCInputCount];           // what `layout` has the inputs do, with what their source says about it
+    SCCommandList commands[SCInputCount];       // what they are doing
+    uint8_t from[SCInputCount];                 // the set these are from: a layer's number means one of that set
+    bool    stale[SCInputCount];                // `next` is something else by now, but the input is not done with these
+    bool    owed[SCInputCount];                 // ... and was held when that changed: its release is news to the new ones
+    uint8_t judge[SCInputCount];                // Judge
+    double  pulledPast[2];                      // ... of a soft pull: the threshold it counts from
+    bool    down[SCInputCount];                 // in the last update
     bool    muted[SCInputCount];                // counts as up until it has been up
     Gesture gestures[SCInputCount][2];          // [1]: of the inverted input
     Command run[SCInputCount][SC_MAX_COMMANDS];
     unsigned dpadBefore, dpadWinner;
     Trigger triggers[2];
-    Surface sticks[2], pads[2];
+    Surface sticks[2], pads[2], gyro;
+    SCEngineMotion motion;
+    bool    gyroOn, gyroPressed, gyroToggled;   // whether it is on, whether its buttons are held, and what those left behind
+    bool    hasNeutral;
+    double  neutralPitch;                       // how the controller was held when it was switched on
     Pace    pace;
     bool    hasState;
     SCRawState state;
@@ -139,12 +189,16 @@ struct SCEngine {
 // What an update adds up.
 typedef struct {
     bool     down[SCInputCount];
+    bool     held[SCInputCount];        // whatever the behaviors make of them: the partners of chords, the gyro's buttons
     uint32_t buttons, repeated;
     unsigned pushed[2];         // the sticks' directions pressed by commands
     float    stick[2][2];
     float    trigger[2];
     bool     overlay;
     uint16_t pulse[2];
+    int      set;               // the set to change to, counted from 1; 0 = none
+    unsigned add, remove, hold; // layers
+    bool     letGo[SCInputCount];       // was down in the last update, and is no longer
 } Frame;
 
 static double clampd(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -232,18 +286,32 @@ static uint32_t targetBit(SCTarget target) {
     }
 }
 
-static void pressTarget(Frame *frame, SCTarget target, bool pressed, bool repeats) {
+// Sets change and layers go on or off with the beginning of a press, and are held on for all
+// of it. `own` is whether the command is one of the set in use, whose layers it means.
+static void askForLayout(Frame *frame, SCTarget target, bool struck, bool own) {
+    if (target < SCTargetAddLayer) {
+        if (struck) frame->set = target - SCTargetSet + 1;
+    } else if (own) {
+        unsigned layer = BIT((target - SCTargetAddLayer) % SC_MAX_LAYERS);
+        if (target >= SCTargetHoldLayer) frame->hold |= layer;
+        else if (struck && target >= SCTargetRemoveLayer) frame->remove |= layer;
+        else if (struck) frame->add |= layer;
+    }
+}
+
+static void pressTarget(Frame *frame, SCTarget target, bool pressed, bool struck, bool own, bool repeats) {
     uint32_t bit = targetBit(target);
     if (repeats) frame->repeated |= bit;
     if (!pressed) return;
     frame->buttons |= bit;
+    if (target >= SCTargetSet && target < SCTargetCount) askForLayout(frame, target, struck, own);
     if (target >= SCTargetLStickUp && target <= SCTargetLStickRight) frame->pushed[0] |= BIT(target - SCTargetLStickUp);
     if (target >= SCTargetRStickUp && target <= SCTargetRStickRight) frame->pushed[1] |= BIT(target - SCTargetRStickUp);
     if (target == SCTargetOverlay) frame->overlay = true;
 }
 
-static void runCommand(Command *c, const SCCommand *command, bool rightSide, double now, Frame *frame) {
-    int risen = 0;
+static void runCommand(Command *c, const SCCommand *command, bool rightSide, bool own, double now, Frame *frame) {
+    int risen = 0, turn = c->turn;
     for (int i = 0; i < c->pending; ) {
         if (((c->rising >> i) & 1) && c->at[i] <= now) { removePending(c, i); c->depth++; risen++; }
         else i++;
@@ -275,24 +343,56 @@ static void runCommand(Command *c, const SCCommand *command, bool rightSide, dou
         if (beat != c->beat) { c->beat = beat; c->turn++; }
         pressed = (now - c->since) - beat * interval < interval / 2;
     }
+    bool struck = c->turn != turn;          // the press begins with this update
     if (command->cycle) {
-        pressTarget(frame, (SCTarget)command->targets[c->turn % command->targetCount], pressed, command->repeat);
+        pressTarget(frame, (SCTarget)command->targets[c->turn % command->targetCount], pressed, struck, own, command->repeat);
     } else {
-        for (int i = 0; i < command->targetCount; i++) pressTarget(frame, (SCTarget)command->targets[i], pressed, command->repeat);
+        for (int i = 0; i < command->targetCount; i++) pressTarget(frame, (SCTarget)command->targets[i], pressed, struck, own, command->repeat);
     }
+}
+
+static bool isAbout(const SCCommand *command, int first, int count) {
+    for (int t = 0; t < command->targetCount; t++) if (command->targets[t] >= first && command->targets[t] < first + count) return true;
+    return false;
+}
+
+static bool changesLayout(const SCCommandList *list) {
+    for (int i = 0; i < list->count; i++) if (isAbout(&list->commands[i], SCTargetSet, SCTargetCount - SCTargetSet)) return true;
+    return false;
+}
+
+// Whether the input holds a layer on, or is about to, that has something else to say about
+// the input itself. What holds a layer on is not that layer's to change: the input keeps its
+// commands as long as it does.
+static bool holdsItself(const SCEngine *e, SCInput input) {
+    if (e->from[input] != e->set) return false;
+    const SCActionSet *set = e->profile->sets[e->set];
+    SCSource source = SCInputSource(input);
+    for (int i = 0; i < e->commands[input].count; i++) {
+        const Command *c = &e->run[input][i];
+        if (!c->on && !c->held && !c->pending && !c->depth) continue;
+        for (int l = 0; l < set->layerCount; l++) {
+            const SCLayer *layer = set->layers[l];
+            if (!isAbout(&e->commands[input].commands[i], SCTargetHoldLayer + l, 1)) continue;
+            if (layer->ownCommands[input] || layer->ownBehavior[source] || memchr(layer->ownValue[source], true, sizeof(layer->ownValue[source]))) return true;
+        }
+    }
+    return false;
 }
 
 #pragma mark - Gestures
 
-static bool isHeldType(uint8_t type) { return type == SCPressRegular || type == SCPressLong || type == SCPressDouble; }
+static bool isHeldType(uint8_t type) { return type != SCPressStart && type != SCPressRelease; }
 
 // The commands of one input that share a gesture: those for the input itself, or those
 // (`invert`) for its opposite.
 typedef struct {
     Gesture *gesture;
+    bool still;                 // the control has not moved: if the gesture begins now, then because the commands are new
     int count;
     const SCCommand *commands[SC_MAX_COMMANDS];
     Command *run[SC_MAX_COMMANDS];
+    unsigned chords;            // bit i: that command is a chord, and its partner is held
     double longFrom;            // the shortest long press; infinite without one
     double doubleWithin;        // the longest time for a double press; negative without one
 } Group;
@@ -325,16 +425,20 @@ static void follow(const Group *group, bool down, double now) {
     if (!g->down) settle(group, now);
 
     if (down && !g->down) {
-        bool second = g->presses == 1 && !g->taken && now - g->since <= group->doubleWithin;
-        g->presses = second ? 2 : 1;
+        // A chord is settled at once: its partner is held or it is not. It is the whole
+        // gesture then, neither the first press of a double one nor the start of a long one.
+        bool chord = group->chords != 0;
+        bool second = !chord && g->presses == 1 && !g->taken && now - g->since <= group->doubleWithin;
+        g->presses = chord || second ? 2 : 1;
         if (!second) g->since = now;
-        g->taken = second;
+        g->taken = chord || second;
         g->pressWaits = g->releaseWaits = false;
         for (int i = 0; i < group->count; i++) {
             const SCCommand *c = group->commands[i];
-            if (c->type == SCPressStart) tap(group->run[i], c, now);
+            if (c->type == SCPressStart && !group->still) tap(group->run[i], c, now);
+            if (group->chords & (1u << i)) press(group->run[i], c, now);
             if (c->type == SCPressDouble && second && now - g->since <= c->pressTime / 1000.0) press(group->run[i], c, now);
-            if (c->type != SCPressRegular) continue;
+            if (c->type != SCPressRegular || (c->interruptable && chord)) continue;
             if (!c->interruptable || !rivals) press(group->run[i], c, now);
             else if (!second) g->pressWaits = true;
         }
@@ -342,9 +446,9 @@ static void follow(const Group *group, bool down, double now) {
         for (int i = 0; i < group->count; i++) {
             const SCCommand *c = group->commands[i];
             if (isHeldType(c->type)) release(group->run[i], c, now);
-            if (c->type != SCPressRelease) continue;
+            if (c->type != SCPressRelease || (c->interruptable && g->taken)) continue;
             if (!c->interruptable || !rivals) tap(group->run[i], c, now);
-            else if (!g->taken) g->releaseWaits = true;
+            else g->releaseWaits = true;
         }
     }
     g->down = down;
@@ -358,15 +462,18 @@ static void follow(const Group *group, bool down, double now) {
     settle(group, now);
 }
 
-static void followInput(SCEngine *e, SCInput input, bool down, double now) {
+static void followInput(SCEngine *e, SCInput input, bool down, double now, const Frame *frame) {
     const SCCommandList *list = &e->commands[input];
     for (int inverted = 0; inverted < 2; inverted++) {
-        Group group = { .gesture = &e->gestures[input][inverted], .longFrom = INFINITY, .doubleWithin = -1 };
+        // What an input does while it is up belongs to the new layout once it is up.
+        if (inverted && e->stale[input] && !holdsItself(e, input)) continue;
+        Group group = { .gesture = &e->gestures[input][inverted], .still = inverted && !e->down[input], .longFrom = INFINITY, .doubleWithin = -1 };
         for (int i = 0; i < list->count; i++) {
             const SCCommand *c = &list->commands[i];
             if (c->invert != (inverted == 1)) continue;
             group.commands[group.count] = c;
             group.run[group.count++] = &e->run[input][i];
+            if (c->type == SCPressChord && c->partner < SCInputCount && frame->held[c->partner]) group.chords |= 1u << (group.count - 1);
             if (c->type == SCPressLong) group.longFrom = fmin(group.longFrom, c->pressTime / 1000.0);
             if (c->type == SCPressDouble) group.doubleWithin = fmax(group.doubleWithin, c->pressTime / 1000.0);
         }
@@ -376,19 +483,9 @@ static void followInput(SCEngine *e, SCInput input, bool down, double now) {
 
 #pragma mark - Shapes
 
-static double exponentOf(const int32_t *v) {
-    switch (v[SCSetCurve]) {
-        case SCCurveQuick:  return 0.6;
-        case SCCurveGentle: return 1.6;
-        case SCCurveSoft:   return 2.5;
-        case SCCurveCustom: return v[SCSetCurveExponent] / 100.0;
-        default:            return 1.0;
-    }
-}
-
 static double curved(const int32_t *v, double n) {
     if (n <= 0 || n >= 1) return n;         // (a stick can read a little more than 1 in the corners)
-    double exponent = exponentOf(v);
+    double exponent = SCCurveExponentOf(v);
     return exponent == 1.0 ? n : pow(n, exponent);
 }
 
@@ -526,6 +623,95 @@ static void useAsDpad(const SCEngine *e, const int32_t *v, Surface *s, SCInput f
     pressDirections(firstDirection, shown, frame);
 }
 
+static double degreesOf(double x, double y) { return atan2(x, y) * 180.0 / M_PI; }      // clockwise from the far side
+
+static void addTap(Taps *taps) { if (taps->waiting < kNotchesWaiting) taps->waiting++; }
+
+static bool isTapping(Taps *taps, double now) {
+    if (now < taps->until) return true;
+    if (taps->waiting == 0 || now < taps->next) return false;
+    taps->waiting--;
+    taps->until = now + kNotchOn;
+    taps->next = taps->until + kNotchOff;
+    return true;
+}
+
+static void showTaps(Surface *s, int count, SCInput first, double now, Frame *frame) {
+    for (int i = 0; i < count; i++) frame->down[first + i] = isTapping(&s->taps[i], now);
+}
+
+static int mainDirection(double x, double y) {
+    return fabs(x) >= fabs(y) ? (x > 0 ? Right : Left) : (y > 0 ? Up : Down);
+}
+
+// Each way of the set length in one direction is a tap of it, or only the first of a touch.
+static void followSwipe(const int32_t *v, Surface *s) {
+    if (s->landed) {
+        s->fromX = s->x;
+        s->fromY = s->y;
+        s->swiped = false;
+    }
+    double dx = s->x - s->fromX, dy = s->y - s->fromY;
+    if (!s->touching || (s->swiped && !v[SCSetSwipeRepeat]) || fmax(fabs(dx), fabs(dy)) < v[SCSetSwipeDistance] / FULL) return;
+    addTap(&s->taps[mainDirection(dx, dy)]);
+    s->swiped = true;
+    s->fromX = s->x;
+    s->fromY = s->y;
+}
+
+// taps[0] is clockwise, to the right or down; taps[1] the other way.
+static void followWheel(const int32_t *v, Surface *s, bool active, int motion, double x, double y, bool right, Frame *frame) {
+    if (!active) { s->engaged = false; s->travelled = 0; return; }
+    double at = motion == SCWheelCircular ? degreesOf(x, y) : (motion == SCWheelHorizontal ? x : -y) * SC_WHEEL_TRAVEL;
+    if (s->engaged) s->travelled += motion == SCWheelCircular ? remainder(at - s->angle, 360.0) : at - s->angle;
+    s->engaged = true;
+    s->angle = at;
+    double step = fmax(v[SCSetWheelStep], 1);
+    while (fabs(s->travelled) >= step) {
+        int way = s->travelled < 0;
+        s->travelled -= copysign(step, s->travelled);
+        s->taps[!way].waiting = 0;
+        addTap(&s->taps[way]);
+        wantPulse(frame, right, kLevelMicros[v[SCSetSlideHaptics]]);
+    }
+}
+
+static double snapped(double angle, int snap) {
+    static const double steps[] = { [SCFlickSnapEighths] = 45, [SCFlickSnapSixths] = 60, [SCFlickSnapQuarters] = 90, [SCFlickSnapHalves] = 180 };
+    if (snap == SCFlickForwardOnly) return 0;
+    return snap == SCFlickSnapNone ? angle : round(angle / steps[snap]) * steps[snap];
+}
+
+// Pushed out, the camera turns to where the stick points, and with it as it goes round. A
+// stick can only say how fast to turn, though: the angle still missing is worked off at the
+// speed the game is known to turn with.
+static void useAsFlickStick(const int32_t *v, Surface *s, bool active, double x, double y, double elapsed, bool right, Frame *frame) {
+    double radius = v[SCSetFlickRadius] / FULL * (s->engaged ? 0.85 : 1.0), angle = degreesOf(x, y);
+    bool out = active && hypot(x, y) >= radius;
+    if (out && !s->engaged) {
+        s->toTurn = snapped(angle, v[SCSetFlickSnap]);
+        s->angle = angle;
+        s->travelled = 0;
+    } else if (out) {
+        // The angle is dragged along once the stick is further round than it trembles.
+        double moved = remainder(angle - s->angle, 360.0);
+        moved = copysign(fmax(fabs(moved) - kFlickTremble, 0), moved);
+        s->angle += moved;
+        s->toTurn += moved * v[SCSetFlickSensitivity] / 100.0;
+        s->travelled += fabs(moved);
+        if (s->travelled >= kFlickTick) {
+            s->travelled = fmod(s->travelled, kFlickTick);
+            wantPulse(frame, right, kLevelMicros[v[SCSetSlideHaptics]]);
+        }
+    }
+    s->engaged = out;
+    if (fabs(s->toTurn) < 0.05) return;     // too little to see; with more of it, it will count
+    double speed = v[SCSetTurnSpeed], least = v[SCSetMinOutput] / FULL;
+    double share = clampd(s->toTurn / (speed * fmax(kFlickSettle, elapsed)), -1, 1);
+    s->toTurn -= share * speed * elapsed;
+    addStick(frame, v[SCSetCameraStick] != 0, copysign(least + (1 - least) * fabs(share), share), 0);
+}
+
 static bool inRing(const int32_t *v, Surface *s, bool deflected, double r) {
     s->beyondRing = deflected && r >= v[SCSetRingRadius] / FULL * (s->beyondRing ? 0.95 : 1.0);
     return deflected && s->beyondRing != (v[SCSetRingInvert] != 0);
@@ -615,7 +801,7 @@ static void slideTicks(SCEngine *e, Surface *s, const int32_t *v, bool touching,
     }
 }
 
-static void useStick(SCEngine *e, int side, double now, Frame *frame) {
+static void useStick(SCEngine *e, int side, double now, double elapsed, Frame *frame) {
     const SCRawState *state = &e->state;
     SCSource source = side ? SCSourceRightStick : SCSourceLeftStick;
     SCBehavior behavior = (SCBehavior)e->layout.behavior[source];
@@ -627,10 +813,15 @@ static void useStick(SCEngine *e, int side, double now, Frame *frame) {
 
     frame->down[click] = (state->buttons & (side ? SC_BTN_R3 : SC_BTN_L3)) != 0;
     frame->down[click + 1] = (state->buttons & (side ? SC_BTN_RSTICK_TOUCH : SC_BTN_LSTICK_TOUCH)) != 0;
-    bool deflected = r > 0.12;              // well past what a stick reads at rest
-    frame->down[click + 2] = inRing(v, s, deflected, r);
+    bool deflected = r > kStickRest;
+    if (behavior == SCBehaviorDirectionalPad || behavior == SCBehaviorJoystick) frame->down[click + 2] = inRing(v, s, deflected, r);
     if (behavior == SCBehaviorDirectionalPad) {
         useAsDpad(e, v, s, click + 3, true, x, y, now, frame);
+    } else if (behavior == SCBehaviorWheel) {
+        followWheel(v, s, deflected && r >= v[SCSetDeadZone] / FULL, SCWheelCircular, x, y, side, frame);
+        showTaps(s, 2, click + 7, now, frame);
+    } else if (behavior == SCBehaviorFlickStick) {
+        useAsFlickStick(v, s, deflected, x, y, elapsed, side, frame);
     } else {
         double outX, outY;
         shapeStick(e, v, x, y, false, &outX, &outY);
@@ -782,8 +973,9 @@ static void usePad(SCEngine *e, int side, double now, double elapsed, bool fresh
             float fx = 0, fy = 0;
             bool followed = s->swipe.active;
             SCPadSwipeUpdate(&s->swipe, touching, x, y, v[SCSetFloatingRange] / FULL, &fx, &fy);
-            // Landed too far out to be a centre: the pad's own is used.
-            if (!followed && s->swipe.active && r > v[SCSetFloatingArea] / FULL) s->swipe.cx = s->swipe.cy = 0;
+            // Landed too far out to be a centre: the pad's own is used. (The largest area is
+            // all of the pad, its corners too.)
+            if (!followed && s->swipe.active && v[SCSetFloatingArea] < FULL && r > v[SCSetFloatingArea] / FULL) s->swipe.cx = s->swipe.cy = 0;
             shapeStick(e, v, fx, fy, true, &outX, &outY);
         } else if (touching) {
             shapeStick(e, v, x, y, false, &outX, &outY);
@@ -794,7 +986,308 @@ static void usePad(SCEngine *e, int side, double now, double elapsed, bool fresh
         if (fresh || s->rolling) moveBall(e, v, s, elapsed, side, frame);
         else if (now - e->lastReport > kStaleSeconds) stopBall(s);
         useAsJoystick(e, v, s, frame);
+    } else if (behavior == SCBehaviorSwipe) {
+        if (fresh) followSwipe(v, s);
+        showTaps(s, 4, click + 3, now, frame);
+    } else if (behavior == SCBehaviorWheel) {
+        int motion = v[SCSetWheelMotion];
+        bool turning = s->touching && (motion != SCWheelCircular || hypot(s->x, s->y) >= v[SCSetDeadZone] / FULL);
+        if (fresh) followWheel(v, s, turning, motion, s->x, s->y, side, frame);
+        showTaps(s, 2, click + 7, now, frame);
+    } else if (behavior == SCBehaviorFlickStick) {
+        useAsFlickStick(v, s, s->touching, s->x, s->y, elapsed, side, frame);
     }
+}
+
+// The controls themselves, whatever their sources make of them.
+static void findHeld(const SCRawState *state, Frame *frame) {
+    static const struct { uint8_t input; uint32_t button; } plain[] = {
+        { SCInputLTFull, SC_BTN_LT_FULL }, { SCInputRTFull, SC_BTN_RT_FULL },
+        { SCInputLStickClick, SC_BTN_L3 }, { SCInputRStickClick, SC_BTN_R3 },
+        { SCInputLStickTouch, SC_BTN_LSTICK_TOUCH }, { SCInputRStickTouch, SC_BTN_RSTICK_TOUCH },
+        { SCInputLPadClick, SC_BTN_LPAD_CLICK }, { SCInputRPadClick, SC_BTN_RPAD_CLICK },
+        { SCInputLPadTouch, SC_BTN_LPAD_TOUCH }, { SCInputRPadTouch, SC_BTN_RPAD_TOUCH },
+        { SCInputDpadUp, SC_BTN_DPAD_UP }, { SCInputDpadDown, SC_BTN_DPAD_DOWN },
+        { SCInputDpadLeft, SC_BTN_DPAD_LEFT }, { SCInputDpadRight, SC_BTN_DPAD_RIGHT },
+    };
+    memcpy(frame->held, frame->down, sizeof(frame->held));
+    for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) frame->held[plain[i].input] = (state->buttons & plain[i].button) != 0;
+    // A pull that means it, whatever threshold and style make of it, or whatever counts there.
+    frame->held[SCInputLTSoft] = frame->down[SCInputLTSoft] || state->trigL > kTriggerHeld;
+    frame->held[SCInputRTSoft] = frame->down[SCInputRTSoft] || state->trigR > kTriggerHeld;
+}
+
+static bool gyroIsOn(SCEngine *e, const int32_t *v, const Frame *frame) {
+    int wanted = v[SCSetGyroButtons], enable = v[SCSetGyroEnable], held = 0;
+    for (int bit = 0; bit < SC_HOLD_INPUTS; bit++) if ((wanted & (1 << bit)) && frame->held[SCHoldInput(bit)]) held |= 1 << bit;
+    bool pressed = v[SCSetGyroButtonsNeeded] ? wanted && held == wanted : held != 0;
+    if (pressed && !e->gyroPressed) e->gyroToggled = !e->gyroToggled;
+    e->gyroPressed = pressed;
+    if (enable == SCGyroAlways || !wanted) return true;
+    return enable == SCGyroToggled ? e->gyroToggled : pressed == (enable == SCGyroWhileHeld);
+}
+
+static double tilted(const int32_t *v, double degrees) {
+    double beyond = fabs(degrees) - v[SCSetTiltDeadZone], least = v[SCSetMinOutput] / FULL;
+    if (beyond <= 0) return 0;
+    double share = clampd(beyond / fmax(v[SCSetTiltRange] - v[SCSetTiltDeadZone], 1), 0, 1);
+    return copysign(least * fmin(beyond / kTiltRamp, 1) + (1 - least) * curved(v, share), degrees);
+}
+
+static void useGyro(SCEngine *e, double now, Frame *frame) {
+    SCBehavior behavior = (SCBehavior)e->layout.behavior[SCSourceGyro];
+    const int32_t *v = e->layout.values[SCSourceGyro];
+    const SCEngineMotion *m = &e->motion;
+    Surface *s = &e->gyro;
+    bool on = behavior != SCBehaviorNone && gyroIsOn(e, v, frame);
+    if (!on || !e->gyroOn) e->hasNeutral = false;
+    e->gyroOn = on;
+    bool live = on && m->live;
+    if (live && !e->hasNeutral) { e->neutralPitch = m->pitch; e->hasNeutral = true; }
+    // Tilted to the right, and away from the player, as one would tilt a tray with a ball.
+    double toRight = live ? m->steer : 0, away = live ? -remainder(m->pitch - e->neutralPitch, 360.0) : 0;
+
+    if (behavior == SCBehaviorDirectionalPad) {
+        double range = fmax(v[SCSetTiltRange], 1);
+        useAsDpad(e, v, s, SCInputGyroUp, live, toRight / range, away / range, now, frame);
+    } else if (behavior == SCBehaviorGyroTilt && live) {
+        double x = v[SCSetTiltAxis] == SCAxisVertical ? 0 : tilted(v, toRight), y = v[SCSetTiltAxis] == SCAxisHorizontal ? 0 : tilted(v, away);
+        double far = hypot(x, y);
+        if (far > 1) { x /= far; y /= far; }
+        addStick(frame, v[SCSetOutputStick] != 0, v[SCSetInvertX] ? -x : x, v[SCSetInvertY] ? -y : y);
+    } else if (behavior == SCBehaviorSwipe) {
+        double x = live ? m->turning[v[SCSetGyroSteer]] : 0, y = live ? m->lifting : 0, speed = fmax(fabs(x), fabs(y));
+        if (speed >= v[SCSetGyroSwipeSpeed] / 2.0) {
+            if (!s->swiped && speed >= v[SCSetGyroSwipeSpeed]) { s->swiped = true; addTap(&s->taps[mainDirection(x, y)]); }
+            s->calmSince = now;
+        } else if (now - s->calmSince >= kSwipeRest) {
+            s->swiped = false;
+        }
+        showTaps(s, 4, SCInputGyroUp, now, frame);
+    }
+}
+
+#pragma mark - Sets and layers
+
+static void forgetInput(SCEngine *e, int input) {
+    memset(e->gestures[input], 0, sizeof(e->gestures[input]));
+    memset(e->run[input], 0, sizeof(e->run[input]));
+    for (int i = 0; i < SC_MAX_COMMANDS; i++) e->run[input][i].turn = -1;
+}
+
+// The commands of an input as they take effect: a source can have a say in their haptics,
+// and a trigger in their repeating.
+static void effectiveCommands(const SCLayout *layout, SCInput input, SCCommandList *out) {
+    SCSource source = SCInputSource(input);
+    SCBehavior behavior = (SCBehavior)layout->behavior[source];
+    memset(out, 0, sizeof(*out));
+    if (!SCInputExists(input, behavior)) return;
+    SCLayoutGetCommands(layout, input, out);
+    const int32_t *v = layout->values[source];
+    for (int i = 0; i < out->count; i++) {
+        SCCommand *c = &out->commands[i];
+        if (SCSettingApplies(layout, source, SCSetHaptics) && v[SCSetHaptics] != SCOverrideCommand) {
+            c->haptics = (uint8_t)(v[SCSetHaptics] - SCOverrideOff);
+        }
+        if (behavior == SCBehaviorTrigger && v[SCSetTriggerRepeat] && isHeldType(c->type)) {
+            c->repeat = true;
+            c->repeatInterval = (uint16_t)v[SCSetTriggerRepeatInterval];
+        }
+    }
+}
+
+// Whether something of what the input has set off is still going on. Not what stays on
+// after the release until it is switched off: that ends with the commands.
+static bool isBusy(const SCEngine *e, SCInput input) {
+    const Gesture *g = &e->gestures[input][0];
+    if (g->down || g->pressWaits || g->releaseWaits) return true;
+    for (int i = 0; i < e->commands[input].count; i++) {
+        const Command *c = &e->run[input][i];
+        if (!e->commands[input].commands[i].invert && (c->pending || c->held || c->depth > 0)) return true;
+    }
+    return false;
+}
+
+static void takeCommands(SCEngine *e, SCInput input) {
+    e->commands[input] = e->next[input];
+    e->from[input] = (uint8_t)e->set;
+    e->stale[input] = e->owed[input] = false;
+    forgetInput(e, input);
+}
+
+// An input with stale commands gets the new ones: with its next press, or once it is done
+// with the old ones. If it was held at the change, the new ones hear of its release, so that
+// "start: set2" here and "release: set1" there make a set for as long as a button is held.
+static void renewCommands(SCEngine *e, SCInput input, bool down, double now) {
+    bool pressed = down && !e->down[input];
+    if (holdsItself(e, input) || (!pressed && (down || isBusy(e, input)))) return;
+    bool owed = e->owed[input] && !down;
+    for (int i = 0; i < e->commands[input].count; i++) owed = owed && e->commands[input].commands[i].type != SCPressRelease;
+    takeCommands(e, input);
+    const SCCommandList *list = &e->commands[input];
+    for (int i = 0; owed && i < list->count; i++) {
+        if (list->commands[i].type == SCPressRelease && !list->commands[i].invert) tap(&e->run[input][i], &list->commands[i], now);
+    }
+}
+
+// Whether an input is there only with some behaviors of its source. The same input is
+// another thing with another of them: "up" on a d-pad, and the upper one of four buttons.
+static bool isPartOfBehavior(SCInput input) { return !SCInputExists(input, SCBehaviorSingleButton); }
+
+// Whether the control of an input is held, whatever the layout makes of it. For the ring and
+// the directions that means a thumb on the pad, or the stick out of its centre. (Of a tilt
+// there is nothing to go by.)
+static bool isControlHeld(const SCEngine *e, SCInput input, const Frame *frame) {
+    const SCRawState *state = &e->state;
+    switch (SCInputSource(input)) {
+        case SCSourceLeftTrigger: case SCSourceRightTrigger: {
+            if (input != SCInputLTSoft && input != SCInputRTSoft) break;
+            bool right = input == SCInputRTSoft;
+            return (right ? state->trigR : state->trigL) >= fmax(e->pulledPast[right] - kTriggerSlack, kTriggerLowest / 2);
+        }
+        case SCSourceLeftStick:
+            if (input > SCInputLStickTouch) return hypot(state->lx, state->ly) > kStickRest * FULL;
+            break;
+        case SCSourceRightStick:
+            if (input > SCInputRStickTouch) return hypot(state->rx, state->ry) > kStickRest * FULL;
+            break;
+        case SCSourceLeftPad:  if (input > SCInputLPadTouch) return frame->held[SCInputLPadTouch]; break;
+        case SCSourceRightPad: if (input > SCInputRPadTouch) return frame->held[SCInputRPadTouch]; break;
+        case SCSourceGyro: return false;
+        default: break;
+    }
+    return frame->held[input];
+}
+
+// Whether an input is down; `seen` says whether the layout thinks so.
+static bool isDown(SCEngine *e, SCInput input, bool seen, const Frame *frame) {
+    if (e->judge[input] == ByLayout) return seen;
+    bool held = isControlHeld(e, input, frame);
+    if (e->judge[input] == Unsure) e->judge[input] = held && !seen ? ByControl : ByLayout;
+    return e->judge[input] == ByControl ? held : seen;
+}
+
+// Whether what the input is at, from a layout that is not in effect any more, is still in the
+// profile: in the set it is from, or in one of its layers.
+static bool isStillThere(const SCEngine *e, SCInput input) {
+    const SCActionSet *set = e->profile->sets[e->from[input]];
+    SCLayout *layout = malloc(sizeof(*layout));
+    bool found = false;
+    for (int l = -1; layout && !found && l < set->layerCount; l++) {
+        *layout = set->layout;
+        if (l >= 0) SCLayerPutOn(set->layers[l], layout);
+        SCCommandList list;
+        effectiveCommands(layout, input, &list);
+        found = SCCommandListEqual(&list, &e->commands[input]);
+    }
+    free(layout);
+    return found;
+}
+
+// What has another layout come into effect.
+typedef enum {
+    ByCommand,          // the inputs get to it one by one
+    ByEdit,             // of the profile: takes effect at once
+    ByStart,            // a profile, or a set of it, that has nothing to do with what was in effect
+} Change;
+
+// Puts what the set in use and its layers come to into effect. `frame` is that of the command.
+static void useLayout(SCEngine *e, Change how, const Frame *frame) {
+    static const SCSettingID enabling[] = { SCSetGyroEnable, SCSetGyroButtons, SCSetGyroButtonsNeeded };
+    uint8_t before[SCSourceCount];
+    int32_t values[SCSourceCount][SCSettingCount];
+    memcpy(before, e->layout.behavior, sizeof(before));
+    memcpy(values, e->layout.values, sizeof(values));
+    SCProfileResolve(e->profile, e->set, e->order, e->layerCount, &e->layout);
+    bool sameGyro = before[SCSourceGyro] == e->layout.behavior[SCSourceGyro];
+    for (int i = 0; i < 3; i++) sameGyro = sameGyro && values[SCSourceGyro][enabling[i]] == e->layout.values[SCSourceGyro][enabling[i]];
+    // Switched on and off by other means, or for something else: it starts off, and a button
+    // that is held already is not a press.
+    if (!sameGyro) { e->gyroToggled = false; e->gyroPressed = true; }
+    for (int source = 0; source < SCSourceCount; source++) {
+        if (before[source] == e->layout.behavior[source]) continue;
+        switch (source) {
+            case SCSourceDpad: e->dpadBefore = e->dpadWinner = 0; break;
+            case SCSourceLeftTrigger: case SCSourceRightTrigger: memset(&e->triggers[source - SCSourceLeftTrigger], 0, sizeof(Trigger)); break;
+            case SCSourceLeftStick: case SCSourceRightStick: memset(&e->sticks[source - SCSourceLeftStick], 0, sizeof(Surface)); break;
+            case SCSourceLeftPad: case SCSourceRightPad: {
+                // The click's feel goes on: the pad may be pressed right now.
+                Surface *s = &e->pads[source - SCSourceLeftPad];
+                SCPadFeel feel = s->feel;
+                memset(s, 0, sizeof(*s));
+                s->feel = feel;
+                break;
+            }
+            case SCSourceGyro: memset(&e->gyro, 0, sizeof(Surface)); e->hasNeutral = false; break;
+            default: break;
+        }
+    }
+    for (int i = 0; i < SCInputCount; i++) {
+        SCInput input = (SCInput)i;
+        SCSource source = SCInputSource(input);
+        bool other = before[source] != e->layout.behavior[source], another = other && isPartOfBehavior(input);
+        bool matters = changesLayout(&e->commands[input]), itself = holdsItself(e, input);
+        SCCommandList list;
+        effectiveCommands(&e->layout, input, &list);
+        bool untouched = !other && SCCommandListEqual(&list, &e->next[input]);
+        e->next[input] = list;
+        if (how == ByEdit && untouched && (!e->stale[input] || isStillThere(e, input))) {
+            // The edit is about something else.
+        } else if (SCCommandListEqual(&list, &e->commands[input]) && !(how == ByCommand ? another : other)) {
+            e->from[input] = (uint8_t)e->set;
+            e->stale[input] = e->owed[input] = false;
+        } else if (how != ByCommand) {
+            takeCommands(e, input);
+            e->muted[input] = e->hasState && input != SCInputAlways;    // ends with the next report in which the input is up
+        } else if (another && !itself && !(matters && e->down[input])) {
+            takeCommands(e, input);
+            e->judge[input] = ByLayout;
+            e->down[input] = false;
+        } else {
+            if (!e->stale[input]) e->owed[input] = e->down[input] && !e->muted[input] && input != SCInputAlways;
+            e->stale[input] = true;
+        }
+
+        // An input that changes sets or layers, and a control that means something else from
+        // here on: that must neither end its press nor look like one. See Judge.
+        matters = matters || changesLayout(&list);
+        if (!matters || (!other && !memcmp(values[source], e->layout.values[source], sizeof(values[source])))) continue;
+        if (e->down[input] || itself) {
+            if (e->judge[input] != ByLayout) continue;
+            // What is not there now cannot be seen, and "up" of four buttons is not "up" of a
+            // d-pad. A ring is a ring.
+            bool ring = input == SCInputLStickRing || input == SCInputRStickRing || input == SCInputLPadRing || input == SCInputRPadRing;
+            e->judge[input] = SCInputExists(input, (SCBehavior)e->layout.behavior[source]) && (!another || ring) ? Unsure : ByControl;
+            if (input == SCInputLTSoft || input == SCInputRTSoft) e->pulledPast[input == SCInputRTSoft] = values[source][SCSetTriggerThreshold];
+        } else {
+            e->judge[input] = ByLayout;
+            if (another || (frame && frame->letGo[input])) e->muted[input] = true;
+        }
+    }
+}
+
+// What the commands of this update say about the set and the layers.
+static void changeSetAndLayers(SCEngine *e, const Frame *frame) {
+    int set = e->set;
+    unsigned added = (e->added | frame->add) & ~frame->remove, held = frame->hold, before = e->on;
+    bool anew = frame->set > 0 && frame->set <= e->profile->setCount;
+    if (anew) {
+        set = frame->set - 1;
+        added = held = 0;
+    }
+    unsigned there = BIT(e->profile->sets[set]->layerCount) - 1;
+    e->added = added & there;
+    unsigned on = (added | held) & there;
+    if (set == e->set && on == before) return;
+    if (set != e->set) before = 0;
+    // The layers that stay on keep their order, new ones come on top.
+    int count = 0;
+    for (int i = 0; before && i < e->layerCount; i++) if (on & BIT(e->order[i])) e->order[count++] = e->order[i];
+    for (int l = 0; l < SC_MAX_LAYERS; l++) if (on & ~before & BIT(l)) e->order[count++] = (uint8_t)l;
+    e->layerCount = count;
+    e->on = on;
+    e->set = set;
+    useLayout(e, ByCommand, frame);
 }
 
 #pragma mark - An update
@@ -810,23 +1303,39 @@ static void run(SCEngine *e, double now, double elapsed, bool fresh, SCEngineOut
     Frame frame;
     memset(&frame, 0, sizeof(frame));
     for (int input = SCInputA; input <= SCInputQAM; input++) frame.down[input] = (e->state.buttons & plain[input]) != 0;
+    // (What is always on in one set ends before that of another begins.)
+    frame.down[SCInputAlways] = !e->stale[SCInputAlways] || holdsItself(e, SCInputAlways);
     useDpad(e, e->state.buttons, &frame);
     for (int side = 0; side < 2; side++) {
         useTrigger(e, side, now, &frame);
-        useStick(e, side, now, &frame);
+        useStick(e, side, now, elapsed, &frame);
         usePad(e, side, now, elapsed, fresh, &frame);
     }
+    findHeld(&e->state, &frame);
+    useGyro(e, now, &frame);
 
-    for (int input = 0; input < SCInputCount; input++) {
-        bool down = frame.down[input];
+    for (int i = 0; i < SCInputCount; i++) {
+        SCInput input = (SCInput)i;
+        bool seen = frame.down[input], down = isDown(e, input, seen, &frame), stale = e->stale[input];
         if (!down) e->muted[input] = false;
+        if (stale) renewCommands(e, input, down, now);
+        if (e->judge[input] == ByControl && !e->stale[input] && (stale || !down)) {
+            // What the control had the say about is over. Whatever the layout makes of its
+            // having been let go, it is no new press.
+            e->judge[input] = ByLayout;
+            if (!down) e->muted[input] = seen;
+            down = down && seen;
+        }
+        frame.down[input] = down;
+        frame.letGo[input] = e->down[input] && !down;
         const SCCommandList *list = &e->commands[input];
         if (list->count == 0) continue;
-        followInput(e, (SCInput)input, down && !e->muted[input], now);
-        for (int i = 0; i < list->count; i++) {
-            runCommand(&e->run[input][i], &list->commands[i], !SCInputIsLeft((SCInput)input), now, &frame);
+        followInput(e, input, down && !e->muted[input], now, &frame);
+        for (int c = 0; c < list->count; c++) {
+            runCommand(&e->run[input][c], &list->commands[c], !SCInputIsLeft(input), e->from[input] == e->set, now, &frame);
         }
     }
+    memcpy(e->down, frame.down, sizeof(e->down));
     for (int stick = 0; stick < 2; stick++) addPushedStick(&frame, stick, frame.pushed[stick]);
     if (frame.overlay && !e->overlayWas) e->overlayPresses++;
     e->overlayWas = frame.overlay;
@@ -842,6 +1351,10 @@ static void run(SCEngine *e, double now, double elapsed, bool fresh, SCEngineOut
     out->overlayPresses = e->overlayPresses;
     out->pulse[0] = frame.pulse[0];
     out->pulse[1] = frame.pulse[1];
+    changeSetAndLayers(e, &frame);
+    out->set = (uint8_t)e->set;
+    out->layers = (uint8_t)e->on;
+    out->gyro = e->gyroOn;
 }
 
 // How many seconds of the controller's time this report covers.
@@ -878,13 +1391,15 @@ void SCEngineUpdate(SCEngine *e, const SCRawState *state, double now, SCEngineOu
 void SCEngineTick(SCEngine *e, double now, bool touchLost, SCEngineOutput *out) {
     memset(out, 0, sizeof(*out));
     out->overlayPresses = e->overlayPresses;
+    out->set = (uint8_t)e->set;
     if (!e->hasState) return;
     if (touchLost) {
         e->state.buttons &= ~(SC_BTN_LPAD_TOUCH | SC_BTN_LPAD_CLICK | SC_BTN_RPAD_TOUCH | SC_BTN_RPAD_CLICK);
         for (int side = 0; side < 2; side++) {
             Surface *s = &e->pads[side];
             stopBall(s);
-            s->touching = false;
+            s->touching = s->engaged = false;
+            s->toTurn = 0;
             s->lost = 0;
             SCPadSwipeReset(&s->swipe);
             SCPadFeelReset(&s->feel);
@@ -895,94 +1410,81 @@ void SCEngineTick(SCEngine *e, double now, bool touchLost, SCEngineOutput *out) 
     run(e, now, elapsed, false, out);
 }
 
-#pragma mark - Layout
+#pragma mark - Profile
 
-static void forgetInput(SCEngine *e, int input) {
-    memset(e->gestures[input], 0, sizeof(e->gestures[input]));
-    memset(e->run[input], 0, sizeof(e->run[input]));
-    for (int i = 0; i < SC_MAX_COMMANDS; i++) e->run[input][i].turn = -1;
+// Takes over `profile` itself.
+static void adoptProfile(SCEngine *e, SCProfile *profile, bool start) {
+    if (!profile) return;
+    // With one set less, or one layer less in the set in use, their numbers mean others.
+    start = start || profile->setCount < e->profile->setCount;
+    if (start) e->set = 0;
+    bool others = start || profile->sets[e->set]->layerCount < e->profile->sets[e->set]->layerCount;
+    if (others) { e->added = e->on = 0; e->layerCount = 0; }
+    SCProfileFree(e->profile);
+    e->profile = profile;
+    useLayout(e, others ? ByStart : ByEdit, NULL);
 }
 
-// The commands of an input as they take effect: a source can have a say in their haptics,
-// and a trigger in their repeating.
-static void effectiveCommands(const SCLayout *layout, SCInput input, SCCommandList *out) {
-    SCSource source = SCInputSource(input);
-    SCBehavior behavior = (SCBehavior)layout->behavior[source];
-    memset(out, 0, sizeof(*out));
-    if (!SCInputExists(input, behavior)) return;
-    SCLayoutGetCommands(layout, input, out);
-    const int32_t *v = layout->values[source];
-    for (int i = 0; i < out->count; i++) {
-        SCCommand *c = &out->commands[i];
-        if (SCSettingApplies(layout, source, SCSetHaptics) && v[SCSetHaptics] != SCOverrideCommand) {
-            c->haptics = (uint8_t)(v[SCSetHaptics] - SCOverrideOff);
-        }
-        if (behavior == SCBehaviorTrigger && v[SCSetTriggerRepeat] && isHeldType(c->type)) {
-            c->repeat = true;
-            c->repeatInterval = (uint16_t)v[SCSetTriggerRepeatInterval];
-        }
-    }
+static SCProfile *profileOf(const SCLayout *layout) {
+    SCProfile *profile = SCProfileCreate();
+    if (profile) profile->sets[0]->layout = *layout;
+    return profile;
 }
 
-void SCEngineSetLayout(SCEngine *e, const SCLayout *layout) {
-    uint8_t before[SCSourceCount];
-    memcpy(before, e->layout.behavior, sizeof(before));
-    e->layout = *layout;
-    for (int source = 0; source < SCSourceCount; source++) {
-        if (before[source] == layout->behavior[source]) continue;
-        switch (source) {
-            case SCSourceDpad: e->dpadBefore = e->dpadWinner = 0; break;
-            case SCSourceLeftTrigger: case SCSourceRightTrigger: memset(&e->triggers[source - SCSourceLeftTrigger], 0, sizeof(Trigger)); break;
-            case SCSourceLeftStick: case SCSourceRightStick: memset(&e->sticks[source - SCSourceLeftStick], 0, sizeof(Surface)); break;
-            case SCSourceLeftPad: case SCSourceRightPad: {
-                // The click's feel goes on: the pad may be pressed right now.
-                Surface *s = &e->pads[source - SCSourceLeftPad];
-                SCPadFeel feel = s->feel;
-                memset(s, 0, sizeof(*s));
-                s->feel = feel;
-                break;
-            }
-            default: break;
-        }
-    }
-    for (int input = 0; input < SCInputCount; input++) {
-        SCCommandList list;
-        effectiveCommands(layout, (SCInput)input, &list);
-        SCSource source = SCInputSource((SCInput)input);
-        if (before[source] == layout->behavior[source] && SCCommandListEqual(&list, &e->commands[input])) continue;
-        e->commands[input] = list;
-        forgetInput(e, input);
-        e->muted[input] = e->hasState;      // ends with the next report in which the input is up
-    }
-}
-
+void SCEngineSetProfile(SCEngine *e, const SCProfile *profile) { adoptProfile(e, SCProfileCopy(profile), false); }
+void SCEngineStartProfile(SCEngine *e, const SCProfile *profile) { adoptProfile(e, SCProfileCopy(profile), true); }
+void SCEngineSetLayout(SCEngine *e, const SCLayout *layout) { adoptProfile(e, profileOf(layout), false); }
+const SCProfile *SCEngineProfile(const SCEngine *e) { return e->profile; }
 const SCLayout *SCEngineLayout(const SCEngine *e) { return &e->layout; }
 
 void SCEngineSetOptions(SCEngine *e, SCEngineOptions options) { e->options = options; }
+void SCEngineSetMotion(SCEngine *e, const SCEngineMotion *motion) { e->motion = *motion; }
+
+bool SCEngineTurnCamera(SCEngine *e, SCSource source, double degrees) {
+    if ((unsigned)source >= SCSourceCount || e->layout.behavior[source] != SCBehaviorFlickStick) return false;
+    Surface *s = source == SCSourceLeftStick || source == SCSourceRightStick ? &e->sticks[source - SCSourceLeftStick] : &e->pads[source - SCSourceLeftPad];
+    s->toTurn += degrees;
+    return true;
+}
 
 void SCEngineReset(SCEngine *e) {
+    e->set = e->layerCount = 0;
+    e->added = e->on = 0;
+    SCProfileResolve(e->profile, 0, NULL, 0, &e->layout);
     for (int input = 0; input < SCInputCount; input++) {
-        forgetInput(e, input);
-        e->muted[input] = false;
+        effectiveCommands(&e->layout, (SCInput)input, &e->next[input]);
+        takeCommands(e, (SCInput)input);
+        e->judge[input] = ByLayout;
+        e->muted[input] = e->down[input] = false;
     }
     e->dpadBefore = e->dpadWinner = 0;
     memset(e->triggers, 0, sizeof(e->triggers));
     memset(e->sticks, 0, sizeof(e->sticks));
     memset(e->pads, 0, sizeof(e->pads));
+    memset(&e->gyro, 0, sizeof(e->gyro));
+    memset(&e->motion, 0, sizeof(e->motion));
+    e->gyroOn = e->gyroPressed = e->gyroToggled = e->hasNeutral = false;
     e->pace.started = false;
     e->hasState = false;
     e->overlayWas = false;
 }
 
-SCEngine *SCEngineCreate(const SCLayout *layout, SCEngineOptions options) {
-    SCEngine *e = calloc(1, sizeof(*e));
-    if (!e) return NULL;
-    e->layout = *layout;
+// Takes over `profile` itself.
+static SCEngine *engineWith(SCProfile *profile, SCEngineOptions options) {
+    SCEngine *e = profile ? calloc(1, sizeof(*e)) : NULL;
+    if (!e) { SCProfileFree(profile); return NULL; }
+    e->profile = profile;
     e->options = options;
     e->pace.seconds = 1.0 / 125.0;          // until it has been measured
-    for (int input = 0; input < SCInputCount; input++) effectiveCommands(layout, (SCInput)input, &e->commands[input]);
     SCEngineReset(e);
     return e;
 }
 
-void SCEngineFree(SCEngine *e) { free(e); }
+SCEngine *SCEngineCreateWithProfile(const SCProfile *profile, SCEngineOptions options) { return engineWith(SCProfileCopy(profile), options); }
+SCEngine *SCEngineCreate(const SCLayout *layout, SCEngineOptions options) { return engineWith(profileOf(layout), options); }
+
+void SCEngineFree(SCEngine *e) {
+    if (!e) return;
+    SCProfileFree(e->profile);
+    free(e);
+}

@@ -25,7 +25,8 @@
 
 # overlay = button          # button: a small button at the edge of the screen while the controller
 #                           #         is connected; the ring around it is the battery
-#                           # qam:    nothing on the screen; only "..." opens the menu
+#                           # qam:    nothing on the screen; only "..." opens the menu (where
+#                           #         no input does, the button is shown all the same)
 #                           # off:    no menu
 # overlayPosition =         # where the button is: "left 0.30" is the left edge, 30 % down. The
 #                           # menu writes this itself when the button is dragged.
@@ -33,25 +34,39 @@
 # ---------------------------------------------------------------- What the controls do
 #
 # As in Steam Input, the controls are grouped into sources: the buttons, the d-pad, two
-# triggers, two sticks and two trackpads. All but the buttons have a behavior.
+# triggers, two sticks, two trackpads and the gyro. All but the buttons have a behavior.
 
 # dpad = dpad               # dpad | buttonPad (Y A X B) | joystick (the left stick) | none
 # leftTrigger = trigger     # trigger | none
 # rightTrigger = trigger
-# leftStick = joystick      # joystick | dpad | none
+# leftStick = joystick      # joystick | flickStick | dpad | wheel | none (see leftPad)
 # rightStick = joystick
 # leftPad = dpad            # asJoystick    sliding turns the view, like a mouse; a flick runs on
 #                           # joystick      by where the thumb is: the pad's centre is the
 #                           #               stick's centre
 #                           # floating      a joystick whose centre is wherever the thumb lands
+#                           # flickStick    pushing out turns the view that way in one go, and
+#                           #               going round from there turns it along
 #                           # dpad          up, down, left, right by where the thumb is
 #                           # buttonPad     four round buttons in a diamond: Y, A, X, B
 #                           # singleButton  the whole pad is one button
+#                           # swipe         a quick slide up, down, left or right taps a button
+#                           # wheel         going round taps a button at every notch
 #                           # none
 # rightPad = asJoystick
+# gyro = none               # camera        turning the controller turns the view, through a stick
+#                           # tilt          tilting it moves a stick, like a steering wheel
+#                           # dpad          tilting it is up, down, left, right
+#                           # swipe         a quick turn of it taps a button
+#                           # none          it moves no stick and presses nothing. Games that
+#                           #               know a gyro get it all the same, as motion of its own
+#                           #               (below). Leave it at none for those: they take a
+#                           #               moving stick for the player taking over and stop
+#                           #               aiming with the gyro
 
-# layout = add              # full: forget what the settings below this file say about the
-#                           # controls; the lines here are the whole layout
+# layout = add              # new: forget what the settings that rank below this file say about
+#                           # the controls; the lines here are everything
+#                           # (full, from version 0.2.0: the same, but it leaves the gyro alone)
 
 # What an input does is a list of commands separated by "|". A command is a kind of press and
 # the buttons it presses:
@@ -63,21 +78,26 @@
 #    mapX = press(repeat interval=80): x    rapid fire while X is held
 #    mapRGrip = press(toggle): lt           gripping holds LT, gripping again lets it go
 #    mapLB = press(cycle): a+b              A the first time, B the next, and so on
+#    mapA = a | chord(with=L4): y           A, or Y while L4 is held
 #    mapR4 = none                           nothing
 #
-# Kinds of press: press, long, double, start (a tap when the input goes down) and release (a
-# tap when it is let go). The options go in brackets behind it, separated by blanks:
+# Kinds of press: press, long, double, start (a tap when the input goes down), release (a tap
+# when it is let go) and chord (a press while another input is held). The options go in
+# brackets behind it, separated by blanks:
 #
+#    with=L4             (chord) the input that has to be held: what its key has after "map"
 #    time=400            ms, 50..5000: how long a long press is (400), or how far apart the two
 #                        presses of a double press may be (300)
 #    delay=0  end=0      ms, 0..2000: turns on, or off, this much later
 #    toggle              stays on until the next time
-#    cycle               presses the next of its buttons each time instead of all of them
-#    repeat              pressed again and again while held (press, long, double) ...
+#    cycle               presses the next of its buttons each time instead of all of them; "none"
+#                        among them, as in press(cycle): a+none, is a turn without a button
+#    repeat              pressed again and again while held (press, long, double, chord) ...
 #    interval=100        ... every so many ms, 40..2000
 #    invert              on while the input is not pressed
 #    interruptable=off   (press, release) at once, also where the input has a long or a double
-#                        press; otherwise it waits until it cannot be one of those any more
+#                        press; otherwise it waits until it cannot be one of those any more,
+#                        and is not pressed together with a chord
 #    haptics=off         off | low | medium | high: a pulse in the trackpad of that side when it
 #                        turns on and off (low for what is on a trackpad, off for the rest)
 #    name=Jump           what the editor calls it; blanks and signs as %20 and the like
@@ -90,6 +110,8 @@
 #                        Only games that know those see it; in others the back buttons do
 #                        nothing until they are given one of the buttons above
 #    overlay             opens and closes the floating menu; the game does not see it
+#    set1 ... set8       changes to that action set, and addLayer1 ..., removeLayer1 ...,
+#                        holdLayer1 ... are about the layers: see below
 #
 # The inputs and what they do by default:
 
@@ -109,6 +131,7 @@
 # mapMenu = menu
 # mapSteam = steam
 # mapQAM = overlay          # the "..." button
+# mapAlways = none          # no button at all: held as long as the set is in use
 # mapDpadUp = up            # with dpad = buttonPad: y, a, x, b
 # mapDpadDown = down
 # mapDpadLeft = left
@@ -124,6 +147,8 @@
 # mapLStickDown = down
 # mapLStickLeft = left
 # mapLStickRight = right
+# mapLStickClockwise = down # each notch, with leftStick = wheel
+# mapLStickCounterclockwise = up
 # mapRStickClick = r3
 # mapRStickTouch = none
 # mapRStickRing = none
@@ -131,20 +156,30 @@
 # mapRStickDown = down
 # mapRStickLeft = left
 # mapRStickRight = right
-# mapLPadClick = none       # l3 with asJoystick, joystick and singleButton
+# mapRStickClockwise = down
+# mapRStickCounterclockwise = up
+# mapLPadClick = none       # l3 with asJoystick, joystick, flickStick and singleButton
 # mapLPadTouch = none
 # mapLPadRing = none        # the thumb near the edge: beyond leftPadRingRadius
-# mapLPadUp = up            # with leftPad = buttonPad: y, a, x, b
+# mapLPadUp = up            # with leftPad = buttonPad: y, a, x, b; also for swipes
 # mapLPadDown = down
 # mapLPadLeft = left
 # mapLPadRight = right
-# mapRPadClick = r3         # none with dpad and buttonPad
+# mapLPadClockwise = down   # each notch, with leftPad = wheel
+# mapLPadCounterclockwise = up
+# mapRPadClick = r3         # none with dpad, buttonPad, swipe and wheel
 # mapRPadTouch = none
 # mapRPadRing = none
-# mapRPadUp = up            # the directions, with rightPad = dpad or buttonPad
+# mapRPadUp = up            # the directions, with rightPad = dpad, buttonPad or swipe
 # mapRPadDown = down
 # mapRPadLeft = left
 # mapRPadRight = right
+# mapRPadClockwise = down
+# mapRPadCounterclockwise = up
+# mapGyroUp = up            # tilted away from you (gyro = dpad), or its far edge jerked up (swipe)
+# mapGyroDown = down
+# mapGyroLeft = left
+# mapGyroRight = right
 
 # The settings of a source are named after it:
 #
@@ -207,8 +242,60 @@
 #    ButtonRequiresClick  0 | 1, 1
 #    ButtonRadius         2000..32767, 18000: the size of a button
 #    ButtonDistance       2000..32767, 20000: from the pad's centre to the button's
-# The d-pad, and a stick or trackpad as dpad or buttonPad:
+# A trackpad for swipes:
+#    SwipeDistance        1000..32767, 9000: how far the thumb has to slide
+#    SwipeRepeat          0 | 1, 0: every such way taps, not only the first of a touch
+# The d-pad, and anything as dpad, buttonPad or swipe:
 #    Haptics              command | off | low | medium | high, command: instead of what the commands say
+#
+# A stick or a trackpad as wheel:
+#    WheelMotion          circular | horizontal | vertical, circular: a trackpad can also be a wheel
+#                         that is turned by sliding sideways, or up and down
+#    WheelStep            5..180 degrees, 30: from one notch to the next
+#    DeadZone             0..32767: nothing turns this close to the centre (sticks 10000, trackpads 8192)
+#    SlideHaptics         off | low | medium | high: a tick at every notch (sticks off, trackpads low)
+#
+# A stick or a trackpad as flickStick. It turns the view by an angle, but a game only takes
+# "turn this fast" from a stick, so it has to know how fast the game turns:
+#    TurnSpeed            20..1000 degrees/second, 200: with the stick at its limit. If a flick to
+#                         the back does not turn half way round, lower it; if it turns too far,
+#                         raise it. (Set the game's own sensitivity as high as it goes, and its
+#                         stick acceleration off, first.)
+#    FlickSnap            none | eighths | sixths | quarters | halves | forwardOnly, none: the
+#                         directions a flick can take; with forwardOnly only going round turns
+#    FlickSensitivity     10..500 %, 100: how far going round turns the view; 100: as far as the thumb
+#    FlickRadius          5000..32767, 26000: pushed out this far, it flicks
+#    CameraOutput         left | right, right: which stick of the game's controller
+#    MinOutput            0..25000, 6500: the least the stick moves, to get past the game's dead zone
+#
+# The gyro, whatever it does:
+#    Enable               hold | release | toggle | always, hold: it is on while the buttons are held,
+#                         while they are not, from one press to the next, or all the time
+#    Buttons              RPadTouch: those buttons, with "+" between several, or none (then it is
+#                         always on). They go on doing what they do otherwise. There are
+#                         A B X Y LB RB LTSoft RTSoft LTFull RTFull L4 R4 L5 R5 LGrip RGrip
+#                         View Menu Steam QAM LStickClick RStickClick LStickTouch RStickTouch
+#                         LPadClick RPadClick LPadTouch RPadTouch
+#    ButtonsNeeded        any | all, any: of several
+# The gyro as camera. (A thumb on the right trackpad, which switches it on, turns the view as
+# well by default. If the two get in each other's way, set rightPad = singleButton or choose
+# other buttons.)
+#    FullSpeed            20..1000 degrees/second, 200: turning this fast moves the stick all the way.
+#                         Lower is more sensitive
+#    SpeedDeadZone        0..20 degrees/second, 1.5: slower than this is rest
+#    Smoothing            0..95 %, 30
+#    Steer                yaw | world | roll, yaw: turning it about its own vertical axis, about the
+#                         real one (the same however far it is tilted towards you), or like a
+#                         steering wheel
+#    CameraOutput, MinOutput (0), Axis, Curve, CurveExponent, InvertX, InvertY as above
+# The gyro as tilt. Level is how it is held when it is switched on (left and right: always):
+#    TiltAxis             both | horizontal | vertical, horizontal
+#    TiltRange            5..90 degrees, 40: tilted this far, the stick is at its limit
+#    TiltDeadZone         0..30 degrees, 3: this much is still level
+#    Output (left), MinOutput (0), Curve, CurveExponent, InvertX, InvertY as above
+# The gyro as dpad: Layout, Overlap, PulseInterval, PulseShare, DeadZone and TiltRange.
+# The gyro for swipes: Steer, and
+#    SwipeSpeed           50..1000 degrees/second, 250: a turn as quick as this counts
 #
 # A trigger:
 #    Output               off | left | right: which trigger of the game's controller follows it
@@ -229,7 +316,42 @@
 # stickDeadZone = 0.08      # 0..0.9 of the way: the dead zone of both sticks, unless a stick has
 #                           # one of its own (DeadZoneSource)
 
-# Still understood from version 0.1.0:
+# ---------------------------------------------------------------- Several sets of controls
+#
+# A game can have up to eight action sets, on foot, driving, in a menu, and a button changes
+# from one to another. Everything above is about the first one. What belongs to another has
+# its number in front:
+#
+#    set1 = On Foot                         a name for the first set, if you like
+#    set2 = Driving                         a second set, and its name (- for none)
+#    mapView = view | long: set2            holding View changes to it
+#    set2.mapView = view | long: set1       and back
+#    set2.gyro = tilt                       a set starts from the defaults, not from the first
+#    set2.gyroEnable = always               set; these are what is different
+#
+# A layer changes some controls of a set while it is on. What it does not mention stays as it
+# is. Each set can have eight, and several can be on at a time:
+#
+#    layer1 = Aiming                        a layer of the first set, and its name
+#    mapLTSoft = holdLayer1                 it is on while the left trigger is pulled
+#    layer1.rightPadSensitivity = 40        and has the view turn slowly
+#    set2.layer1 = Handbrake                a layer of the second set
+#    set2.mapR4 = addLayer1                 R4 puts it on
+#    set2.layer1.mapR4 = removeLayer1       and takes it off again
+#    set2.layer1.mapA = none                A does nothing meanwhile
+#
+# (An environment variable has "_" for the dots: SCTWEAK_SET2_LAYER1_MAPA.)
+
+# setNotice = 1             # 0: do not say so on the screen when the set changes
+
+# ---------------------------------------------------------------- What earlier versions called it
+#
+# Still understood from version 0.2.0 and before:
+#    gyroStick = off           hold | release | always: gyro = camera and its Enable
+#    gyroStickButton           Buttons of the gyro
+#    gyroStickFullScale, gyroStickDeadZone, gyroStickSmoothing (0..1), gyroStickSteer,
+#    gyroStickCurve (the exponent), gyroStickMinOutput (0..1), gyroStickInvertX, gyroStickInvertY
+# and from version 0.1.0:
 #    leftPad / rightPad = off | leftStick | rightStick | leftSwipe | rightSwipe (floating)
 #    padSwipeRadius = 0.35     the FloatingRange of both pads, as a fraction of the way (what is
 #                              above 1 counts as 1)
@@ -252,37 +374,6 @@
 # padHapticStrength = 1     # 0.1..3, multiplies the pulse lengths
 # padTickDistance = 0.1     # 0.02..1, a tick this often while sliding, as a fraction of the pad's
 #                           # half-width; smaller = denser
-
-# ---------------------------------------------------------------- Gyro -> right stick (optional)
-# The gyro always reaches games as motion of its own (the controller's motion profile and
-# CMMotionManager, below). This optional mapping also turns the controller's rotation into
-# right-stick movement, for games that have no gyro support at all. Leave it off for games
-# that do: they take a moving right stick for the player taking over and stop gyro aiming.
-
-# Note: the default gyroStickButton is a thumb on the right trackpad, which by default turns
-# the view as well; if the two get in each other's way, set rightPad = singleButton or pick
-# another gyroStickButton.
-# gyroStick = off           # off | always | hold | release
-#                           #   hold:    only while gyroStickButton is held
-#                           #   release: always, except while gyroStickButton is held
-# gyroStickButton = rpadTouch
-#                           # rpadTouch lpadTouch rpadClick lpadClick rstickTouch lstickTouch
-#                           # rgrip lgrip lt rt lb rb l4 l5 r4 r5 l3 r3 a b x y qam
-#                           # (an unknown name is reported in the log)
-# gyroStickFullScale = 200  # 1..10000, the turning speed in degrees/second that gives full stick
-#                           # deflection. Lower = more sensitive.
-# gyroStickDeadZone = 1.5   # degrees/second ignored around rest
-# gyroStickMinOutput = 0    # 0..1; raise (e.g. 0.15) if the game has a large stick dead zone
-#                           # and slow turns do nothing
-# gyroStickCurve = 1        # 1 = linear; above 1 = finer control at slow speeds
-# gyroStickSmoothing = 0.3  # 0 = none .. 0.9 = heavy
-# gyroStickInvertX = 0      # 1 if the camera turns the wrong way
-# gyroStickInvertY = 0      # 1 if up and down are swapped
-# gyroStickSteer = yaw      # yaw:   turn about the controller's own vertical axis
-#                           # world: turn about the real vertical, so that turning left is
-#                           #        the same however far the controller is tilted towards
-#                           #        you (needs the accelerometer directions to be right)
-#                           # roll:  tilt it like a steering wheel
 
 # ---------------------------------------------------------------- The controller the game sees
 

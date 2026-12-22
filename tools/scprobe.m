@@ -48,6 +48,7 @@ NSString *SCGCStatusLine(void) { return @""; }
 void SCHapticsStopAll(void) { SCBLESetRumble(0, 0); }
 
 void SCOverlayRequested(void) { printf("\n*** the control that opens the floating menu was pressed ***\n\n"); }
+void SCOverlaySetChanged(int set) { printf("\n*** action set %d ***\n\n", set + 1); }
 
 // Once the link is up: a short rumble and one pulse on each trackpad, so the haptic
 // writes can be checked from the Mac too (the log says whether each write was accepted).

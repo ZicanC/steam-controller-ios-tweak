@@ -125,7 +125,7 @@ static void testGroupsAndTexts(void) {
 
     setenv("SCTWEAK_MAPY", "a", 1);
     NSMutableArray<NSString *> *seen = [NSMutableArray array];
-    SCConfigReadGroup(^BOOL(NSString *key) { return SCLayoutOwnsKey(key.UTF8String); }, ^(NSString *place, NSArray<NSString *> *keys, NSArray<NSString *> *values) {
+    SCConfigReadGroup(^BOOL(NSString *key) { return SCProfileOwnsKey(key.UTF8String); }, ^(NSString *place, NSArray<NSString *> *keys, NSArray<NSString *> *values) {
         for (NSUInteger i = 0; i < keys.count; i++) [seen addObject:[NSString stringWithFormat:@"%@: %@ = %@", place, keys[i], values[i]]];
     });
     unsetenv("SCTWEAK_MAPY");
@@ -207,15 +207,17 @@ static void testWhereItIsSaved(void) {
 
 #pragma mark - The menu shows what the tweak does
 
-// As SCCore reads it.
-static void readLayout(SCLayout *layout) {
-    SCLayoutSetDefaults(layout);
-    SCConfigReadGroup(^BOOL(NSString *key) { return SCLayoutOwnsKey(key.UTF8String); }, ^(NSString *place, NSArray<NSString *> *keys, NSArray<NSString *> *values) {
-        const char *k[64], *v[64];
-        int count = 0;
-        for (; count < (int)MIN(keys.count, (NSUInteger)64); count++) { k[count] = keys[(NSUInteger)count].UTF8String; v[count] = values[(NSUInteger)count].UTF8String; }
-        SCLayoutApplyAll(layout, k, v, count, NULL, NULL);
+// As SCCore reads it. To be freed.
+static SCProfile *readProfile(void) {
+    SCProfile *profile = SCProfileCreate();
+    SCConfigReadGroup(^BOOL(NSString *key) { return SCProfileOwnsKey(key.UTF8String); }, ^(NSString *place, NSArray<NSString *> *keys, NSArray<NSString *> *values) {
+        const char **k = calloc(keys.count, sizeof(*k)), **v = calloc(keys.count, sizeof(*v));
+        for (NSUInteger i = 0; i < keys.count; i++) { k[i] = keys[i].UTF8String; v[i] = values[i].UTF8String; }
+        SCProfileApplyAll(profile, k, v, (int)keys.count, NULL, NULL);
+        free(k);
+        free(v);
     });
+    return profile;
 }
 
 // As the floating menu reads it: what is below this app's own settings, and all of it.
@@ -230,30 +232,58 @@ static SCTweakSettings *settingsUpTo(SCConfigSource last) {
 
 static NSUInteger pick(NSUInteger count) { return arc4random_uniform((uint32_t)count); }
 
+static SCBehavior someBehavior(SCSource source) {
+    SCBehavior behaviors[SCBehaviorCount];
+    int count = SCSourceBehaviors(source, behaviors, SCBehaviorCount);
+    return behaviors[pick((NSUInteger)count)];
+}
+
+// Another set or layer to change, one more, or one less.
+static void changeSets(SCTweakSettings *settings) {
+    NSString *name = @[@"", @"驾驶", @"-", @"a = b; # c", @" x "][pick(5)];
+    int sets = settings.profile->setCount, set = (int)pick((NSUInteger)sets), layers = settings.profile->sets[set]->layerCount, layer = (int)pick((NSUInteger)layers + 1) - 1;
+    switch (pick(10)) {
+        case 0: [settings addSetLike:(int)pick((NSUInteger)sets + 1) - 1 name:name]; break;
+        case 1: [settings addLayerTo:set like:layer name:name]; break;
+        case 2: [settings setName:name ofSet:set layer:layer]; break;
+        case 3: if (layer >= 0) [settings removeLayer:layer ofSet:set]; else [settings removeSet:set]; break;
+        case 4: [settings addModeShiftOf:(SCSource)(1 + pick(SCSourceCount - 1)) to:SCBehaviorNone heldBy:SCHoldInput((int)pick(SC_HOLD_INPUTS))]; break;
+        case 5: [settings addSwitchToSet:set with:SCHoldInput((int)pick(SC_HOLD_INPUTS))]; break;
+        case 6: [settings useTemplate:[SCTweakSettings templates][pick([SCTweakSettings templates].count)]]; break;
+        case 7: [settings applyConfigurationText:[NSString stringWithFormat:@"set%d = %%E3%%80%%80潜行%%C2%%A0\nlayer1 = %%C2%%85", set + 1] problems:nil]; break;  // as from Steam
+        default: [settings editSet:set layer:layer]; break;
+    }
+}
+
 static void changeSomething(SCTweakSettings *settings) {
     SCSource source = (SCSource)(1 + pick(SCSourceCount - 1));
-    switch (pick(5)) {
-        case 0: {
-            SCBehavior behaviors[SCBehaviorCount];
-            int count = SCSourceBehaviors(source, behaviors, SCBehaviorCount);
-            SCLayoutSetBehavior(settings.layout, source, behaviors[pick((NSUInteger)count)]);
-            break;
-        }
+    switch (pick(9)) {
+        case 0: SCLayoutSetBehavior(settings.layout, source, someBehavior(source)); break;
+        case 5: [settings setBehavior:someBehavior(source) of:source]; break;
+        case 6: [settings swapSidesOf:(SCSource)pick(SCSourceCount)]; break;
+        case 7: case 8: changeSets(settings); break;
         case 1: {
             SCSettingID setting = (SCSettingID)pick(SCSettingCount);
             const SCSettingInfo *info = SCSettingInfoFor(setting);
             if (!SCSourceHasSetting(source, setting)) break;
-            int span = info->type == SCSettingIsNumber ? info->maximum - info->minimum + 1 : info->type == SCSettingIsChoice ? SCSettingChoiceCount(source, setting) : 2;
+            int span = info->type == SCSettingIsNumber ? info->maximum - info->minimum + 1 : info->type == SCSettingIsChoice ? SCSettingChoiceCount(source, setting)
+                     : info->type == SCSettingIsControls ? 1 << SC_HOLD_INPUTS : 2;
             SCLayoutSetValue(settings.layout, source, setting, (info->type == SCSettingIsNumber ? info->minimum : 0) + (int)pick((NSUInteger)span));
             break;
         }
-        case 2: SCLayoutResetCommands(settings.layout, (SCInput)pick(SCInputCount)); break;
+        case 2: [settings resetCommands:(SCInput)pick(SCInputCount)]; break;
         case 3: {
             SCInput input = (SCInput)pick(SCInputCount);
             SCCommandList list = { 0 };
             for (NSUInteger i = pick(3); i > 0; i--) {
                 SCCommand command = SCCommandMake(input, (SCPressType)pick(SCPressTypeCount));
+                // (Together with itself makes no sense, and is refused.)
+                if (command.type == SCPressChord) do command.partner = (uint8_t)SCHoldInput((int)pick(SC_HOLD_INPUTS)); while (command.partner == input);
                 command.targets[command.targetCount++] = (uint8_t)(1 + pick(SCTargetCount - 1));
+                if (pick(4) == 0) {
+                    command.cycle = true;
+                    command.targets[command.targetCount++] = SCTargetNone;
+                }
                 if (pick(3) == 0) snprintf(command.name, SC_NAME_BYTES, "%s", "跳 = 1; #|2");
                 list.commands[list.count++] = command;
             }
@@ -285,10 +315,19 @@ static NSString *inEffect(SCOption *option) {
     return option.defaultValue;
 }
 
+static void printLine(void *context, const char *key, const char *value) { printf("         %s = %s\n", key, value); }
+
 static BOOL tweakReads(SCTweakSettings *settings) {
-    static SCLayout layout;
-    readLayout(&layout);
-    if (!SCLayoutEqual(&layout, settings.layout)) return NO;
+    SCProfile *profile = readProfile();
+    BOOL same = SCProfileEqual(profile, settings.profile);
+    if (!same) {
+        printf("      in the menu:\n");
+        SCProfileWrite(settings.profile, printLine, NULL);
+        printf("      in the tweak:\n");
+        SCProfileWrite(profile, printLine, NULL);
+    }
+    SCProfileFree(profile);
+    if (!same) return NO;
     for (SCOptionSection *section in [SCTweakSettings optionSections]) {
         for (SCOption *option in section.options) {
             NSString *value = [settings valueOfOption:option.key], *there = inEffect(option);
@@ -308,9 +347,11 @@ static void testMenuAndTweakAgree(void) {
                                     @"gyroStick = Hold\ngyroStickButton = rstickTouch\nrumbleStrength = 0.55\n",
                                     // Not allowed, or not there.
                                     @"stickDeadZone = 5\nidentity = toaster\nrumble = maybe\ngyroStickFullScale = 0\nmapA = jump\n", @"stickDeadZone =\nidentity =\nmapA =\n",
-                                    @"mapA = b; mapB = a\nidentity = steam; rumble = 0   # two on a line\n" ];
+                                    @"mapA = b; mapB = a\nidentity = steam; rumble = 0   # two on a line\n",
+                                    @"set2 = Driving\nset2.mapA = rt\nmapL4 = set2\nlayer1 = Aim\nlayer1.rightPadSensitivity = 40\nlayer1.mapB = -\n",
+                                    @"set2.layer1.mapA = none\nlayout = new\nset3 = -\nlayer2.leftPad = none\n" ];
     int disagreements = 0, afterChange = 0, afterRestart = 0;
-    for (int round = 0; round < 400; round++) {
+    for (int round = 0; round < 600; round++) {
         SCTweakSettings *made = [SCTweakSettings new];
         for (NSUInteger i = pick(6); i > 0; i--) changeSomething(made);
         put(here, @"SCTweak.conf", files[pick(files.count)]);

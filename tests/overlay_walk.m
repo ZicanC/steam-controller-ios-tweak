@@ -87,6 +87,18 @@ static BOOL tapRow(NSString *identifier) {
     return there;
 }
 
+static void tapGear(NSString *identifier) {
+    __block BOOL there = NO;
+    onMain(^{
+        SCRow *row = rowNamed(identifier);
+        there = row.gearAction != nil;
+        if (there) row.gearAction(pages().topViewController.view);
+    });
+    if (!there) problem(@"overlay", @"there is no gear at \"%@\" to tap", identifier);
+    usleep(500000);
+    settle();
+}
+
 static BOOL tapButton(NSString *identifier) {
     __block BOOL there = NO;
     onMain(^{
@@ -175,8 +187,8 @@ static void addLine(void *context, const char *key, const char *value) {
     [(__bridge NSMutableArray *)context addObject:[NSString stringWithFormat:@"%s = %@", key, @(value)]];
 }
 
-// The tweak writes the layout it plays by into its log whenever the menu is closed. Is it the
-// one the menu shows?
+// The tweak writes what the controls do into its log whenever the menu is closed. Is it what
+// the menu shows?
 static void checkLayoutInLog(NSString *expected, NSString *when) {
     static NSString *const kMark = @"core: controls, where they differ from the defaults: ";
     NSString *log = besideTweak(@"SCTweak.log");
@@ -186,16 +198,29 @@ static void checkLayoutInLog(NSString *expected, NSString *when) {
     onMain(^{
         // The tweak's own copies of these classes have other names; only their methods are used here.
         SCEditor *editor = [((UIButton *)inOverlay(@"sctweak.button")).allTargets.anyObject valueForKey:@"editor"];
-        SCLayoutWrite(editor.settings.layout, addLine, (__bridge void *)shown);
+        SCProfileWrite(editor.settings.profile, addLine, (__bridge void *)shown);
     });
     check([said isEqualToString:[shown componentsJoinedByString:@"; "]] && [said containsString:expected],
           [NSString stringWithFormat:@"%@ the tweak plays by the layout the menu shows (%@)", when, said]);
 }
 
+// As its button does.
+static void closeMenu(UIButton *button) {
+    onMain(^{ ((void (*)(id, SEL))objc_msgSend)(button.allTargets.anyObject, NSSelectorFromString(@"close")); });
+    usleep(400000);
+}
+
+static void paste(NSString *text) {
+    onMain(^{ [UIPasteboard generalPasteboard].string = text; });
+    tapRow(@"paste");
+    answer(SCText(@"使用", @"Use"));
+}
+
+// UIKit takes its time to hand the keyboard over when the machine is busy.
 static BOOL gameIsKey(void) {
-    __block BOOL key;
-    onMain(^{ key = !overlayWindow().isKeyWindow && overlayWindow().windowScene.keyWindow != nil; });
-    return key;
+    BOOL is = waitUntil(3, ^BOOL { return !overlayWindow().isKeyWindow && overlayWindow().windowScene.keyWindow != nil; });
+    if (!is) onMain(^{ problem(@"overlay", @"the key window is %@", overlayWindow().windowScene.keyWindow); });
+    return is;
 }
 
 // How often each button goes down in two seconds; A is tapped four times by the pattern.
@@ -277,7 +302,7 @@ void walkOverlay(void) {
     tapRow(@"mapA");
     tapButton(@"target.b");
     check(only(pressesInTwoSeconds(), 1), @"A mapped to B: the game sees B tapped, and A no more");
-    check(ownFileHas(@"mapA = b") && ownFileHas(@"layout = full"), @"the change is in this app's file");
+    check(ownFileHas(@"mapA = b") && ownFileHas(@"layout = new"), @"the change is in this app's file");
     check(ownFileHas(@"gcMinPress = 0.06"), @"and a line written there by hand is still there");
     check(ownFileHas(@"overlayPosition = left 0.50"), @"as is the button's place");
 
@@ -357,26 +382,79 @@ void walkOverlay(void) {
     onMain(^{ ok = [((UIAlertController *)pages().presentedViewController).title isEqualToString:SCText(@"剪贴板里没有手柄设置", @"No Controller Settings on the Clipboard")]; });
     check(ok, @"a text that is something else is not taken for settings");
     answer(SCText(@"好", @"OK"));
-    onMain(^{ [UIPasteboard generalPasteboard].string = @"# SCTweak\nlayout = full\nmapA = x\nnonsense = 1\n"; });
-    tapRow(@"paste");
-    answer(SCText(@"使用", @"Use"));
+    paste(@"# SCTweak\nlayout = full\nmapA = x\nnonsense = 1\n");
     check(only(pressesInTwoSeconds(), 2), @"pasted settings hold at once: the game sees X tapped");
     check(ownFileHas(@"mapA = x") && ownFileHas(@"gcMinPress = 0.06"), @"and are in the file, beside the line written by hand");
 
     // Nothing may lock the player out of the menu.
-    onMain(^{ [UIPasteboard generalPasteboard].string = @"overlay = off\nmapA = b\n"; });
-    tapRow(@"paste");
-    answer(SCText(@"使用", @"Use"));
+    paste(@"overlay = off\nmapA = b\n");
     check(ownFileHas(@"mapA = b") && ![ownFile() containsString:@"overlay = "], @"settings that switch the menu off are taken without that");
-    onMain(^{ [UIPasteboard generalPasteboard].string = @"overlay = qam\nmapQAM = steam\n"; });
-    tapRow(@"paste");
-    answer(SCText(@"使用", @"Use"));
-    check(ownFileHas(@"overlay = qam") && ownFileHas(@"mapQAM = steam"), @"the menu is left to the \"…\" button, which does something else");
-    onMain(^{ ((void (*)(id, SEL))objc_msgSend)(button.allTargets.anyObject, NSSelectorFromString(@"close")); });
-    usleep(2500000);
-    onMain(^{ ok = !button.hidden && !overlayWindow().hidden; });
-    check(ok, @"so the button on the screen stays");
+    for (NSString *map in @[@"mapQAM = steam", @"set2.mapQAM = steam", @"mapB = addLayer1\nlayer1.mapQAM = steam"]) {
+        paste([@"overlay = qam\n" stringByAppendingString:map]);
+        check(ownFileHas(@"overlay = qam") && ownFileHas([map componentsSeparatedByString:@"\n"].lastObject), [NSString stringWithFormat:@"the menu is left to the \"…\" button, which does something else (%@)", map]);
+        closeMenu(button);
+        usleep(2000000);
+        onMain(^{ ok = !button.hidden && !overlayWindow().hidden; });
+        check(ok, @"so the button on the screen stays");
+        tapButton(@"sctweak.button");
+    }
+
+    // Two action sets, and a button that changes to the other one while the game runs.
+    paste(@"layout = new\nset1 = Walk\nset2 = Drive\nmapA = set2\nset2.mapA = b\n");
+    usleep(600000);         // A is tapped once at least
+    check(only(pressesInTwoSeconds(), 1), @"A changes to the second action set, where it is B");
+    NSString *said = [NSString stringWithFormat:@"overlay: says \"%@\"", SCText(@"动作集：Drive", @"Action Set: Drive")];
+    check([besideTweak(@"SCTweak.log") containsString:said], @"the player is told which set is in use");
+    onMain(^{ ok = [rowNamed(@"place").value isEqualToString:@"Walk"]; });
+    check(ok, @"the menu goes on editing the set it was at");
+    closeMenu(button);
     tapButton(@"sctweak.button");
+    onMain(^{ ok = [rowNamed(@"place").value isEqualToString:@"Drive"]; });
+    check(ok, @"opened again, it is at the set in use");
+    tapRow(@"page.sets");
+    onMain(^{ ok = !rowNamed(@"set1").value && [rowNamed(@"set2").value isEqualToString:SCText(@"正在用", @"In Use")] && rowNamed(@"set2").checked; });
+    check(ok, @"which is marked in the list of sets");
+    onMain(^{ [pages() popToRootViewControllerAnimated:NO]; });
+    settle();
+    tapRow(@"page.buttons");
+    tapRow(@"mapA");
+    tapButton(@"target.x");
+    check(only(pressesInTwoSeconds(), 2), @"A mapped to X there: the game stays in the set and sees X tapped");
+    check(ownFileHas(@"set2.mapA = x") && ownFileHas(@"mapA = set2"), @"the file has both sets");
+    closeMenu(button);
+    checkLayoutInLog(@"set2 = Drive; set2.mapA = x", @"with two action sets");
+    tapButton(@"sctweak.button");
+    onMain(^{ [pages() popToRootViewControllerAnimated:NO]; });
+    settle();
+    tapRow(@"page.sets");
+    tapGear(@"set2");
+    tapRow(@"delete");
+    answer(SCText(@"删除", @"Delete"));
+    check(only(pressesInTwoSeconds(), 0), @"the set in use deleted: the game is back in the first, where A, which only changed to it, is A again");
+    onMain(^{ [pages() popToRootViewControllerAnimated:NO]; });
+    settle();
+    onMain(^{ ok = rowNamed(@"place") == nil; });
+    check(ok && ![ownFile() containsString:@"set2"], @"nothing is left of it in the menu or the file");
+
+    // Other settings begin with their first set, whichever was in use before.
+    paste(@"layout = new\nmapA = set2\nset2.mapA = b\n");
+    usleep(600000);
+    check(only(pressesInTwoSeconds(), 1), @"the second set is in use again");
+    paste(@"layout = new\nmapA = x\nmapB = set2\nset2.mapA = y\n");
+    check(only(pressesInTwoSeconds(), 2), @"pasted settings begin with their first set");
+
+    // Sets that change all by themselves, 15 times a second: that is not news each time.
+    paste(@"layout = new\nmapAlways = press(delay=50): set2\nset2.mapAlways = press(delay=50): set1\n");
+    NSUInteger (^told)(void) = ^NSUInteger {
+        return [besideTweak(@"SCTweak.log") componentsSeparatedByString:[NSString stringWithFormat:@"overlay: says \"%@", SCText(@"动作集：", @"Action Set: ")]].count - 1;
+    };
+    usleep(600000);
+    NSUInteger before = told();
+    usleep(3000000);
+    NSUInteger often = told() - before;
+    check(often >= 4 && often <= 9, [NSString stringWithFormat:@"of sets that change all the time the player is told now and then (%lu times in 3 seconds)", (unsigned long)often]);
+    paste(@"layout = new\nmapA = b\n");
+    check(only(pressesInTwoSeconds(), 1), @"which ends with other settings");
 
     // Another language, from one moment to the next, and nothing but the player changes it.
     BOOL english = SCLanguageNow() == SCLanguageEnglish;
@@ -396,9 +474,7 @@ void walkOverlay(void) {
     };
     check(waitUntil(1, speaks), @"the menu speaks the other language at once");
     check(ownFileHas(english ? @"language = zh" : @"language = en"), @"which is in the file as well");
-    onMain(^{ [UIPasteboard generalPasteboard].string = english ? @"language = en\nmapA = b\n" : @"language = zh\nmapA = b\n"; });
-    tapRow(@"paste");
-    answer(SCText(@"使用", @"Use"));
+    paste(english ? @"language = en\nmapA = b\n" : @"language = zh\nmapA = b\n");
     check(ownFileHas(@"mapA = b") && ownFileHas(english ? @"language = zh" : @"language = en") && waitUntil(1, speaks), @"pasted settings leave the language as it is");
 
     // And back to what the tweak itself says.
@@ -423,7 +499,7 @@ void walkOverlay(void) {
     });
     check(ok, @"the menu can be left to the \"…\" button, but not be switched off from inside");
     usleep(700000);
-    onMain(^{ ((void (*)(id, SEL))objc_msgSend)(button.allTargets.anyObject, NSSelectorFromString(@"close")); });
+    closeMenu(button);
     check(waitUntil(6, ^BOOL { return button.hidden && overlayWindow().hidden; }), @"then nothing of it is on the screen, not even a window");
     checkLayoutInLog(@"rightPadFloating", @"back to what the files below say,");
 }

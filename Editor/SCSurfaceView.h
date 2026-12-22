@@ -1,6 +1,6 @@
 // SCSurfaceView — a picture of a stick, a trackpad or a trigger with the zones its settings
-// make: dead zone, directions, buttons, outer ring. With the controller's own state at hand
-// it also shows where the stick or the thumb is.
+// make: dead zone, directions, buttons, notches, outer ring. With the controller's own state
+// at hand it also shows where the stick or the thumb is.
 
 #import <UIKit/UIKit.h>
 

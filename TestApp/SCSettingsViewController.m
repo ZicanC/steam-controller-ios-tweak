@@ -3,6 +3,7 @@
 #import "SCSettingsViewController.h"
 
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 
 #import "SCDylibMaker.h"
 #import "SCEditor.h"
@@ -11,6 +12,7 @@
 
 static NSString *const kTemplateName = @"SCTweak";
 static NSString *const kTemplateExtension = @"template";
+static const char kTaken;       // the key of what is to be done with a file that was asked for
 
 NSURL *SCBundledTweakTemplateURL(void) {
     return [[NSBundle mainBundle] URLForResource:kTemplateName withExtension:kTemplateExtension];
@@ -118,6 +120,16 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
     return @[[SCFormSection header:SCText(@"生成", @"Make") footer:footer rows:@[conf, preview, reset]]];
 }
 
+- (void)editorAskForFile:(void (^)(NSString *, NSString *))taken {
+    // Any file: the system does not know what a .vdf or a .conf is.
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+    picker.delegate = self;
+    // That tells it from the one for saving. Kept with the picker, because the first one takes a
+    // while to come up: whoever taps again meanwhile makes another one, which is never shown.
+    objc_setAssociatedObject(picker, &kTaken, taken, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
 - (SCFormController *)home { return _home; }
 
 #pragma mark Actions
@@ -175,17 +187,44 @@ NSURL *SCWriteConfiguredTweak(SCTweakSettings *settings, NSURL *directory, NSStr
          message:nothing ? SCText(@"全部是默认设置，生成的 dylib 和原版的行为相同。", @"Everything is at its default. The dylib will do the same as the original.") : text];
 }
 
+// The dialog may still be on the screen when it tells what was chosen. An alert that is
+// presented before it has gone is never seen.
+- (void)when:(UIViewController *)dialog isGone:(void (^)(void))then {
+    if (self.presentedViewController != dialog) { then(); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20), dispatch_get_main_queue(), ^{ [self when:dialog isGone:then]; });
+}
+
+// What is written in the file, or nil and why there is nothing.
+static NSString *textIn(NSURL *file, NSString **problem) {
+    NSNumber *size = nil;
+    NSError *error = nil;
+    [file getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    if (size.longLongValue > 4 << 20) { *problem = SCText(@"内容太多了，不会是手柄设置。", @"It is too large to be controller settings."); return nil; }
+    NSData *data = file ? [NSData dataWithContentsOfURL:file options:0 error:&error] : nil;
+    if (!data) { *problem = error.localizedDescription; return nil; }
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) [NSString stringEncodingForData:data encodingOptions:nil convertedString:&text usedLossyConversion:NULL];
+    if (!text) *problem = SCText(@"它不是文字文件。", @"It is not a text file.");
+    return [text hasPrefix:@"\uFEFF"] ? [text substringFromIndex:1] : text;
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    void (^taken)(NSString *, NSString *) = objc_getAssociatedObject(controller, &kTaken);
+    if (taken) {
+        NSString *problem = nil, *text = textIn(urls.firstObject, &problem);    // the copy may not stay
+        [self when:controller isGone:^{ taken(text, problem); }];
+        return;
+    }
     BOOL dylib = [_exported.pathExtension isEqualToString:@"dylib"];
-    [_home alert:SCText(@"已保存", @"Saved")
-         message:dylib ? SCText(@"如果保存在 LiveContainer 的插件文件夹里，请确认选的是“替换”而不是“保留两者”：同一文件夹里有两个插件会互相冲突。"
-                                @"然后重新从 LiveContainer 启动游戏即可。"
-                                @"如果保存在别处，到 LiveContainer > Tweaks > 你的文件夹 > “+” 导入它（先删掉旧的那个）。",
-                                @"If you saved it to the tweak's folder in LiveContainer, make sure that you chose “Replace” and not “Keep Both”: two of them in one folder get in each other's way. "
-                                @"Then start the game from LiveContainer again. "
-                                @"If you saved it somewhere else, import it with LiveContainer > Tweaks > your folder > “+” (delete the old one first).")
-                       : SCText(@"把 SCTweak.conf 放在插件文件夹里 SCTweak.dylib 的旁边，重新启动游戏即可生效。",
-                                @"Put SCTweak.conf next to SCTweak.dylib in the tweak's folder and start the game again.")];
+    NSString *next = dylib ? SCText(@"如果保存在 LiveContainer 的插件文件夹里，请确认选的是“替换”而不是“保留两者”：同一文件夹里有两个插件会互相冲突。"
+                                    @"然后重新从 LiveContainer 启动游戏即可。"
+                                    @"如果保存在别处，到 LiveContainer > Tweaks > 你的文件夹 > “+” 导入它（先删掉旧的那个）。",
+                                    @"If you saved it to the tweak's folder in LiveContainer, make sure that you chose “Replace” and not “Keep Both”: two of them in one folder get in each other's way. "
+                                    @"Then start the game from LiveContainer again. "
+                                    @"If you saved it somewhere else, import it with LiveContainer > Tweaks > your folder > “+” (delete the old one first).")
+                           : SCText(@"把 SCTweak.conf 放在插件文件夹里 SCTweak.dylib 的旁边，重新启动游戏即可生效。",
+                                    @"Put SCTweak.conf next to SCTweak.dylib in the tweak's folder and start the game again.");
+    [self when:controller isGone:^{ [self->_home alert:SCText(@"已保存", @"Saved") message:next]; }];
 }
 
 @end

@@ -141,6 +141,12 @@ typedef struct {
 
 void SCGyroStickReset(SCGyroStick *state);
 
+// How a controller is held, from gravity in the frame of its acceleration (x to the right, y
+// out of its face, z toward the player): the degrees it is turned like a steering wheel
+// (positive: the right side is lower) and the degrees its far edge is raised. The latter
+// means nothing while one side points straight down, and is then left as it was.
+void SCTilt(SCVec3 gravity, double *steer, double *pitch);
+
 // Accumulates one IMU sample. `rateDps` is in the raw controller frame:
 // x = pitch (far edge rising is positive), y = roll, z = yaw (turning left is positive).
 // When `active` is false the sample counts as no rotation, so the output falls to zero.

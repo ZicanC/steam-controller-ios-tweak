@@ -23,7 +23,7 @@
 #import "SCOverlay.h"
 #import "SCSynthetic.h"
 
-#define SC_VERSION "0.2.0"
+#define SC_VERSION "0.3.0"
 
 #pragma mark - Settings built into this copy
 

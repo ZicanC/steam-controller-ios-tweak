@@ -13,6 +13,7 @@
 //   SCWALK_DARK=1               in dark colours
 //   SCWALK_TEXT=<category>      text size, such as UICTContentSizeCategoryAccessibilityL
 //   SCWALK_PICTURES=1           keep a picture of every page
+//   SCWALK_ONLY=<text>          only the layouts whose name has this in it, and none of the tests of a kind of its own
 //
 // The report is Documents/editor_walk/report.json. The classes are looked up by name, so that
 // one library serves both copies; the headers only say what they answer to.
@@ -22,6 +23,8 @@
 #import "SCCommandPages.h"
 #import "SCEditor.h"
 #import "SCLanguage.h"
+#import "SCSetPages.h"
+#import "steam_layout.h"
 #include "SCLayout.h"
 
 static BOOL gGame, gKeepPictures;
@@ -38,6 +41,7 @@ static UIWindow *gWindow;
 static UIView *gBox;
 static UINavigationController *gNav;
 static SCTweakSettings *gSettings;
+static SCEditor *gEditor;
 
 static NSString *environment(NSString *name) { return [NSProcessInfo processInfo].environment[name]; }
 
@@ -81,15 +85,17 @@ static void checkLanguage(NSString *text, NSString *path) {
     }
     if (!text.length || [text containsString:@"语言"] || [text containsString:@"中文"]) return;
     BOOL inEnglish = SCLanguageNow() == SCLanguageEnglish;
-    for (NSString *name in inEnglish ? @[kNameGiven] : @[@"Steam", @"Controller", @"Xbox", @"Elite", @"DualSense", @"LiveContainer", @"SCTweak", @"English", @"Joy-Con", @"ABXY", @"iPad", @"View", @"Menu"]) {
+    for (NSString *name in inEnglish ? @[kNameGiven] : @[@"Flick Stick", @"Steam", @"Controller", @"Xbox", @"Elite", @"DualSense", @"LiveContainer", @"SCTweak", @"English", @"Joy-Con", @"ABXY", @"iPad", @"View", @"Menu",
+                                                                      @"PlayStation", @"Shift", @"userdata", @"remote", @"controller_config", @"Hologram", @"Honk"]) {
         text = [text stringByReplacingOccurrencesOfString:name withString:@""];
     }
     if ([(inEnglish ? chinese : english) firstMatchInString:text options:0 range:NSMakeRange(0, text.length)]) problem(path, @"in the other language: \"%@\"", text);
 }
 
-// The system gives its symbols and its own parts names in its own language.
+// The system gives its symbols and its own parts names in its own language, and a list without
+// rows the name "empty list".
 static BOOL namedBySystem(UIView *view) {
-    return [view isKindOfClass:[UIImageView class]] || [view isKindOfClass:[UIToolbar class]] || [view isKindOfClass:[UINavigationBar class]] ||
+    return [view isKindOfClass:[UIImageView class]] || [view isKindOfClass:[UITableView class]] || [view isKindOfClass:[UIToolbar class]] || [view isKindOfClass:[UINavigationBar class]] ||
            [NSStringFromClass([view class]) hasPrefix:@"_"];
 }
 
@@ -119,6 +125,15 @@ static void check(UIView *view, UIView *page, NSString *path) {
     }
     if ([view isKindOfClass:[UIButton class]] && !view.accessibilityLabel.length) problem(path, @"a button without a name for VoiceOver at %@", NSStringFromCGRect(at));
     for (UIView *child in view.subviews) check(child, page, path);
+}
+
+// The bar with the title is the system's, but how long the title is, is not.
+static void checkTitle(UIView *view, NSString *title, NSString *path) {
+    if ([view isKindOfClass:[UILabel class]] && !view.hidden && [((UILabel *)view).text isEqualToString:title]) {
+        CGFloat need = [view sizeThatFits:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)].width;
+        if (need > view.bounds.size.width + 2) problem(path, @"the title is cut off: \"%@\" needs %.0f and has %.0f", title, need, view.bounds.size.width);
+    }
+    for (UIView *child in view.subviews) checkTitle(child, title, path);
 }
 
 static NSArray<NSNumber *> *heightsOf(UITableView *table);
@@ -163,6 +178,8 @@ static void lookAt(UIViewController *page, NSString *path) {
             checkViews((SCFormController *)page, path);
         }
         check(page.view, page.view, path);
+        if (page.navigationItem.titleView) check(page.navigationItem.titleView, gNav.view, path);
+        else checkTitle(gNav.navigationBar, page.title, path);
         if (gKeepPictures) {
             UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
             format.scale = 1;
@@ -180,6 +197,9 @@ static void lookAt(UIViewController *page, NSString *path) {
 
 static BOOL ends(UIViewController *page, NSString *suffix) { return [NSStringFromClass([page class]) hasSuffix:suffix]; }
 
+// Pages with nothing but choices. Making them is not what the walk is for.
+static BOOL isChooser(UIViewController *page) { return ends(page, @"ChoicePage") || ends(page, @"TemplatesPage") || ends(page, @"ControlsPage") || ends(page, @"SwitchesPage"); }
+
 static NSArray<SCRow *> *rowsOf(SCFormController *page) {
     NSMutableArray<SCRow *> *rows = [NSMutableArray array];
     for (SCFormSection *section in [page buildSections]) [rows addObjectsFromArray:section.rows];
@@ -189,18 +209,19 @@ static NSArray<SCRow *> *rowsOf(SCFormController *page) {
 // Everything that is shown on the page, and what the pages behind it depend on. Many layouts
 // have most pages in common; the same page need not be looked over twice.
 static NSString *contentOf(SCFormController *page) {
-    NSMutableString *content = [NSMutableString stringWithFormat:@"%@ %@", NSStringFromClass([page class]), page.title];
-    BOOL home = ends(page, @"HomePage"), sources = ends(page, @"SourcesPage");
+    SCPlace place = ((SCEditorPage *)page).place;
+    NSMutableString *content = [NSMutableString stringWithFormat:@"%@ %@ %d.%d", NSStringFromClass([page class]), page.title, place.set, place.layer];
+    BOOL whole = ends(page, @"HomePage"), sources = ends(page, @"SourcesPage"), sets = ends(page, @"SetsPage") || ends(page, @"SetPage") || ends(page, @"LayerPage");
     NSArray<NSString *> *lines = [gSettings.configurationText componentsSeparatedByString:@"\n"];
     for (SCFormSection *section in [page buildSections]) {
         [content appendFormat:@"\n%@ %@", section.header, section.footer];
         for (SCRow *row in section.rows) {
             [content appendFormat:@"\n%@|%@|%@|%g %g %g|%d%d%d%d%d|%g", row.title, row.value, row.detail, row.number, row.minimum, row.maximum,
                                   row.on, row.checked, row.changed, row.dimmed, row.gearMenu || row.gearAction, row.viewHeight];
-            if (sources && row.identifier.length) for (NSString *line in lines) if ([line hasPrefix:row.identifier]) [content appendString:line];
+            if (sources && row.identifier.length) for (NSString *line in lines) if ([line containsString:row.identifier]) [content appendString:line];
         }
     }
-    if (home) [content appendString:gSettings.configurationText];
+    for (NSString *line in lines) if (whole || (sets && ([line hasPrefix:@"set"] || [line hasPrefix:@"layer"]))) [content appendString:line];
     return content;
 }
 
@@ -258,11 +279,14 @@ static void useControls(SCRow *row, NSString *path) {
     }
 }
 
+// A button that adds something, and goes on to a page about it.
+static BOOL adds(SCRow *row) { return [row.symbol isEqualToString:@"plus"]; }
+
 // What on the row opens a page: the row itself, its gear, and the items of the gear's menu
 // that end in "…". The name is asked for in a dialog, which is none.
 static NSArray<dispatch_block_t> *doorsOf(SCRow *row, UIView *view) {
     NSMutableArray<dispatch_block_t> *doors = [NSMutableArray array];
-    if (row.action && !row.buttonLike && !row.destructive && !row.placeholder) [doors addObject:^{ row.action(view); }];
+    if (row.action && ((!row.buttonLike && !row.destructive && !row.placeholder) || adds(row))) [doors addObject:^{ row.action(view); }];
     else if (row.action && [row.value isEqualToString:SCText(@"添加指令", @"Add Command")]) [doors addObject:^{ row.action(view); }];
     if (row.gearAction) [doors addObject:^{ row.gearAction(view); }];
     for (UIMenuElement *part in row.gearMenu.children) {
@@ -277,9 +301,27 @@ static NSArray<dispatch_block_t> *doorsOf(SCRow *row, UIView *view) {
     return doors;
 }
 
+static UIView *viewNamed(UIView *view, NSString *identifier) {
+    if ([view.accessibilityIdentifier isEqualToString:identifier]) return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = viewNamed(child, identifier);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static void visit(UIViewController *page, NSString *path, int depth) {
     if (![page respondsToSelector:@selector(buildSections)]) {      // the picture of a controller
         lookAt(page, path);
+        if (depth == 0) return;
+        __block UIViewController *next;
+        onMain(^{ [(UIButton *)viewNamed(page.view, @"target.switches") sendActionsForControlEvents:UIControlEventTouchUpInside]; });
+        settle();
+        onMain(^{ next = gNav.topViewController; });
+        if (next == page) { problem(path, @"the button for the action sets and layers leads nowhere"); return; }
+        visit(next, [NSString stringWithFormat:@"%@ > %@", path, next.title], depth - 1);
+        onMain(^{ [gNav popToViewController:page animated:NO]; });
+        settle();
         return;
     }
     SCFormController *form = (SCFormController *)page;
@@ -294,29 +336,42 @@ static void visit(UIViewController *page, NSString *path, int depth) {
     checkReload(form, path);
     __block NSUInteger count = 0;
     __block NSString *before;
+    __block SCPlace place;
+    __block NSArray<UIViewController *> *stack;
+    BOOL chooser = isChooser(page);
     onMain(^{
         NSArray<SCRow *> *rows = rowsOf(form);
         count = rows.count;
         before = gSettings.configurationText;
+        place = gEditor.place;
+        stack = gNav.viewControllers;
         if (ends(page, @"ChoicePage")) {
             NSUInteger checked = [rows indexesOfObjectsPassingTest:^BOOL(SCRow *row, NSUInteger i, BOOL *stop) { return row.checked; }].count;
-            if (checked != 1) problem(path, @"%lu of %lu choices are marked", (unsigned long)checked, (unsigned long)rows.count);
+            if (checked != (((SCChoicePage *)page).staysOpen ? 0 : 1)) problem(path, @"%lu of %lu choices are marked", (unsigned long)checked, (unsigned long)rows.count);
         }
     });
-    if (ends(page, @"ChoicePage") || ends(page, @"TemplatesPage") || depth == 0) return;
-    for (NSUInteger i = 0; i < count; i++) {
+    // Takes back what was done, and comes back to the page if that led away.
+    dispatch_block_t restore = ^{
+        [gSettings resetToDefaults];
+        [gSettings applyConfigurationText:before problems:nil];
+        [gEditor choose:place];
+        if (![gNav.viewControllers isEqualToArray:stack]) [gNav setViewControllers:stack animated:NO];
+        [form reload];
+    };
+    if (depth == 0) return;
+    for (NSUInteger i = chooser ? count - 1 : 0; i < count; i++) {
         __block NSArray<dispatch_block_t> *doors = @[];
         __block NSString *name = @"", *value = @"";
+        __block BOOL changes = NO;
         onMain(^{
             NSArray<SCRow *> *rows = rowsOf(form);
-            if (i >= rows.count) return;
+            if (i >= rows.count || (chooser && !rows[i].leads)) return;
             name = rows[i].title ?: @"(picture)";
             value = rows[i].value ?: @"";
+            changes = chooser || adds(rows[i]);
             gWhere = [NSString stringWithFormat:@"%@, \"%@\"", path, name];
             useControls(rows[i], path);
-            [gSettings resetToDefaults];
-            [gSettings applyConfigurationText:before problems:nil];
-            [form reload];
+            restore();
             doors = doorsOf(rowsOf(form)[i], form.view);
         });
         for (dispatch_block_t door in doors) {
@@ -338,13 +393,17 @@ static void visit(UIViewController *page, NSString *path, int depth) {
             NSString *key = ends(next, @"TargetsPage") ? [NSString stringWithFormat:@"%@ %@", next.title, value] : nil;
             if (!key || ![gSeen containsObject:key]) {
                 if (key) [gSeen addObject:key];
-                visit(next, [NSString stringWithFormat:@"%@ > %@", path, next.title], depth - 1);
+                // Another set or layer was chosen, and the first page is about that now.
+                BOOL home = ends(next, @"HomePage");
+                visit(next, home ? [NSString stringWithFormat:@"%@ = %@", path, name] : [NSString stringWithFormat:@"%@ > %@", path, next.title], home ? MIN(depth - 1, 2) : depth - 1);
             }
-            onMain(^{ [gNav popToViewController:page animated:NO]; });
+            onMain(^{
+                if (!changes && ![gSettings.configurationText isEqualToString:before]) problem(path, @"looking at what \"%@\" leads to changed the settings", name);
+                restore();
+            });
             settle();
         }
     }
-    onMain(^{ if (![gSettings.configurationText isEqualToString:before]) problem(path, @"looking at the page changed the settings"); });
 }
 
 #pragma mark - Taking commands away
@@ -441,16 +500,319 @@ static void checkRemoval(SCFormController *(^homeWith)(NSString *text)) {
     }
 }
 
-#pragma mark - The test app around it
+#pragma mark - Action sets and layers
 
-static UIView *viewNamed(UIView *view, NSString *identifier) {
-    if ([view.accessibilityIdentifier isEqualToString:identifier]) return view;
-    for (UIView *child in view.subviews) {
-        UIView *found = viewNamed(child, identifier);
-        if (found) return found;
-    }
-    return nil;
+@interface SCWalkHost : NSObject <SCEditorHost>
+@property (nonatomic) NSInteger changes;
+@property (nonatomic) NSInteger turns;      // how often the camera was to be turned
+@property (nonatomic) BOOL turnable;
+@property (nonatomic, copy) NSString *file, *unreadable;    // what is in the file that is chosen, or why it cannot be read
+@end
+
+@implementation SCWalkHost
+- (void)editorChangedSettings:(BOOL)finished { self.changes++; }
+- (BOOL)editorCopyControls:(SCRawState *)state {
+    memset(state, 0, sizeof(*state));
+    state->lx = 12000; state->ly = 9000; state->rx = -20000; state->ry = 4000;
+    state->trigL = 9000; state->trigR = 24000;
+    state->buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
+    state->lpadX = -15000; state->lpadY = 12000; state->rpadX = 21000; state->rpadY = -6000;
+    return YES;
 }
+- (int)editorCurrentSet:(uint8_t *)layers { *layers = 1; return 0; }
+- (BOOL)editorTurnCamera:(SCSource)source degrees:(double)degrees {
+    if (self.turnable) self.turns++;
+    return self.turnable;
+}
+- (void)editorAskForFile:(void (^)(NSString *, NSString *))taken { taken(self.file, self.unreadable); }
+// The floating menu cannot open files.
+- (BOOL)respondsToSelector:(SEL)selector { return (selector != @selector(editorAskForFile:) || !gGame) && [super respondsToSelector:selector]; }
+@end
+
+// Taps the row with this name on the page that is open, or its gear: "set2>gear", or what an
+// item of its gear's menu does: "mapA>Settings…".
+static BOOL go(NSString *step) {
+    NSArray<NSString *> *parts = [step componentsSeparatedByString:@">"];
+    if (![parts.lastObject isEqualToString:@"gear"]) return enter(parts[0], parts.count > 1 ? parts[1] : nil);
+    __block BOOL found = NO;
+    onMain(^{
+        for (SCRow *row in rowsOf((SCFormController *)gNav.topViewController)) {
+            if (![row.identifier isEqualToString:parts[0]] || !row.gearAction) continue;
+            found = YES;
+            row.gearAction(gNav.topViewController.view);
+            return;
+        }
+    });
+    settle();
+    return found;
+}
+
+// Tells what the pages in the stack are about: "HomePage 1.-1 > SetsPage 1.-1".
+static NSString *stackNow(void) {
+    __block NSString *text;
+    onMain(^{
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (UIViewController *page in gNav.viewControllers) {
+            NSString *name = [NSStringFromClass([page class]) stringByReplacingOccurrencesOfString:@"SCTweak" withString:@""];
+            if ([name hasPrefix:@"SC"]) name = [name substringFromIndex:2];
+            SCPlace place = [page respondsToSelector:@selector(place)] ? ((SCEditorPage *)page).place : (SCPlace){ -1, -1 };
+            [names addObject:place.set < 0 ? name : [NSString stringWithFormat:@"%@ %d.%d", name, place.set, place.layer]];
+        }
+        text = [names componentsJoinedByString:@" > "];
+    });
+    return text;
+}
+
+// Chooses the action of the dialog that is up.
+static BOOL answer(NSString *title) {
+    __block BOOL there = NO;
+    onMain(^{
+        UIAlertController *alert = (UIAlertController *)gNav.presentedViewController;
+        if (![alert isKindOfClass:[UIAlertController class]]) return;
+        for (UIAlertAction *action in alert.actions) {
+            if (![action.title isEqualToString:title]) continue;
+            there = YES;
+            void (^handler)(UIAlertAction *) = [action valueForKey:@"handler"];
+            [gNav dismissViewControllerAnimated:NO completion:nil];
+            if (handler) handler(action);
+        }
+    });
+    settle();
+    return there;
+}
+
+// What the player does step by step, and what is there after each of them. A step is
+//   "tap …"      go
+//   "press …"    a button on the picture of a controller
+//   "back"
+//   "answer …"   a dialog
+//   "asked …"    a dialog with this title is up
+//   "see …"      the pages that are open
+//   "has …"      a line of the settings
+//   "hasn't …"   no line begins like this
+//   "shows …"    a row with this name is on the page: "shows place=Driving" with this value
+//   "hides …"    there is none
+static void play(NSString *name, NSString *text, SCPlace place, SCFormController *(^homeAt)(NSString *, SCPlace), NSArray<NSString *> *steps) {
+    NSString *path = [@"play: " stringByAppendingString:name];
+    gWhere = path;
+    homeAt(text, place);
+    for (NSString *step in steps) {
+        gWhere = [NSString stringWithFormat:@"%@, %@", path, step];
+        NSRange space = [step rangeOfString:@" "];
+        NSString *verb = space.length ? [step substringToIndex:space.location] : step, *what = space.length ? [step substringFromIndex:NSMaxRange(space)] : @"";
+        __block BOOL ok = NO;
+        __block NSString *now = @"";
+        if ([verb isEqualToString:@"tap"]) ok = go(what);
+        else if ([verb isEqualToString:@"answer"]) ok = answer(what);
+        else if ([verb isEqualToString:@"asked"]) {
+            onMain(^{
+                now = gNav.presentedViewController.title ?: @"no dialog";
+                ok = [now isEqualToString:what];
+            });
+        }
+        else if ([verb isEqualToString:@"press"]) {
+            onMain(^{
+                UIButton *button = (UIButton *)viewNamed(gNav.topViewController.view, what);
+                ok = [button isKindOfClass:[UIButton class]] && button.enabled;
+                [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+            });
+        } else if ([verb isEqualToString:@"back"]) {
+            onMain(^{ ok = [gNav popViewControllerAnimated:NO] != nil; });
+        } else if ([verb isEqualToString:@"see"]) {
+            now = stackNow();
+            ok = [now isEqualToString:what];
+        } else if ([verb isEqualToString:@"has"] || [verb isEqualToString:@"hasn't"]) {
+            BOOL has = [verb isEqualToString:@"has"];
+            onMain(^{
+                now = gSettings.configurationText;
+                ok = !has;
+                for (NSString *line in [now componentsSeparatedByString:@"\n"]) if (has ? [line isEqualToString:what] : [line hasPrefix:what]) ok = has;
+            });
+        } else {
+            NSRange equals = [what rangeOfString:@"="];
+            NSString *identifier = equals.length ? [what substringToIndex:equals.location] : what, *value = equals.length ? [what substringFromIndex:NSMaxRange(equals)] : nil;
+            onMain(^{
+                SCRow *there = nil;
+                for (SCRow *row in rowsOf((SCFormController *)gNav.topViewController)) if ([row.identifier isEqualToString:identifier]) there = row;
+                ok = [verb isEqualToString:@"hides"] ? !there : there && (!value || [there.value isEqualToString:value]);
+                now = there ? there.value ?: @"(no value)" : @"no such row";
+            });
+        }
+        settle();
+        if (ok) continue;
+        problem(path, @"\"%@\" fails: %@ (%@)", step, now, stackNow());
+        return;
+    }
+    passed(path);
+}
+
+// A dialog or none, and only the number of rows that can be tapped tells that there is room.
+static void playSets(SCFormController *(^homeAt)(NSString *, SCPlace), SCWalkHost *host) {
+    const SCPlace first = { 0, -1 };
+    NSString *set2 = SCText(@"动作集 2", @"Action Set 2"), *remove = SCText(@"删除", @"Delete"), *settings = SCText(@"设置…", @"Settings…");
+    NSString *chord = SCText(@"组合键", @"Button Chord"), *type = SCText(@"按下方式", @"Press Type"), *copy = SCText(@"和“默认”一样", @"A Copy of “Default”");
+
+    play(@"a second set, edited and deleted", @"mapL4 = a", first, homeAt, @[
+        @"hides place", @"tap page.sets", @"tap addSet", @"see HomePage 0.-1 > SetsPage 0.-1 > ChoicePage 0.-1",
+        [@"tap " stringByAppendingString:copy], @"see HomePage 0.-1 > SetsPage 0.-1 > SetPage 1.-1", @"has set2.mapL4 = a",
+        @"tap edit", @"see HomePage 1.-1", [@"shows place=" stringByAppendingString:set2],
+        @"tap mapL4", @"press target.b", @"see HomePage 1.-1", @"has mapL4 = a", @"has set2.mapL4 = b",
+        @"tap place", @"see HomePage 1.-1 > SetsPage 1.-1", @"tap set1", @"see HomePage 0.-1", @"tap mapL5", @"press target.x", @"has mapL5 = x", @"hasn't set2.mapL5",
+        @"tap page.sets", @"tap set2>gear", @"tap delete", [@"answer " stringByAppendingString:remove],
+        @"see HomePage 0.-1 > SetsPage 0.-1", @"hasn't set2", @"has mapL4 = a", @"back", @"hides place",
+    ]);
+    play(@"the set that is edited goes away", @"set2 = -\nset3 = -\nset3.mapA = b\nmapView = set3", (SCPlace){ 1, -1 }, homeAt, @[
+        @"tap place", @"tap set2>gear", @"tap delete", [@"answer " stringByAppendingString:remove], @"has set2.mapA = b", @"has mapView = set2", @"hasn't set3",
+        @"back", @"see HomePage 1.-1",
+    ]);
+    play(@"the last set goes away while it is edited", @"set2 = -", (SCPlace){ 1, -1 }, homeAt, @[
+        @"tap place", @"tap set2>gear", @"tap delete", [@"answer " stringByAppendingString:remove], @"hasn't set2", @"back", @"see HomePage 0.-1", @"hides place",
+    ]);
+    play(@"a button for a set, and back", @"set2 = -", first, homeAt, @[
+        @"tap page.sets", @"tap set2>gear", @"tap addSwitch", @"see HomePage 0.-1 > SetsPage 0.-1 > SetPage 1.-1 > ControlsPage 1.-1", @"tap control.mapL4",
+        @"see HomePage 0.-1 > SetsPage 0.-1 > SetPage 1.-1", @"has mapL4 = set2", @"has set2.mapL4 = set1",
+        @"tap L4", @"see HomePage 0.-1 > SetsPage 0.-1 > SetPage 1.-1 > CommandPage 0.-1",
+    ]);
+    play(@"no room for another command", @"set2 = -\nmapL4 = a | long: b | double: x | start: y | release: lb | long(time=900): rb", first, homeAt, @[
+        @"tap page.sets", @"tap set2>gear", @"tap addSwitch", @"tap control.mapL4", [@"answer " stringByAppendingString:SCText(@"好", @"OK")],
+        @"see HomePage 0.-1 > SetsPage 0.-1 > SetPage 1.-1 > ControlsPage 1.-1", @"hasn't set2.mapL4",
+    ]);
+    play(@"a layer", @"mapL4 = a\nrightPadSensitivity = 150", first, homeAt, @[
+        @"tap page.sets", @"tap set1.addLayer", @"see HomePage 0.-1 > SetsPage 0.-1 > LayerPage 0.0",
+        @"tap addSwitch", @"tap control.mapLTSoft", @"see HomePage 0.-1 > SetsPage 0.-1 > LayerPage 0.0", @"has mapLTSoft = holdLayer1",
+        @"tap edit", @"see HomePage 0.0", @"shows place", @"hides templates", @"shows mapL4=A",
+        @"tap mapL4", @"press target.b", @"has layer1.mapL4 = b", @"has mapL4 = a", @"shows mapL4=B",
+        [@"tap mapL4>" stringByAppendingString:SCText(@"L4（左上） 和动作集一样", @"Make L4 (Upper Left) as in the Set")],
+        @"hasn't layer1.mapL4", @"shows mapL4=A",
+        @"tap place", @"tap set1.layer1>gear", @"tap delete", [@"answer " stringByAppendingString:remove], @"hasn't layer1", @"hasn't mapLTSoft",
+        @"see HomePage 0.-1 > SetsPage 0.-1",
+    ]);
+    NSArray<NSString *> *shift = @[@"tap rightPad", @"tap modeshift", [@"tap " stringByAppendingString:SCText(@"四个按键", @"Button Pad")]];
+    play(@"a mode shift from the first page", @"", first, homeAt, [shift arrayByAddingObjectsFromArray:@[
+        @"see HomePage 0.-1 > ChoicePage 0.-1 > ChoicePage 0.-1 > ControlsPage 0.-1", @"tap control.mapL4", @"see HomePage 0.-1 > SourcesPage 0.0",
+        @"has layer1.rightPad = buttonPad", @"has mapL4 = holdLayer1", @"back", @"see HomePage 0.-1", @"shows rightPad",
+    ]]);
+    play(@"a mode shift from the page of the pads", @"set2 = -", (SCPlace){ 1, -1 }, homeAt, [[@[@"tap page.leftPad"] arrayByAddingObjectsFromArray:shift] arrayByAddingObjectsFromArray:@[
+        @"tap control.mapL4", @"see HomePage 1.-1 > SourcesPage 1.-1 > SourcesPage 1.0", @"has set2.layer1.rightPad = buttonPad", @"back",
+        @"shows rightPad.layer1", @"tap rightPad.layer1", @"see HomePage 1.-1 > SourcesPage 1.-1 > SourcesPage 1.0", @"back",
+        @"tap rightPad.layer1>gear", @"see HomePage 1.-1 > SourcesPage 1.-1 > LayerPage 1.0", @"tap edit", @"see HomePage 1.0",
+    ]]);
+    play(@"a chord", @"mapA = a", first, homeAt, @[
+        @"tap page.buttons", [@"tap mapA>" stringByAppendingString:settings], [@"tap " stringByAppendingString:type], [@"tap " stringByAppendingString:chord],
+        @"see HomePage 0.-1 > SourcesPage 0.-1 > CommandPage 0.-1", @"shows partner", @"tap partner", @"hides control.mapA", @"tap control.mapR5",
+        @"see HomePage 0.-1 > SourcesPage 0.-1 > CommandPage 0.-1", @"has mapA = chord(with=R5): a",
+    ]);
+    play(@"a set to change to, picked for a button", @"set2 = -\nlayer1 = -", first, homeAt, @[
+        @"tap mapL4", @"press target.switches", @"see HomePage 0.-1 > TargetsPage > SwitchesPage 0.-1", @"hides target.set1", @"shows target.holdLayer1", @"tap target.set2",
+        @"see HomePage 0.-1", @"has mapL4 = set2",
+        @"tap mapL4", @"press target.switches", @"tap target.addLayer1", @"see HomePage 0.-1", @"has mapL4 = addLayer1",
+    ]);
+    play(@"as many sets and layers as there can be", @"set8 = -\nset8.layer8 = -", (SCPlace){ 7, 7 }, homeAt, @[
+        @"tap place", @"hides addSet", @"shows set7.addLayer", @"hides set8.addLayer", @"tap set8>gear", @"hides copy", @"shows delete", @"back", @"tap set8.layer8>gear", @"hides copy",
+    ]);
+    play(@"the sides change places", @"mapL4 = a\nmapR4 = b\nleftPad = wheel", first, homeAt, @[
+        @"tap page.buttons", @"tap swap", @"has mapL4 = b", @"has mapR4 = a", @"back", @"tap page.leftPad", @"tap swap", @"has rightPad = wheel", @"hasn't leftPad = wheel",
+    ]);
+    if (!gGame) return;
+    host.turnable = YES;
+    host.turns = 0;
+    play(@"once around", @"rightPad = flickStick", first, homeAt, @[@"tap page.leftPad", @"tap rightPad>gear", @"tap calibrate"]);
+    host.turnable = NO;
+    play(@"nothing to turn", @"rightPad = flickStick", first, homeAt, @[@"tap page.leftPad", @"tap rightPad>gear", @"tap calibrate", [@"answer " stringByAppendingString:SCText(@"好", @"OK")]]);
+    if (host.turns != 1) problem(@"play: once around", @"the camera was turned %ld times", (long)host.turns);
+}
+
+#pragma mark - Settings that come as text
+
+static void copyText(NSString *text) { onMain(^{ [UIPasteboard generalPasteboard].string = text; }); }
+
+static void playImports(SCFormController *(^homeAt)(NSString *, SCPlace), SCWalkHost *host) {
+    NSString *ok = SCText(@"好", @"OK"), *use = SCText(@"使用", @"Use"), *foot = SCText(@"步行", @"On Foot"), *car = SCText(@"驾驶", @"Driving"), *aim = SCText(@"瞄准", @"Aiming");
+    NSString *language = [@"has language = " stringByAppendingString:SCText(@"zh", @"en")], *otherLanguage = SCText(@"en", @"zh");
+    const SCPlace first = { 0, -1 }, second = { 1, -1 };
+    NSString *before = @"mapL4 = b\nrumble = 0\nset2 = -\nset2.mapA = x";
+    // A layout from Steam: looked at first, and used only when the player says so.
+    NSArray<NSString *> *used = @[
+        @"see HomePage 0.-1", [@"shows place=" stringByAppendingString:foot], [@"has set1 = " stringByAppendingString:foot], [@"has set2 = " stringByAppendingString:car],
+        [@"has layer1 = " stringByAppendingString:aim], @"has mapB = x", @"has mapLTFull = holdLayer1", @"has layer1.mapA = b", @"has rumble = 0", language, @"hasn't set2.mapA",
+    ];
+    copyText(kSteamLayout);
+    play(@"a layout from Steam, copied", before, second, homeAt, [@[
+        @"tap paste", @"see HomePage 1.-1 > ImportPage 1.-1", @"has mapL4 = b", @"back", @"has mapL4 = b", @"has set2.mapA = x", @"tap paste", @"tap use",
+    ] arrayByAddingObjectsFromArray:used]);
+    copyText([kSteamLayout substringToIndex:kSteamLayout.length / 8]);
+    play(@"a layout from Steam that ends too early", before, first, homeAt, @[
+        @"tap paste", [@"asked " stringByAppendingString:SCText(@"这个 Steam 布局不完整", @"This Steam Layout Is Incomplete")], [@"answer " stringByAppendingString:ok], @"see HomePage 0.-1", @"has mapL4 = b",
+    ]);
+    // The tweak's own. The language and, in a game, the menu's button are not up to whoever made them.
+    copyText([NSString stringWithFormat:@"mapL4 = y\nlanguage = %@\noverlay = off\nset2 = Boat", otherLanguage]);
+    play(@"settings, copied", before, second, homeAt, @[
+        @"tap paste", [@"asked " stringByAppendingString:SCText(@"使用剪贴板里的设置？", @"Use the Settings on the Clipboard?")], [@"answer " stringByAppendingString:use],
+        @"see HomePage 1.-1", @"has mapL4 = y", @"has set2 = Boat", @"hasn't set2.mapA", @"hasn't rumble", language, gGame ? @"hasn't overlay" : @"has overlay = off",
+    ]);
+    NSString *nothing = [@"asked " stringByAppendingString:SCText(@"剪贴板里没有手柄设置", @"No Controller Settings on the Clipboard")];
+    copyText(@"A shopping list: milk, eggs");
+    play(@"something else, copied", before, first, homeAt, @[@"tap paste", nothing, [@"answer " stringByAppendingString:ok], @"has mapL4 = b"]);
+    onMain(^{ [UIPasteboard generalPasteboard].items = @[]; });
+    play(@"nothing, copied", before, first, homeAt, @[@"tap paste", nothing, [@"answer " stringByAppendingString:ok], @"has mapL4 = b"]);
+    play(@"settings copied and pasted", before, second, homeAt, @[
+        @"tap copy", [@"answer " stringByAppendingString:ok], @"tap mapL4", @"press target.a", @"has set2.mapL4 = a", @"tap paste", [@"answer " stringByAppendingString:use], @"hasn't set2.mapL4", @"has set2.mapA = x",
+    ]);
+    if (gGame) {
+        play(@"no files in a game", before, first, homeAt, @[@"hides import", @"shows paste"]);
+        return;
+    }
+    host.file = kSteamLayout;
+    play(@"a layout from Steam, in a file", before, second, homeAt, [@[@"tap import", @"see HomePage 1.-1 > ImportPage 1.-1", @"tap use"] arrayByAddingObjectsFromArray:used]);
+    host.file = @"mapL4 = y";
+    play(@"settings in a file", before, first, homeAt, @[
+        @"tap import", [@"asked " stringByAppendingString:SCText(@"使用这个文件里的设置？", @"Use the Settings in This File?")], [@"answer " stringByAppendingString:use], @"has mapL4 = y", @"hasn't set2",
+    ]);
+    host.file = @"";
+    play(@"a file with nothing in it", before, first, homeAt, @[
+        @"tap import", [@"asked " stringByAppendingString:SCText(@"这个文件里没有手柄设置", @"No Controller Settings in This File")], [@"answer " stringByAppendingString:ok], @"has mapL4 = b",
+    ]);
+    host.file = nil;
+    host.unreadable = @"!";
+    play(@"a file that cannot be read", before, first, homeAt, @[
+        @"tap import", [@"asked " stringByAppendingString:SCText(@"无法读取这个文件", @"The File Cannot Be Read")], [@"answer " stringByAppendingString:ok], @"has mapL4 = b",
+    ]);
+}
+
+// Layouts from Steam as they are shown before they are used.
+static void lookAtImports(SCFormController *(^homeAt)(NSString *, SCPlace)) {
+    NSMutableString *many = [NSMutableString string];       // more that is left out than anybody reads
+    for (int set = 0; set < 8; set++) {
+        [many appendFormat:@" group { id %d mode four_buttons inputs {", 100 + set];
+        for (NSString *button in @[@"button_a", @"button_b", @"button_x", @"button_y"]) {
+            [many appendFormat:@" %@ { activators { Full_Press { bindings { binding \"key_press W, %@\" } } } }", button, SCText(@"往前走", @"Forward")];
+        }
+        [many appendFormat:@" } } preset { id %d name S%d group_source_bindings {", set, set];
+        for (NSString *part in @[@"button_diamond", @"left_trackpad", @"right_trackpad"]) [many appendFormat:@" %d \"%@ active\"", 100 + set, part];
+        [many appendString:@" } }"];
+    }
+    NSDictionary<NSString *, NSString *> *layouts = @{
+        @"import-all": kSteamLayout,
+        @"import-nothing": @"controller_mappings { group { id 0 mode four_buttons inputs { button_a { activators { Full_Press { bindings { binding \"key_press W\" } } } } } } "
+                            "preset { id 0 name Default group_source_bindings { 0 \"button_diamond active\" } } }",
+        @"import-perfect": @"controller_mappings { title #t localization { english { t Perfect } schinese { t 完美 } } group { id 0 mode four_buttons inputs { button_a { activators { Full_Press { bindings { binding \"xinput_button A\" } } } } } } "
+                            "preset { id 0 name Default group_source_bindings { 0 \"button_diamond active\" } } }",
+        @"import-many": [NSString stringWithFormat:@"controller_mappings {%@ }", many],
+    };
+    for (NSString *name in [layouts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        gWhere = name;
+        copyText(layouts[name]);
+        homeAt(@"", (SCPlace){ 0, -1 });
+        go(@"paste");
+        __block UIViewController *page;
+        onMain(^{ page = gNav.topViewController; });
+        if (!ends(page, @"ImportPage")) { problem(name, @"it leads to %@", stackNow()); continue; }
+        visit(page, name, 1);
+        passed([@"looked at " stringByAppendingString:name]);
+    }
+}
+
+#pragma mark - The test app around it
 
 static UIViewController *appsScreen(void) {
     for (UIWindow *window in gWindow.windowScene.windows) if (window != gWindow && viewNamed(window, @"showSettings")) return window.rootViewController;
@@ -479,6 +841,87 @@ static void checkFirstScreen(void) {
     });
 }
 
+static SCRow *rowNamed(SCFormController *page, NSString *identifier) {
+    for (SCRow *row in rowsOf(page)) if ([row.identifier isEqualToString:identifier]) return row;
+    return nil;
+}
+
+// A file is chosen in the system's dialog, which is not part of this process: the walk answers
+// in its place. `early`: it tells what was chosen before it closes, not after.
+static void chooseFile(UINavigationController *editor, NSData *data, NSString *name, int taps, BOOL early) {
+    onMain(^{
+        SCFormController *home = editor.viewControllers.firstObject;
+        [editor popToRootViewControllerAnimated:NO];
+        for (int tap = 0; tap < taps; tap++) rowNamed(home, @"import").action(home.view);
+    });
+    // The first one of a launch takes some seconds to come up.
+    __block UIDocumentPickerViewController *picker = nil;
+    __block UIViewController *shown = nil;
+    for (int tries = 0; tries < 100 && !picker; tries++) {
+        usleep(200000);
+        onMain(^{
+            shown = editor.presentedViewController;
+            if ([shown isKindOfClass:[UIDocumentPickerViewController class]] && !shown.isBeingPresented) picker = (UIDocumentPickerViewController *)shown;
+        });
+    }
+    if (!picker) { problem(@"the app", @"no file can be chosen: %@", shown); return; }
+    onMain(^{
+        NSURL *file = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:name];
+        [data writeToURL:file atomically:YES];
+        if (!early) [picker dismissViewControllerAnimated:NO completion:nil];
+        [(id<UIDocumentPickerDelegate>)editor documentPicker:picker didPickDocumentsAtURLs:@[file]];
+        if (early) [picker dismissViewControllerAnimated:YES completion:nil];
+        [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
+    });
+    usleep(700000);
+}
+
+static void checkFiles(UINavigationController *editor) {
+    NSMutableData *marked = [NSMutableData dataWithBytes:"\xEF\xBB\xBF" length:3];
+    [marked appendData:[@"mapL4 = y" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *(^dialog)(void) = ^{
+        __block NSString *title;
+        onMain(^{
+            title = editor.presentedViewController.title;
+            [editor.presentedViewController dismissViewControllerAnimated:NO completion:nil];
+        });
+        return title;
+    };
+    void (^expect)(NSString *, BOOL) = ^(NSString *what, BOOL right) {
+        if (right) passed([@"the app's files: " stringByAppendingString:what]);
+        else problem(@"the app's files", @"not so: %@", what);
+    };
+    __block NSString *page;
+    chooseFile(editor, [kSteamLayout dataUsingEncoding:NSUTF8StringEncoding], @"layout.vdf", 2, NO);
+    onMain(^{ page = NSStringFromClass([editor.topViewController class]); });
+    expect(@"a layout from Steam is shown", [page hasSuffix:@"ImportPage"]);
+    chooseFile(editor, [kSteamLayout dataUsingEncoding:NSUTF16StringEncoding], @"layout16.vdf", 1, YES);
+    onMain(^{ page = NSStringFromClass([editor.topViewController class]); });
+    expect(@"in UTF-16 too", [page hasSuffix:@"ImportPage"]);
+    chooseFile(editor, marked, @"SCTweak.conf", 1, YES);
+    expect(@"settings are asked about", [dialog() isEqualToString:SCText(@"使用这个文件里的设置？", @"Use the Settings in This File?")]);
+    chooseFile(editor, [NSMutableData dataWithLength:5 << 20], @"film.mov", 1, NO);
+    expect(@"one that is too large is refused", [dialog() isEqualToString:SCText(@"无法读取这个文件", @"The File Cannot Be Read")]);
+    chooseFile(editor, [NSData data], @"nothing", 1, YES);
+    expect(@"an empty one has no settings", [dialog() isEqualToString:SCText(@"这个文件里没有手柄设置", @"No Controller Settings in This File")]);
+    // The other dialog of the system, in which a file is saved.
+    __block UIDocumentPickerViewController *saving;
+    onMain(^{
+        [editor popToRootViewControllerAnimated:NO];
+        NSURL *file = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:@"SCTweak.conf"];
+        [marked writeToURL:file atomically:YES];
+        saving = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[file] asCopy:YES];
+        [editor presentViewController:saving animated:NO completion:nil];
+    });
+    usleep(1000000);
+    onMain(^{
+        [(id<UIDocumentPickerDelegate>)editor documentPicker:saving didPickDocumentsAtURLs:@[]];
+        [saving dismissViewControllerAnimated:YES completion:nil];
+    });
+    usleep(700000);
+    expect(@"it says that one is saved", [dialog() isEqualToString:SCText(@"已保存", @"Saved")]);
+}
+
 // The language can be chosen on the app's first screen and in its editor, and each shows what
 // was chosen in the other.
 static void checkApp(void) {
@@ -499,6 +942,7 @@ static void checkApp(void) {
     });
     if (![editor isKindOfClass:[UINavigationController class]]) { problem(@"the app", @"its editor does not open"); return; }
     usleep(700000);
+    checkFiles(editor);
     for (int round = 0; round < 2; round++) {
         onMain(^{
             SCFormController *home = editor.viewControllers.firstObject;
@@ -532,22 +976,6 @@ static void checkApp(void) {
 
 #pragma mark - The walk
 
-@interface SCWalkHost : NSObject <SCEditorHost>
-@property (nonatomic) NSInteger changes;
-@end
-
-@implementation SCWalkHost
-- (void)editorChangedSettings:(BOOL)finished { self.changes++; }
-- (BOOL)editorCopyControls:(SCRawState *)state {
-    memset(state, 0, sizeof(*state));
-    state->lx = 12000; state->ly = 9000; state->rx = -20000; state->ry = 4000;
-    state->trigL = 9000; state->trigR = 24000;
-    state->buttons = SC_BTN_LPAD_TOUCH | SC_BTN_RPAD_TOUCH;
-    state->lpadX = -15000; state->lpadY = 12000; state->rpadX = 21000; state->rpadY = -6000;
-    return YES;
-}
-@end
-
 // Layouts that together show every setting at least once.
 static NSArray<NSArray<NSString *> *> *scenarios(void) {
     NSMutableArray<NSArray<NSString *> *> *all = [NSMutableArray arrayWithObject:@[@"default", @""]];
@@ -568,8 +996,25 @@ static NSArray<NSArray<NSString *> *> *scenarios(void) {
         @[@"sticks-dpad", @"leftStick = dpad\nleftStickLayout = analog\nrightStick = dpad\nrightStickLayout = crossGate"],
         @[@"triggers", @"leftTriggerRepeat = on\nleftTriggerCurve = custom\nleftTriggerStyle = hipNormal\nrightTriggerOutput = off\nmapRTSoft = rb\nmapRTFull = a+x"],
         @[@"options", @"overlay = qam\nidentity = dualsense\ngyroStick = hold\nrumble = 0\npadHaptics = 0"],
+        @[@"gyro-buttons", @"gyro = tilt\ngyroEnable = toggle\ngyroButtons = L4+RPadTouch+RTSoft\ngyroButtonsNeeded = all"],
     ]];
     return all;
+}
+
+// Several sets, layers and what changes between them, seen from different places.
+static NSArray<NSArray *> *placedScenarios(void) {
+    NSString *names = [NSString stringWithFormat:@"set1 = %@\nset2 = %@\nlayer1 = %@\n", SCText(@"步行", @"On Foot"), SCText(@"驾驶", @"Driving"), SCText(@"瞄准", @"Aiming")];
+    NSString *full = [names stringByAppendingString:
+        @"mapView = view | long: set2\nset2.mapView = view | long: set1\nmapLTSoft = holdLayer1\nlayer1.rightPadSensitivity = 40\nlayer1.mapA = none\n"
+         "layer2 = -\nmapL4 = chord(with=R4): y | press: a\nmapR4 = addLayer2\nlayer2.mapR4 = removeLayer2\nlayer2.leftStick = dpad\nmapAlways = start: lb+rb\n"
+         "layer3 = -\nmapL5 = holdLayer3\nlayer3.rightPad = buttonPad\nlayer3.mapAlways = x\n"
+         "set2.gyro = tilt\nset2.gyroEnable = always\nset2.layer1 = -\nset2.mapR5 = holdLayer1\nset2.layer1.leftPad = wheel\nset2.mapAlways = b"];
+    NSString *named = [names stringByAppendingString:@"layer1.gyro = camera\nlayer1.mapA = b"];
+    return @[
+        @[@"sets-first", full, @0, @-1], @[@"sets-aiming", full, @0, @0], @[@"sets-shift", full, @0, @2], @[@"sets-driving", full, @1, @-1],
+        @[@"sets-driving-shift", full, @1, @0], @[@"layer-gyro", named, @0, @0],
+        @[@"sets-many", @"set8 = -\nset8.layer8 = -\nset8.mapView = set1+addLayer3", @7, @-1],
+    ];
 }
 
 static void walk(void) {
@@ -584,7 +1029,7 @@ static void walk(void) {
     NSString *rich = @"mapL4 = a | long(time=600 haptics=high): b+x | double(repeat interval=80): y | start(toggle): lb"
                       " | release(delay=100 end=200): rb | press(invert interruptable=off cycle name=%E6%8D%A2%E5%BC%B9): up+down+left+right";
     [all addObject:@[@"rich", rich]];
-    SCFormController *(^homeWith)(NSString *) = ^(NSString *text) {
+    SCFormController *(^homeAt)(NSString *, SCPlace) = ^(NSString *text, SCPlace place) {
         __block SCFormController *home;
         onMain(^{
             gSettings = [settingsClass new];
@@ -592,20 +1037,34 @@ static void walk(void) {
             [gSettings applyConfigurationText:text problems:problems];
             [gSettings setOption:@"language" value:SCText(@"zh", @"en")];
             for (NSString *line in problems) problem(gWhere, @"not understood: %@", line);
-            SCEditor *editor = [[editorClass alloc] initWithSettings:gSettings inGame:gGame host:host];
-            home = [editor homePage];
+            gEditor = [[editorClass alloc] initWithSettings:gSettings inGame:gGame host:host];
+            [gEditor choose:place];
+            home = [gEditor homePage];
             [gNav setViewControllers:@[home] animated:NO];
         });
         settle();
         return home;
     };
-    checkRemoval(homeWith);
+    SCFormController *(^homeWith)(NSString *) = ^(NSString *text) { return homeAt(text, (SCPlace){ 0, -1 }); };
+    NSString *only = environment(@"SCWALK_ONLY");
+    if (!only) {
+        checkRemoval(homeWith);
+        playSets(homeAt, host);
+        playImports(homeAt, host);
+    }
+    if (!only || [only hasPrefix:@"import"]) lookAtImports(homeAt);
     for (NSArray<NSString *> *scenario in all) {
+        if (only && ![scenario[0] containsString:only]) continue;
         gWhere = scenario[0];
         visit(homeWith(scenario[1]), scenario[0], 5);
     }
-    if (host.changes == 0) problem(@"end", @"the host was never told of a change");
-    if (!gGame) checkApp();
+    for (NSArray *scenario in placedScenarios()) {
+        if (only && ![scenario[0] containsString:only]) continue;
+        gWhere = scenario[0];
+        visit(homeAt(scenario[1], (SCPlace){ [scenario[2] intValue], [scenario[3] intValue] }), scenario[0], 5);
+    }
+    if (host.changes == 0 && !only) problem(@"end", @"the host was never told of a change");
+    if (!gGame && (!only || [only isEqualToString:@"app"])) checkApp();
 }
 
 static void finish(BOOL whole) {
@@ -625,6 +1084,14 @@ static void crashed(NSException *e) {
 static void start(void) {
     UIWindowScene *scene = (UIWindowScene *)[UIApplication sharedApplication].connectedScenes.anyObject;
     if (![scene isKindOfClass:[UIWindowScene class]]) {
+        // On a busy Mac the simulator's home screen has been seen to launch an app and never send it its window.
+        static int waits;
+        if (++waits == 240) {
+            gStarted = [NSDate date];
+            problem(@"start", @"the system has not given the app a window for a minute; run it again");
+            finish(NO);
+            return;
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ start(); });
         return;
     }

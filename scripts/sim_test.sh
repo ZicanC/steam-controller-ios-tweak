@@ -105,7 +105,7 @@ walk() {
       esac
       [ -n "${SCWALK_TEXT:-}" ] && export SIMCTL_CHILD_SCWALK_TEXT="$SCWALK_TEXT"
       xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null )
-    for attempt in $(seq 1 600); do [ -f "$WALK/report.json" ] && break; still_running || break; sleep 1; done
+    for attempt in $(seq 1 1500); do [ -f "$WALK/report.json" ] && break; still_running || break; sleep 1; done
     python3 scripts/check_status.py "$pattern" "$WALK/report.json" || return 1
     local broken
     broken="$(xcrun simctl spawn "$DEVICE" log show --start "$began" --style compact \

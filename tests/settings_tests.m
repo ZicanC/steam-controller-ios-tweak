@@ -12,6 +12,8 @@
 #import "SCLayoutTitles.h"
 #import "SCTweakSettings.h"
 #import "SCEmbeddedSettings.h"
+#import "steam_layout.h"
+#include "SCSteamLayout.h"
 
 static int gChecks, gFailed;
 
@@ -44,11 +46,30 @@ static void inEveryLanguage(void (^block)(void)) {
 
 static int value(SCTweakSettings *settings, SCSource source, SCSettingID setting) { return settings.layout->values[source][setting]; }
 
+static SCCommandList commands(SCTweakSettings *settings, SCInput input) {
+    SCCommandList list;
+    SCLayoutGetCommands(settings.layout, input, &list);
+    return list;
+}
+
+// The one button the input presses, or SCTargetNone.
+static SCTarget pressed(SCTweakSettings *settings, SCInput input) {
+    SCCommandList list = commands(settings, input);
+    return list.count == 1 && list.commands[0].targetCount == 1 ? (SCTarget)list.commands[0].targets[0] : SCTargetNone;
+}
+
+static void press(SCTweakSettings *settings, SCInput input, SCTarget target) {
+    SCCommandList list = { .count = 1 };
+    list.commands[0] = SCCommandMake(input, SCPressRegular);
+    list.commands[0].targets[list.commands[0].targetCount++] = (uint8_t)target;
+    SCLayoutSetCommands(settings.layout, input, &list);
+}
+
 #pragma mark - The model
 
 static void testOptions(void) {
     SCTweakSettings *s = [SCTweakSettings new];
-    check([[s valueOfOption:@"gyroStick"] isEqualToString:@"off"], @"the gyro does not push the stick by default");
+    check(s.layout->behavior[SCSourceGyro] == SCBehaviorNone, @"the gyro does not push the stick by default");
     check([[s valueOfOption:@"identity"] isEqualToString:@"xbox"], @"identity = xbox by default");
     check([[s valueOfOption:@"overlay"] isEqualToString:@"button"], @"the floating button is on by default");
     check(![s.configurationText containsString:@" = "], @"nothing changed: no settings written");
@@ -80,7 +101,7 @@ static void testOptionsAreTheTweaks(void) {
             check(![keys containsObject:option.key], @"%@ is offered once", option.key);
             [keys addObject:option.key];
             check(option.title.length > 0, @"%@ has a title", option.key);
-            check(!SCLayoutOwnsKey(option.key.UTF8String), @"%@ is not also a key of the layout", option.key);
+            check(!SCProfileOwnsKey(option.key.UTF8String), @"%@ is not also a key of the layout", option.key);
             check([sources containsString:[NSString stringWithFormat:@"@\"%@\"", option.key]], @"the tweak reads %@", option.key);
             check(option.kind != SCOptionChoice || option.choices.count == option.choiceTitles.count, @"%@: every choice has a title", option.key);
             check(option.kind != SCOptionChoice || [option.choices containsObject:option.defaultValue], @"%@: the default is one of the choices", option.key);
@@ -143,7 +164,7 @@ static void testOverBase(void) {
     check([[own textOverBase:base] isEqualToString:@"rumble = 1\n"], @"an option back at the tweak's own default is written, because the base says otherwise: %@", [own textOverBase:base]);
     SCLayoutResetCommands(own.layout, SCInputL4);
     NSString *text = [own textOverBase:base];
-    check([text hasPrefix:@"layout = full\n"] && ![text containsString:@"mapL4"] && [text containsString:@"rightPad = joystick"], @"a layout is written whole: %@", text);
+    check([text hasPrefix:@"layout = new\n"] && ![text containsString:@"mapL4"] && [text containsString:@"rightPad = joystick"], @"a layout is written whole: %@", text);
     SCTweakSettings *again = [base copy];
     [again applyConfigurationText:text problems:nil];
     check([again isEqualToSettings:own], @"and above the base it gives these settings");
@@ -164,6 +185,16 @@ static void testTemplates(void) {
     check([[s valueOfOption:@"identity"] isEqualToString:@"steam"], @"a template leaves the options alone");
     SCLayoutSetBehavior(s.layout, SCSourceDpad, SCBehaviorButtonPad);
     check(s.currentTemplate == nil, @"a changed layout is no template");
+
+    // The gyro, layers and other sets are not what a template is about.
+    s = settingsFrom(@"gyro = camera\ngyroFullSpeed = 90\nmapGyroUp = a\nmapA = b\nlayer1 = Aim\nlayer1.mapA = x\nset2 = Driving\nset2.mapA = rt");
+    [s useTemplate:templates[2]];
+    check(s.currentTemplate == templates[2] && s.layout->behavior[SCSourceGyro] == SCBehaviorGyroCamera && value(s, SCSourceGyro, SCSetGyroFullSpeed) == 90 &&
+          pressed(s, SCInputGyroUp) == SCTargetA && pressed(s, SCInputA) == SCTargetA, @"a template leaves the gyro alone");
+    check([s editSet:0 layer:0] && pressed(s, SCInputA) == SCTargetX && pressed(s, SCInputL4) == SCTargetX && s.currentTemplate == nil, @"and the layer, which is no template itself");
+    check([s editSet:1 layer:-1] && pressed(s, SCInputA) == SCTargetRT && pressed(s, SCInputL4) == SCTargetPaddleL4, @"and the other set");
+    [s useTemplate:templates[1]];
+    check(s.set == 1 && s.currentTemplate == templates[1] && [s editSet:0 layer:-1] && s.currentTemplate == templates[2], @"each set has its own");
 
     [s resetToDefaults];
     for (int source = 0; source < SCSourceCount; source++) check([s changesOfSource:(SCSource)source] == 0, @"no changes to begin with");
@@ -202,7 +233,8 @@ static void testKeptBetweenLaunches(void) {
     check(list.count == 1 && list.commands[0].targets[0] == SCTargetR3, @"0.1.0: the pad's click");
     SCLayoutGetCommands(s.layout, SCInputQAM, &list);
     check(list.count == 1 && list.commands[0].targets[0] == SCTargetSteam, @"0.1.0: the \"...\" button as home");
-    check([[s valueOfOption:@"gyroStick"] isEqualToString:@"hold"] && [[s valueOfOption:@"rumbleStrength"] isEqualToString:@"1.5"], @"0.1.0: the options");
+    check(s.layout->behavior[SCSourceGyro] == SCBehaviorGyroCamera && value(s, SCSourceGyro, SCSetGyroEnable) == SCGyroWhileHeld, @"0.1.0: the gyro as a stick while the pad is touched");
+    check([[s valueOfOption:@"rumbleStrength"] isEqualToString:@"1.5"], @"0.1.0: the options");
 
     int usual = value(settingsFrom(@"rightPad = rightSwipe"), SCSourceRightPad, SCSetFloatingRange);
     s = load(@{ @"padSwipeRadius": @"0.7" });
@@ -222,6 +254,175 @@ static void testKeptBetweenLaunches(void) {
     [s loadFromUserDefaults:defaults];
     check([s isEqualToSettings:[SCTweakSettings new]], @"defaults that were chosen survive it as well");
     [defaults removePersistentDomainForName:domain];
+}
+
+#pragma mark - Sets and layers
+
+static void testNames(void) {
+    char name[SC_NAME_BYTES];
+    memset(name, 'x', sizeof(name));
+    SCNameTake(name, nil);
+    check(!strcmp(name, ""), @"no text is no name");
+    SCNameTake(name, @" \n  跳跃 \t");
+    check(!strcmp(name, "跳跃"), @"without the blanks around it: %s", name);
+    SCNameTake(name, @"零一二三四五六七八九十零一二三四五六七八九十");
+    check(!strcmp(name, "零一二三四五六七八九十零一二三"), @"as many whole characters as fit: %s", name);
+    SCNameTake(name, [@"" stringByPaddingToLength:100 withString:@"n" startingAtIndex:0]);
+    check(strlen(name) == SC_NAME_BYTES - 1, @"up to the last byte");
+    SCNameTake(name, [@"" stringByPaddingToLength:100 withString:@"🎮" startingAtIndex:0]);
+    check(strlen(name) % 4 == 0 && @(name).length == strlen(name) / 2, @"nor is a character of four bytes split: %s", name);
+}
+
+static void testSets(void) {
+    SCTweakSettings *s = [SCTweakSettings new];
+    check(s.set == 0 && s.layer == -1 && !s.hasSets && s.profile->setCount == 1, @"there is one set, and it is being edited");
+    check(![s editSet:1 layer:-1] && ![s editSet:0 layer:0] && ![s editSet:-1 layer:-1] && s.set == 0 && s.layer == -1, @"what is not there cannot be edited");
+    press(s, SCInputA, SCTargetB);
+    int driving = [s addSetLike:-1 name:@" 驾驶 "], copy = [s addSetLike:0 name:nil];
+    check(driving == 1 && copy == 2 && s.hasSets && s.set == 0 && !strcmp(s.profile->sets[1]->name, "驾驶") && !s.profile->sets[2]->name[0], @"sets are added at the end");
+    check(pressed(s, SCInputA) == SCTargetB && [s editSet:driving layer:-1] && pressed(s, SCInputA) == SCTargetA && [s editSet:copy layer:-1] && pressed(s, SCInputA) == SCTargetB,
+          @"one starts from the defaults, one from another set, with what was just changed");
+    press(s, SCInputA, SCTargetY);
+    [s editSet:driving layer:-1];
+    press(s, SCInputA, SCTargetRT);
+    check([s editSet:0 layer:-1] && pressed(s, SCInputA) == SCTargetB && [s editSet:copy layer:-1] && pressed(s, SCInputA) == SCTargetY, @"each has its own controls");
+    [s setName:@"菜单" ofSet:copy layer:-1];
+    check([settingsFrom(s.configurationText) isEqualToSettings:s] && [s.configurationText containsString:@"set3 = 菜单\n"], @"and all of it is written: %@", s.configurationText);
+    // From elsewhere come names nobody can type here, with what the system takes for blanks at their ends.
+    SCTweakSettings *foreign = settingsFrom(@"set1 = %E3%80%80潜行%C2%A0\nset2 = %C2%85\nset2.layer1 = %E2%80%83x%09");
+    check(!strcmp(foreign.profile->sets[0]->name, "\u3000潜行\u00a0") && !strcmp(foreign.profile->sets[1]->name, "\xc2\x85") && !strcmp(foreign.profile->sets[1]->layers[0]->name, "\u2003x\t"), @"signs that are written as numbers");
+    check([settingsFrom(foreign.configurationText) isEqualToSettings:foreign], @"and they are written as numbers again: %@", foreign.configurationText);
+    SCTweakSettings *same = [s copy];
+    check(![s isEqualToSettings:[SCTweakSettings new]] && [same isEqualToSettings:s] && same.set == copy, @"a copy has all of them too");
+
+    // Which one is being edited when one goes.
+    press(s, SCInputL5, (SCTarget)(SCTargetSet + driving));
+    [s editSet:driving layer:-1];
+    press(s, SCInputL5, (SCTarget)(SCTargetSet + copy));
+    [s removeSet:0];
+    check(s.set == 0 && pressed(s, SCInputA) == SCTargetRT && pressed(s, SCInputL5) == SCTargetSet + 1, @"the one that was edited, though its number is another now");
+    [s editSet:1 layer:-1];
+    [s removeSet:1];
+    check(s.set == 0 && pressed(s, SCInputA) == SCTargetRT && !s.hasSets && pressed(s, SCInputL5) == SCTargetPaddleL5, @"or the one before it; what changed to the other is as it was");
+    [s removeSet:0];
+    check(s.profile->setCount == 1 && pressed(s, SCInputA) == SCTargetRT, @"the last one stays");
+    while ([s addSetLike:0 name:nil] >= 0) {}
+    check(s.profile->setCount == SC_MAX_SETS, @"there can be %d", s.profile->setCount);
+    [s editSet:5 layer:-1];
+    [s resetToDefaults];
+    check(s.set == 0 && [s isEqualToSettings:[SCTweakSettings new]], @"the defaults have one set");
+}
+
+static void testLayers(void) {
+    SCTweakSettings *s = settingsFrom(@"mapA = b\nrightPadMoveThreshold = 100");
+    int aim = [s addLayerTo:0 like:-1 name:@"瞄准"];
+    check(aim == 0 && [s changesOfLayer:aim inSet:0] == 0 && [s onlySourceOfLayer:aim inSet:0] == SCSourceCount, @"a new layer changes nothing");
+    check([s editSet:0 layer:aim] && pressed(s, SCInputA) == SCTargetB && value(s, SCSourceRightPad, SCSetMoveThreshold) == 100, @"and shows what the set does");
+    for (int source = 0; source < SCSourceCount; source++) check([s changesOfSource:(SCSource)source] == 0, @"none of which is a change of its own");
+    check(s.currentTemplate == nil, @"it is no template");
+
+    SCLayoutSetValue(s.layout, SCSourceRightPad, SCSetSensitivity, 40);
+    check([s hasOwnValue:SCSetSensitivity of:SCSourceRightPad] && ![s hasOwnValue:SCSetMoveThreshold of:SCSourceRightPad] && s.usual->values[SCSourceRightPad][SCSetSensitivity] == 100,
+          @"its own is what differs from the set");
+    check([s changesOfSource:SCSourceRightPad] == 1 && [s changesOfLayer:aim inSet:0] == 1 && [s onlySourceOfLayer:aim inSet:0] == SCSourceRightPad, @"one change, of the right pad");
+    [s editSet:0 layer:-1];
+    check(value(s, SCSourceRightPad, SCSetSensitivity) == 100 && [s changesOfSource:SCSourceRightPad] == 1, @"the set has not changed");
+    SCLayoutSetValue(s.layout, SCSourceRightPad, SCSetMoveThreshold, 300);
+    press(s, SCInputB, SCTargetX);
+    [s editSet:0 layer:aim];
+    check(value(s, SCSourceRightPad, SCSetMoveThreshold) == 300 && value(s, SCSourceRightPad, SCSetSensitivity) == 40 && pressed(s, SCInputB) == SCTargetX, @"what is changed in the set holds in the layer");
+
+    press(s, SCInputB, SCTargetY);
+    check([s hasOwnCommands:SCInputB] && ![s hasOwnCommands:SCInputA] && [s onlySourceOfLayer:aim inSet:0] == SCSourceCount, @"a button of its own: no longer about one source");
+    [s resetCommands:SCInputB];
+    check(pressed(s, SCInputB) == SCTargetX && ![s hasOwnCommands:SCInputB], @"back to what the set does, not to the default");
+
+    [s setBehavior:SCBehaviorDirectionalPad of:SCSourceRightPad];
+    check([s hasOwnBehavior:SCSourceRightPad] && pressed(s, SCInputRPadUp) == SCTargetDpadUp && commands(s, SCInputRPadClick).count == 0 && ![s hasOwnCommands:SCInputRPadClick],
+          @"with another behavior a source starts afresh, and that is the usual then");
+    press(s, SCInputRPadUp, SCTargetA);
+    [s resetBehaviorOf:SCSourceRightPad];
+    check(s.layout->behavior[SCSourceRightPad] == SCBehaviorAsJoystick && pressed(s, SCInputRPadClick) == SCTargetR3 && ![s hasOwnCommands:SCInputRPadUp], @"with the set's behavior it does what it does there");
+    [s editSet:0 layer:-1];
+    [s setBehavior:SCBehaviorJoystick of:SCSourceRightPad];
+    [s resetBehaviorOf:SCSourceRightPad];
+    check(s.layout->behavior[SCSourceRightPad] == SCBehaviorAsJoystick, @"in a set the default behavior is the usual one");
+
+    int copy = [s addLayerTo:0 like:aim name:nil], second = [s addLayerTo:0 like:-1 name:@"B"];
+    [s editSet:0 layer:second];
+    press(s, SCInputX, SCTargetSteam);
+    check(copy == 1 && second == 2 && [s editSet:0 layer:copy] && value(s, SCSourceRightPad, SCSetSensitivity) == 40, @"a copy of a layer changes the same");
+    [s editSet:0 layer:second];
+    [s removeLayer:aim ofSet:0];
+    check(s.layer == 1 && pressed(s, SCInputX) == SCTargetSteam, @"one before it gone, it is still the same one that is being edited");
+    [s removeLayer:1 ofSet:0];
+    check(s.layer == -1 && pressed(s, SCInputX) == SCTargetX, @"itself gone, it is the set");
+    check([s addLayerTo:1 like:-1 name:nil] == -1 && [s addLayerTo:-1 like:-1 name:nil] == -1, @"a set that is not there has no layers");
+    while ([s addLayerTo:0 like:-1 name:nil] >= 0) {}
+    check(s.profile->sets[0]->layerCount == SC_MAX_LAYERS, @"there can be %d in a set", s.profile->sets[0]->layerCount);
+}
+
+static void testSides(void) {
+    SCTweakSettings *s = settingsFrom(@"mapL4 = a\nmapR4 = b\nleftPad = joystick\nlayer1.mapL4 = x\nset2.mapL4 = y");
+    [s swapSidesOf:SCSourceButtons];
+    check(pressed(s, SCInputL4) == SCTargetB && pressed(s, SCInputR4) == SCTargetA, @"the buttons of both sides change places");
+    check([s editSet:0 layer:0] && pressed(s, SCInputR4) == SCTargetX && pressed(s, SCInputL4) == SCTargetB, @"also in the layers of the set");
+    check([s editSet:1 layer:-1] && pressed(s, SCInputL4) == SCTargetY, @"not in another set");
+    [s editSet:0 layer:0];
+    [s swapSidesOf:SCSourceRightPad];
+    check(s.layout->behavior[SCSourceRightPad] == SCBehaviorJoystick && s.layout->behavior[SCSourceLeftPad] == SCBehaviorAsJoystick, @"in a layer they do ...");
+    check([s editSet:0 layer:-1] && s.layout->behavior[SCSourceLeftPad] == SCBehaviorJoystick, @"... without the set");
+}
+
+// "L4 long; R5 press": the controls that press the target in a set.
+static NSString *pressing(SCTweakSettings *s, SCTarget target, int set) {
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    [s eachCommandInSet:set pressing:target do:^(SCInput input, int index, const SCCommand *command) {
+        [found addObject:[NSString stringWithFormat:@"%s %s", SCInputKey(input) + 3, SCPressName((SCPressType)command->type)]];
+    }];
+    return [found componentsJoinedByString:@"; "];
+}
+
+static void testSwitches(void) {
+    SCTweakSettings *s = [SCTweakSettings new];
+    [s addSetLike:-1 name:nil];
+    [s addSetLike:-1 name:nil];
+    [s addLayerTo:0 like:-1 name:nil];
+    SCTarget toFirst = SCTargetSet, toSecond = (SCTarget)(SCTargetSet + 1), hold = SCTargetHoldLayer;
+
+    check([s addTarget:hold to:SCInputL4 type:SCPressRegular inSet:0] && [s addTarget:hold to:SCInputA type:SCPressRegular inSet:0], @"commands are added");
+    check(pressed(s, SCInputL4) == hold, @"in place of a back button's own signal ...");
+    check(commands(s, SCInputA).count == 2 && commands(s, SCInputA).commands[0].targets[0] == SCTargetA, @"... and beside anything else");
+    check([pressing(s, hold, 0) isEqualToString:@"A press; L4 press"], @"and are found: %@", pressing(s, hold, 0));
+    press(s, SCInputL5, SCTargetPaddleL5);
+    check([s addTarget:hold to:SCInputL5 type:SCPressLong inSet:0] && commands(s, SCInputL5).count == 1, @"chosen or not, the default signal is the default");
+
+    check([s addSwitchToSet:1 with:SCInputR5], @"one button changes to a set and back");
+    check([pressing(s, toSecond, 0) isEqualToString:@"R5 press"] && [pressing(s, toFirst, 1) isEqualToString:@"R5 press"] && [pressing(s, toSecond, 2) isEqualToString:@"R5 press"],
+          @"from every other set: %@ / %@ / %@", pressing(s, toSecond, 0), pressing(s, toFirst, 1), pressing(s, toSecond, 2));
+    SCTweakSettings *before = [s copy];
+    check([s addSwitchToSet:1 with:SCInputR5] && [s isEqualToSettings:before], @"it does so only once");
+    check([s addSwitchToSet:1 with:SCInputView] && [pressing(s, toSecond, 0) isEqualToString:@"R5 press; View long"] && [pressing(s, toFirst, 1) isEqualToString:@"R5 press; View long"],
+          @"a button that does something else takes a long press: %@", pressing(s, toSecond, 0));
+    check([s addSwitchToSet:0 with:SCInputLGrip] && [pressing(s, toFirst, 0) isEqualToString:@""] && [pressing(s, toFirst, 1) isEqualToString:@"R5 press; LGrip press; View long"] &&
+          [pressing(s, toFirst, 2) isEqualToString:@"LGrip press"], @"to the first one from the others: %@ / %@", pressing(s, toFirst, 1), pressing(s, toFirst, 2));
+    [s editSet:2 layer:-1];
+    [s setBehavior:SCBehaviorNone of:SCSourceRightPad];
+    check([s addSwitchToSet:1 with:SCInputRPadTouch] && [pressing(s, toSecond, 0) containsString:@"RPadTouch"] && ![pressing(s, toSecond, 2) containsString:@"RPadTouch"], @"not where the control does nothing");
+    for (int i = 0; i < SC_MAX_COMMANDS; i++) [s addTarget:SCTargetA to:SCInputRGrip type:SCPressLong inSet:2];
+    before = [s copy];
+    check(![s addTarget:SCTargetB to:SCInputRGrip type:SCPressRegular inSet:2] && ![s addSwitchToSet:1 with:SCInputRGrip] && [s isEqualToSettings:before], @"without room for it nothing changes at all");
+    check([settingsFrom(s.configurationText) isEqualToSettings:s], @"all of it reads back the same");
+
+    // A mode shift.
+    s = settingsFrom(@"mapRPadClick = b");
+    int shift = [s addModeShiftOf:SCSourceRightPad to:SCBehaviorButtonPad heldBy:SCInputR4];
+    check(shift == 0 && s.layer == -1 && pressed(s, SCInputR4) == SCTargetHoldLayer && s.layout->behavior[SCSourceRightPad] == SCBehaviorAsJoystick, @"a mode shift is a layer that a button holds");
+    check([s onlySourceOfLayer:shift inSet:0] == SCSourceRightPad && [s editSet:0 layer:shift] && s.layout->behavior[SCSourceRightPad] == SCBehaviorButtonPad &&
+          pressed(s, SCInputRPadUp) == SCTargetY && commands(s, SCInputRPadClick).count == 0, @"in which one source does something else");
+    [s editSet:0 layer:-1];
+    for (int i = 0; i < SC_MAX_COMMANDS; i++) [s addTarget:SCTargetA to:SCInputL4 type:SCPressLong inSet:0];
+    check([s addModeShiftOf:SCSourceLeftPad to:SCBehaviorButtonPad heldBy:SCInputL4] == -1 && s.profile->sets[0]->layerCount == 1, @"without room on the button there is none");
 }
 
 #pragma mark - The example file
@@ -268,7 +469,7 @@ static void testExample(void) {
     for (NSString *key in defaults) {
         SCOption *option = [SCTweakSettings optionForKey:key];
         if (option) check([option.defaultValue isEqualToString:defaults[key]], @"the default of %@ is %@, not %@", key, option.defaultValue, defaults[key]);
-        if (option || SCLayoutOwnsKey(key.UTF8String)) [all appendFormat:@"%@ = %@\n", key, defaults[key]];
+        if (option || SCProfileOwnsKey(key.UTF8String)) [all appendFormat:@"%@ = %@\n", key, defaults[key]];
         else check([sources containsString:[NSString stringWithFormat:@"@\"%@\"", key]], @"the tweak has a setting %@", key);
     }
     check([settingsFrom(all) isEqualToSettings:plain], @"what the example shows are the defaults: %@", settingsFrom(all).configurationText);
@@ -304,7 +505,7 @@ static void testExample(void) {
             }
         }
     }
-    check(lists >= 5 && ranges >= 5, @"%d lists and %d ranges were compared", lists, ranges);
+    check(lists >= 4 && ranges >= 4, @"%d lists and %d ranges were compared", lists, ranges);
 
     // And it leaves nothing out.
     for (int i = 0; i < SCSourceCount; i++) check(i == SCSourceButtons || defaults[@(SCSourceKey((SCSource)i))], @"the example shows %s", SCSourceKey((SCSource)i));
@@ -326,9 +527,25 @@ static void testExample(void) {
     }
     // The commands it gives as examples are right.
     NSRegularExpression *given = [NSRegularExpression regularExpressionWithPattern:@"^#    (map[A-Z][A-Za-z0-9]* = .*?)   " options:NSRegularExpressionAnchorsMatchLines error:nil];
-    NSArray<NSTextCheckingResult *> *commands = [given matchesInString:example options:0 range:NSMakeRange(0, example.length)];
-    check(commands.count >= 8, @"the example gives examples of commands (%lu)", (unsigned long)commands.count);
-    for (NSTextCheckingResult *match in commands) settingsFrom([example substringWithRange:[match rangeAtIndex:1]]);
+    NSArray<NSTextCheckingResult *> *shows = [given matchesInString:example options:0 range:NSMakeRange(0, example.length)];
+    check(shows.count >= 8, @"the example gives examples of commands (%lu)", (unsigned long)shows.count);
+    for (NSTextCheckingResult *match in shows) settingsFrom([example substringWithRange:[match rangeAtIndex:1]]);
+
+    // And so are the sets and layers it makes, taken together.
+    NSRange from = [example rangeOfString:@"Several sets of controls"], to = [example rangeOfString:@"What earlier versions called it"];
+    check(from.location != NSNotFound && to.location != NSNotFound && from.location < to.location, @"the example has a part about sets");
+    NSString *part = [example substringWithRange:NSMakeRange(from.location, to.location - from.location)];
+    NSRegularExpression *line = [NSRegularExpression regularExpressionWithPattern:@"^#    ([A-Za-z0-9.]+ = .*?)   " options:NSRegularExpressionAnchorsMatchLines error:nil];
+    NSMutableString *sets = [NSMutableString string];
+    for (NSTextCheckingResult *match in [line matchesInString:part options:0 range:NSMakeRange(0, part.length)]) [sets appendFormat:@"%@\n", [part substringWithRange:[match rangeAtIndex:1]]];
+    SCTweakSettings *s = settingsFrom(sets);
+    const SCProfile *profile = s.profile;
+    check(profile->setCount == 2 && !strcmp(profile->sets[0]->name, "On Foot") && !strcmp(profile->sets[1]->name, "Driving"), @"two sets with names:\n%@", sets);
+    check(profile->setCount == 2 && profile->sets[0]->layerCount == 1 && !strcmp(profile->sets[0]->layers[0]->name, "Aiming") && profile->sets[1]->layerCount == 1 &&
+          !strcmp(profile->sets[1]->layers[0]->name, "Handbrake"), @"each with a layer");
+    check([pressing(s, (SCTarget)(SCTargetSet + 1), 0) isEqualToString:@"View long"] && [pressing(s, SCTargetSet, 1) isEqualToString:@"View long"] &&
+          [pressing(s, SCTargetHoldLayer, 0) isEqualToString:@"LTSoft press"] && [pressing(s, SCTargetAddLayer, 1) isEqualToString:@"R4 press"], @"and with the buttons that change between them");
+    check([s editSet:1 layer:0] && pressed(s, SCInputR4) == SCTargetRemoveLayer && commands(s, SCInputA).count == 0 && s.layout->behavior[SCSourceGyro] == SCBehaviorGyroTilt, @"it does what it says");
 }
 
 #pragma mark - Names on the screen
@@ -389,14 +606,43 @@ static void testTitles(void) {
         }
     }
     unique(sourceNames, @"the sources");
-    for (int i = 0; i < SCInputCount; i++) known(SCInputTitle((SCInput)i), @(SCInputKey((SCInput)i)) ?: @"");
-    NSMutableArray<NSString *> *targetNames = [NSMutableArray array];
-    for (int i = 0; i < SCTargetCount; i++) {
-        known(SCTargetTitle((SCTarget)i), @(SCTargetName((SCTarget)i)) ?: @"");
-        known(SCTargetShortTitle((SCTarget)i), @(SCTargetName((SCTarget)i)) ?: @"");
-        [targetNames addObject:SCTargetTitle((SCTarget)i)];
+    SCTweakSettings *s = settingsFrom(@"set2 = 驾驶\nset2.layer1 = 瞄准\nset2.layer2 = -");
+    NSMutableArray<NSString *> *controlNames = [NSMutableArray array];
+    for (int i = 0; i < SCInputCount; i++) {
+        NSString *key = @(SCInputKey((SCInput)i)) ?: @"";
+        known(SCInputTitle((SCInput)i), key);
+        known(SCControlTitle((SCInput)i), key);
+        [controlNames addObject:SCControlTitle((SCInput)i)];
+        SCSource source = SCInputSource((SCInput)i);
+        SCBehavior behaviors[SCBehaviorCount];
+        for (int b = SCSourceBehaviors(source, behaviors, SCBehaviorCount) - 1; b >= 0; b--) {
+            SCLayoutSetBehavior(s.layout, source, behaviors[b]);
+            NSString *detail = SCInputDetail((SCInput)i, s.layout);
+            if (detail) known(detail, [@"the explanation of " stringByAppendingString:key]);
+        }
     }
-    unique(targetNames, @"the targets");
+    unique(controlNames, @"the controls, each by itself");
+    const SCProfile *profile = s.profile;
+    for (int named = 0; named < 2; named++) {
+        NSMutableArray<NSString *> *targetNames = [NSMutableArray array];
+        for (int i = 0; i < SCTargetCount; i++) {
+            NSString *title = SCTargetTitle((SCTarget)i, named ? profile : NULL, 1);
+            known(title, @(SCTargetName((SCTarget)i)) ?: @"");
+            if (i < SCTargetSet) known(SCTargetShortTitle((SCTarget)i), @(SCTargetName((SCTarget)i)) ?: @"");
+            [targetNames addObject:title];
+        }
+        unique(targetNames, @"the targets");
+    }
+    NSString *(^switches)(int, const SCProfile *) = ^(int target, const SCProfile *of) { return SCTargetTitle((SCTarget)target, of, 1); };
+    check([SCSetTitle(profile, 0) isEqualToString:SCText(@"默认", @"Default")] && [SCSetTitle(profile, 1) isEqualToString:@"驾驶"] && [SCSetTitle(NULL, 0) isEqualToString:SCText(@"动作集 1", @"Action Set 1")] &&
+          [SCSetTitle(profile, 2) isEqualToString:SCText(@"动作集 3", @"Action Set 3")], @"sets go by their names, and by their numbers without one");
+    check([SCLayerTitle(profile, 1, 0) isEqualToString:@"瞄准"] && [SCLayerTitle(profile, 1, 1) isEqualToString:SCText(@"动作层 2", @"Layer 2")], @"and so do layers");
+    check([switches(SCTargetSet + 1, profile) isEqualToString:SCText(@"换到动作集“驾驶”", @"Change to Action Set “驾驶”")] &&
+          [switches(SCTargetSet, profile) isEqualToString:SCText(@"换到动作集“默认”", @"Change to Action Set “Default”")] &&
+          [switches(SCTargetSet + 1, NULL) isEqualToString:SCText(@"换到动作集 2", @"Change to Action Set 2")], @"changing to one: %@, %@", switches(SCTargetSet + 1, profile), switches(SCTargetSet, profile));
+    check([switches(SCTargetHoldLayer, profile) isEqualToString:SCText(@"按住时用动作层“瞄准”", @"Hold Layer “瞄准”")] &&
+          [switches(SCTargetAddLayer + 1, profile) isEqualToString:SCText(@"打开动作层 2", @"Add Layer 2")] &&
+          [switches(SCTargetRemoveLayer, NULL) isEqualToString:SCText(@"关闭动作层 1", @"Remove Layer 1")], @"and the layers: %@, %@", switches(SCTargetHoldLayer, profile), switches(SCTargetAddLayer + 1, profile));
     for (int i = 0; i < SCPressTypeCount; i++) {
         known(SCPressTitle((SCPressType)i), @(SCPressName((SCPressType)i)) ?: @"");
         known(SCPressDetail((SCPressType)i), @(SCPressName((SCPressType)i)) ?: @"");
@@ -407,10 +653,80 @@ static void testTitles(void) {
     command.targets[command.targetCount++] = SCTargetA;
     command.targets[command.targetCount++] = SCTargetDpadUp;
     NSString *presses = SCText(@"A + 十字键 上", @"A + D-Pad Up");
-    check([SCCommandTitle(&command) isEqualToString:presses], @"a command is called what it presses: %@", SCCommandTitle(&command));
-    check([SCCommandNotes(SCInputA, &command) isEqualToString:SCText(@"长按 400 毫秒", @"Long Press 400 ms")], @"with what is special about it: %@", SCCommandNotes(SCInputA, &command));
+    check([SCCommandTitle(&command, profile, 0) isEqualToString:presses], @"a command is called what it presses: %@", SCCommandTitle(&command, profile, 0));
+    check([SCCommandNotes(SCInputA, &command, profile, 0) isEqualToString:SCText(@"长按 400 毫秒", @"Long Press 400 ms")], @"with what is special about it: %@", SCCommandNotes(SCInputA, &command, profile, 0));
     snprintf(command.name, SC_NAME_BYTES, "%s", "跳");
-    check([SCCommandTitle(&command) isEqualToString:@"跳"] && [SCCommandNotes(SCInputA, &command) containsString:presses], @"or what the player calls it");
+    check([SCCommandTitle(&command, profile, 0) isEqualToString:@"跳"] && [SCCommandNotes(SCInputA, &command, profile, 0) containsString:presses], @"or what the player calls it");
+    command = SCCommandMake(SCInputA, SCPressChord);
+    command.partner = SCInputRPadTouch;
+    check([SCCommandNotes(SCInputA, &command, profile, 0) isEqualToString:SCText(@"按住 触摸右触控板 时", @"With Right Trackpad Touch Held")], @"a chord says what has to be held: %@", SCCommandNotes(SCInputA, &command, profile, 0));
+
+    // What the gyro is switched on with.
+    int buttons = SCHoldMask(SCInputL4) | SCHoldMask(SCInputRPadClick);
+    check([SCSettingValueText(SCSetGyroButtons, buttons) isEqualToString:SCText(@"L4、按下右触控板", @"L4, Right Trackpad Click")], @"a choice of controls: %@", SCSettingValueText(SCSetGyroButtons, buttons));
+    known(SCSettingValueText(SCSetGyroButtons, 0), @"no controls");
+    check([SCSettingValueText(SCSetGyroDeadZone, 15) hasPrefix:@"1.5"], @"tenths: %@", SCSettingValueText(SCSetGyroDeadZone, 15));
+}
+
+#pragma mark - A layout from Steam
+
+static void testSteamLayout(void) {
+    char problem[200] = "";
+    SCSteamLayout *found = SCSteamLayoutRead(kSteamLayout.UTF8String, "schinese", problem, sizeof(problem));
+    check(found != NULL, @"the layout for the tests can be read: %s", problem);
+    if (!found) return;
+    SCTweakSettings *s = settingsFrom(@"rumble = 0\nmapL4 = x\nset2 = -\nset2.mapA = y\nset2.layer1 = -");
+    [s editSet:1 layer:0];
+    check(!s.startsOver, @"these settings were only added to");
+    check([s useProfile:found->profile] && SCProfileEqual(s.profile, found->profile), @"it takes the place of what the controls do");
+    check(s.startsOver && ![[s copy] startsOver], @"other sets altogether: whoever uses these settings is told");
+    check(s.set == 0 && s.layer == -1 && !memcmp(s.layout, &found->profile->sets[0]->layout, sizeof(SCLayout)), @"and its first set is the one to edit");
+    check([[s valueOfOption:@"rumble"] isEqualToString:@"0"], @"the options stay");
+    check(s.profile->setCount == 2 && s.profile->sets[0]->layerCount == 1 && !strcmp(s.profile->sets[0]->name, "步行") && !strcmp(s.profile->sets[0]->layers[0]->name, "瞄准"), @"the sets and layers have their names");
+    press(s, SCInputA, SCTargetLB);
+    check(!SCProfileEqual(s.profile, found->profile), @"it is a copy");
+    check([settingsFrom(s.configurationText) isEqualToSettings:s], @"all of it can be written: %@", s.configurationText);
+
+    // Every kind there is.
+    bool kinds[SCSteamNoteKindCount] = { false };
+    for (int i = 0; i < found->noteCount; i++) kinds[found->notes[i].kind] = true;
+    for (int kind = 0; kind < SCSteamNoteKindCount; kind++) check(kinds[kind], @"the layout for the tests has a note of the kind %d", kind);
+    SCSteamLayoutFree(found);
+}
+
+static NSString *noteText(SCSteamNoteKind kind, const char *text) {
+    SCSteamNote note = { .kind = kind, .set = 0, .layer = -1, .source = SCSourceCount, .input = SCInputCount };
+    snprintf(note.text, sizeof(note.text), "%s", text);
+    return SCSteamNoteText(&note);
+}
+
+static void testSteamTitles(void) {
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    for (int kind = 0; kind < SCSteamNoteKindCount; kind++) {
+        for (NSString *text in kind == SCSteamTooMany ? @[@"set", @"layer", @"command", @"button"] : kind == SCSteamMissing ? @[@"set", @"layer", @"dpad"] : @[@""]) {
+            SCSteamNote note = { .kind = (SCSteamNoteKind)kind, .set = 0, .layer = -1, .source = SCSourceCount, .input = SCInputCount };
+            snprintf(note.text, sizeof(note.text), "%s", text.UTF8String);
+            NSString *title = SCSteamNoteTitle(&note);
+            known(title, [NSString stringWithFormat:@"the note %d \"%@\"", kind, text]);
+            if (kind != SCSteamStickMouse) [titles addObject:title];      // (the same as for a pad)
+            check(SCSteamNotePlace(&note) == nil, @"a note about nothing in particular has no place");
+            note.source = SCSourceGyro;
+            check([SCSteamNotePlace(&note) isEqualToString:SCSourceTitle(SCSourceGyro)], @"its place is the source");
+            note.source = SCSourceRightPad;
+            note.input = SCInputRPadClick;
+            check([SCSteamNotePlace(&note) isEqualToString:SCControlTitle(SCInputRPadClick)], @"or the input, by a name that says all of it");
+        }
+    }
+    unique(titles, @"what is said about a layout from Steam");
+    SCSteamNote uses = { .kind = SCSteamMissing, .source = SCSourceButtons, .input = SCInputA, .text = "layer" }, is = { .kind = SCSteamMissing, .source = SCSourceCount, .input = SCInputCount, .text = "layer" };
+    check(![SCSteamNoteTitle(&uses) isEqualToString:SCSteamNoteTitle(&is)], @"a button that uses a layer that is not there is something else than a layer without a set");
+    check(noteText(SCSteamMenu, "") == nil && noteText(SCSteamTooMany, "set") == nil && noteText(SCSteamMissing, "layer") == nil, @"nothing is said twice");
+    check([noteText(SCSteamUnknown, "hologram") isEqualToString:@"hologram"], @"what the file calls it");
+    check([noteText(SCSteamMissing, "dpad") isEqualToString:SCSourceTitle(SCSourceDpad)] &&
+          [noteText(SCSteamModeShift, "right_trackpad, button_diamond") isEqualToString:SCText(@"右触控板、ABXY", @"Right Trackpad, ABXY")], @"or a better name for a part: %@", noteText(SCSteamModeShift, "right_trackpad, button_diamond"));
+    check([noteText(SCSteamKey, "W, Space, Left Shift, Left Arrow, Keypad 8, …") isEqualToString:SCText(@"W、空格、左 Shift、←、小键盘 8、…", @"W, Space, Left Shift, ←, Keypad 8, …")], @"keys: %@", noteText(SCSteamKey, "W, Space, Left Shift, Left Arrow, Keypad 8, …"));
+    check([noteText(SCSteamMouseButton, "Left, Scroll Up") isEqualToString:SCText(@"左键、滚轮向上", @"Left, Wheel Up")], @"the mouse: %@", noteText(SCSteamMouseButton, "Left, Scroll Up"));
+    check([noteText(SCSteamFunction, "Ts N, Ts Hover, Set Led, Warp Drive") isEqualToString:SCText(@"触摸屏模式、手柄灯光、Warp Drive", @"Touchscreen Mode, Controller Light, Warp Drive")], @"functions, no name twice: %@", noteText(SCSteamFunction, "Ts N, Ts Hover, Set Led, Warp Drive"));
 }
 
 #pragma mark - Languages
@@ -660,8 +976,15 @@ int main(int argc, const char *argv[]) {
         testOverBase();
         inEveryLanguage(^{ testTemplates(); });
         testKeptBetweenLaunches();
+        testNames();
+        testSets();
+        testLayers();
+        testSides();
+        testSwitches();
         testExample();
         inEveryLanguage(^{ testTitles(); });
+        testSteamLayout();
+        inEveryLanguage(^{ testSteamTitles(); });
         testLanguages();
         testLargestLayoutFits();
         NSData *template = [NSData dataWithContentsOfFile:tweak];

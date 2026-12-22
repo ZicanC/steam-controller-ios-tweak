@@ -33,6 +33,12 @@
 #define SCTimingPage                SCTweakTimingPage
 #define SCTimelineView              SCTweakTimelineView
 #define SCSurfaceView               SCTweakSurfaceView
+#define SCSetsPage                  SCTweakSetsPage
+#define SCSetPage                   SCTweakSetPage
+#define SCLayerPage                 SCTweakLayerPage
+#define SCControlsPage              SCTweakControlsPage
+#define SCSwitchesPage              SCTweakSwitchesPage
+#define SCImportPage                SCTweakImportPage
 #endif
 
 #endif

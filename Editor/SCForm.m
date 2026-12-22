@@ -89,7 +89,7 @@ static UIButton *iconButton(NSString *symbol, NSString *name) {
     return button;
 }
 
-static NSString *resetName(SCRow *row) { return [NSString stringWithFormat:SCText(@"恢复默认：%@", @"Reset %@ to default"), row.title ?: @""]; }
+static NSString *resetName(SCRow *row) { return row.resetName ?: [NSString stringWithFormat:SCText(@"恢复默认：%@", @"Reset %@ to default"), row.title ?: @""]; }
 
 // Above and below what is in a cell. Numbers of our own, because the system's margins are not
 // the same before and after the table is in a window, and the rows would differ in height.
@@ -201,6 +201,8 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 
     // At the very right: the way back to the default, the gear, a switch.
     NSMutableArray<UIView *> *extras = [NSMutableArray array];
+    self.accessibilityTraits = row.checked ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone;
+    if (row.checked && row.hasGear) [extras addObject:[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark"]]];
     if (row.changed && row.reset) {
         UIButton *back = iconButton(@"arrow.counterclockwise", resetName(row));
         [back addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -403,9 +405,12 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 
 #pragma mark - The page
 
+// The first header is higher than the others.
+static NSString *nameOfText(NSInteger section, NSString *text) { return [NSString stringWithFormat:@"%ld: %@", (long)section, text]; }
+
 @implementation SCFormController {
     NSArray<SCFormSection *> *_sections;
-    NSMutableDictionary<NSString *, NSNumber *> *_heights;      // of every row that has been shown
+    NSMutableDictionary<NSString *, NSNumber *> *_heights;      // of every row, header and footer that has been shown
 }
 
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
@@ -444,6 +449,7 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section { return _sections[(NSUInteger)section].footer; }
 
 - (void)tableView:(UITableView *)tableView willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {
+    _heights[nameOfText(section, _sections[(NSUInteger)section].header)] = @(view.bounds.size.height);
     // As it is written, without the capitals of older systems.
     if (![view isKindOfClass:[UITableViewHeaderFooterView class]]) return;
     UITableViewHeaderFooterView *header = (UITableViewHeaderFooterView *)view;
@@ -484,6 +490,18 @@ static CGSize textSize(UILabel *label, CGFloat width) {
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     return MAX(_heights[[self nameAt:indexPath]].doubleValue, 52);
 }
+
+- (void)tableView:(UITableView *)tableView willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {
+    _heights[nameOfText(section, _sections[(NSUInteger)section].footer)] = @(view.bounds.size.height);
+}
+
+- (CGFloat)estimateOf:(NSString *)text in:(NSInteger)section {
+    NSNumber *known = text ? _heights[nameOfText(section, text)] : nil;
+    return known ? known.doubleValue : UITableViewAutomaticDimension;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView estimatedHeightForHeaderInSection:(NSInteger)section { return [self estimateOf:_sections[(NSUInteger)section].header in:section]; }
+- (CGFloat)tableView:(UITableView *)tableView estimatedHeightForFooterInSection:(NSInteger)section { return [self estimateOf:_sections[(NSUInteger)section].footer in:section]; }
 
 - (BOOL)tableView:(UITableView *)tableView shouldHighlightRowAtIndexPath:(NSIndexPath *)indexPath { return [self rowAt:indexPath].action != nil; }
 

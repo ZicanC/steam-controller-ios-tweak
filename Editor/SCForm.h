@@ -34,6 +34,7 @@ typedef void (^SCRowAction)(UIView *source);
 @property (nonatomic) BOOL buttonLike, destructive;
 @property (nonatomic) BOOL changed;         // the value differs from its default and stands out
 @property (nonatomic, copy, nullable) void (^reset)(void);      // "back to the default", offered while `changed`
+@property (nonatomic, copy, nullable) NSString *resetName;      // for VoiceOver, where it goes back to something else
 @property (nonatomic) BOOL hasGear;         // dimmed without a `gearMenu` and `gearAction`
 @property (nonatomic, nullable) UIMenu *gearMenu;
 @property (nonatomic, copy, nullable) SCRowAction gearAction;

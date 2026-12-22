@@ -10,8 +10,8 @@
 // "Out" is callable from any thread.
 
 #import <Foundation/Foundation.h>
-#include "SCLayout.h"
 #include "SCMath.h"
+#include "SCProfile.h"
 #include "SCProtocol.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -33,28 +33,37 @@ void SCCoreSetLinkReady(BOOL ready);
 //   * what the layout does over time - long presses, repeats, delays - goes on while the
 //     controller has nothing new to report
 //   * reports which stop without a disconnect do not leave the last rotation acting on the
-//     game: after half a second of silence the gyro contribution is taken off the stick and
-//     the motion data reads "no rotation". Buttons and sticks are left as they are, because
-//     a controller that only reports changes looks the same as a stall.
+//     game: after half a second of silence the gyro's part is taken off the sticks and the
+//     motion data reads "no rotation". Buttons and sticks are left as they are, because a
+//     controller that only reports changes looks the same as a stall.
 void SCCoreNoteSilence(double hostTime);
 
-#pragma mark - The layout of the controls, and what else may change while the game runs
+#pragma mark - What the controls do, and what else may change while the game runs
 
-// Reads the layout, the stick dead zone, the trackpad haptics and the gyro-to-stick mapping
-// again, after SCConfigSetInGame. In effect with the next report. Any thread.
-void SCCoreReloadSettings(void);
+// Reads the action sets, the stick dead zone and the trackpad haptics again, after
+// SCConfigSetInGame. In effect with the next report. If these are other sets altogether
+// (`startOver`), and not the same ones with something changed, it begins with the first.
+// Any thread.
+void SCCoreReloadSettings(BOOL startOver);
 
 // Writes them into the log. The floating menu does that when it is closed, rather than for
 // every step of a slider.
 void SCCoreLogSettings(void);
 
-// The layout in effect. It is about 30 KB large: keep it on the heap. Any thread.
-void SCCoreCopyLayout(SCLayout *layout);
+// The action sets and layers in effect; SCProfileFree it. Any thread.
+SCProfile *_Nullable SCCoreCopyProfile(void);
+
+// The action set in use, counted from 0, and which of its layers are on (bit 0 is the first).
+int SCCoreCurrentSet(uint8_t *_Nullable layers);
+
+// Has a flick stick turn the camera by so many degrees to the right, as its settings say:
+// SCEngineTurnCamera. NO also while there is no controller. Any thread.
+BOOL SCCoreTurnCamera(SCSource source, double degrees);
 
 #pragma mark - Out: gamepad
 
-// What the fake GCController should show: the controller as the layout has it, and the right
-// stick with the gyro contribution.
+// What the fake GCController should show: the controller as the layout has it, with what the
+// gyro adds to a stick.
 typedef struct {
     float    lx, ly, rx, ry;    // -1..1, +y up
     float    lt, rt;            // 0..1

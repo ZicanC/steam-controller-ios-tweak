@@ -21,8 +21,8 @@ CFLAGS_COMMON := -fobjc-arc -fvisibility=hidden $(WARNINGS) -O2 -g -Isrc
 
 # The editor for the settings is part of the test app and of the tweak (its floating menu).
 # In the tweak its classes have other names: see Editor/SCEditorNames.h.
-EDITOR_SRCS := $(wildcard Editor/*.m)
-CORE_SRCS   := src/SCProtocol.c src/SCMath.c src/SCLayout.c src/SCEngine.c src/SCLog.m src/SCConfig.m src/SCCore.m
+EDITOR_SRCS := $(wildcard Editor/*.m) src/SCSteamLayout.c
+CORE_SRCS   := src/SCProtocol.c src/SCMath.c src/SCLayout.c src/SCProfile.c src/SCEngine.c src/SCLog.m src/SCConfig.m src/SCCore.m
 TWEAK_SRCS  := $(CORE_SRCS) src/SCBLE.m src/SCGameController.m src/SCMotion.m src/SCHaptics.m src/SCSynthetic.m \
                src/SCOverlay.m src/SCTweak.m $(EDITOR_SRCS)
 TWEAK_FLAGS := -DSC_IN_TWEAK -IEditor
@@ -66,7 +66,7 @@ build/sim/SCTweak.dylib: $(TWEAK_SRCS) $(HEADERS)
 
 # The app carries the tweak as built (SCTweak.template), which its settings screen copies
 # with the chosen settings written into it.
-APP_SRCS  := TestApp/main.m TestApp/SCSettingsViewController.m TestApp/SCDylibMaker.m $(EDITOR_SRCS) src/SCLayout.c src/SCEngine.c src/SCMath.c
+APP_SRCS  := TestApp/main.m TestApp/SCSettingsViewController.m TestApp/SCDylibMaker.m $(EDITOR_SRCS) src/SCLayout.c src/SCProfile.c src/SCEngine.c src/SCMath.c
 APP_DEPS  := $(APP_SRCS) $(wildcard TestApp/*.h) $(HEADERS) TestApp/Info.plist TestApp/zh-Hans.lproj/InfoPlist.strings
 APP_FLAGS := -fobjc-arc $(WARNINGS) -O2 -Isrc -IEditor
 
@@ -96,8 +96,8 @@ build/sim/SCTestApp.app/SCTestApp: $(APP_DEPS) build/sim/SCTweak.dylib
 
 # Opens every page of the editor and looks it over, or uses the floating menu; injected by
 # the simulator test.
-WALK_SRCS := tests/editor_walk.m tests/overlay_walk.m Editor/SCLanguage.m src/SCLayout.c
-build/sim/EditorWalk.dylib: $(WALK_SRCS) tests/walk.h $(HEADERS)
+WALK_SRCS := tests/editor_walk.m tests/overlay_walk.m Editor/SCLanguage.m src/SCLayout.c src/SCProfile.c
+build/sim/EditorWalk.dylib: $(WALK_SRCS) tests/walk.h tests/steam_layout.h $(HEADERS)
 	@mkdir -p $(@D)
 	$(SIM_CC) $(CFLAGS_COMMON) -IEditor -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -framework GameController -o $@ $(WALK_SRCS)
 	codesign -f -s - $@
@@ -116,25 +116,32 @@ build/mac/unit_tests: tests/unit_tests.c src/SCProtocol.c src/SCMath.c src/SCPro
 	$(MAC_CC) $(WARNINGS) -Werror -O1 -Isrc -o $@ tests/unit_tests.c src/SCProtocol.c src/SCMath.c
 
 # What a layout says and what the engine makes of it, with the sanitizers watching.
-build/mac/engine_tests: tests/engine_tests.c src/SCEngine.c src/SCLayout.c src/SCMath.c $(HEADERS)
+ENGINE_TEST_SRCS := tests/engine_tests.c src/SCEngine.c src/SCLayout.c src/SCProfile.c src/SCMath.c
+build/mac/engine_tests: $(ENGINE_TEST_SRCS) $(HEADERS)
 	@mkdir -p $(@D)
-	$(MAC_CC) $(WARNINGS) -Werror -O1 -g -fsanitize=address,undefined -Isrc -o $@ tests/engine_tests.c src/SCEngine.c src/SCLayout.c src/SCMath.c
+	$(MAC_CC) $(WARNINGS) -Werror -O1 -g -fsanitize=address,undefined -Isrc -o $@ $(ENGINE_TEST_SRCS)
+
+# What becomes of a layout from Steam, with the sanitizers watching.
+STEAM_TEST_SRCS := tests/steam_tests.c src/SCSteamLayout.c src/SCLayout.c src/SCProfile.c
+build/mac/steam_tests: $(STEAM_TEST_SRCS) $(HEADERS)
+	@mkdir -p $(@D)
+	$(MAC_CC) $(WARNINGS) -Werror -O1 -g -fsanitize=address,undefined -Isrc -o $@ $(STEAM_TEST_SRCS)
 
 # The real SCCore.m with the log, the config and the neighbouring modules stubbed out.
-CORE_TEST_SRCS := tests/core_tests.m src/SCCore.m src/SCProtocol.c src/SCMath.c src/SCLayout.c src/SCEngine.c
+CORE_TEST_SRCS := tests/core_tests.m src/SCCore.m src/SCProtocol.c src/SCMath.c src/SCLayout.c src/SCProfile.c src/SCEngine.c
 build/mac/core_tests: $(CORE_TEST_SRCS) $(HEADERS)
 	@mkdir -p $(@D)
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -o $@ $(CORE_TEST_SRCS)
 
 # The settings as a player edits them, their names on the screen, and the configured copy of
 # the tweak, against the device builds.
-SETTINGS_TEST_SRCS := tests/settings_tests.m Editor/SCTweakSettings.m Editor/SCLayoutTitles.m Editor/SCLanguage.m TestApp/SCDylibMaker.m src/SCLayout.c
-build/mac/settings_tests: $(SETTINGS_TEST_SRCS) TestApp/SCDylibMaker.h $(HEADERS)
+SETTINGS_TEST_SRCS := tests/settings_tests.m Editor/SCTweakSettings.m Editor/SCLayoutTitles.m Editor/SCLanguage.m TestApp/SCDylibMaker.m src/SCLayout.c src/SCProfile.c src/SCSteamLayout.c
+build/mac/settings_tests: $(SETTINGS_TEST_SRCS) tests/steam_layout.h TestApp/SCDylibMaker.h $(HEADERS)
 	@mkdir -p $(@D)
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -IEditor -ITestApp -framework Foundation -o $@ $(SETTINGS_TEST_SRCS)
 
 # The real SCConfig.m with files on the disk, against the editor's settings.
-CONFIG_TEST_SRCS := tests/config_tests.m src/SCConfig.m Editor/SCTweakSettings.m Editor/SCLanguage.m src/SCLayout.c
+CONFIG_TEST_SRCS := tests/config_tests.m src/SCConfig.m Editor/SCTweakSettings.m Editor/SCLanguage.m src/SCLayout.c src/SCProfile.c
 build/mac/config_tests: $(CONFIG_TEST_SRCS) $(HEADERS)
 	@mkdir -p $(@D)
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -IEditor -framework Foundation -o $@ $(CONFIG_TEST_SRCS)
@@ -145,10 +152,11 @@ build/mac/haptics_tests: tests/haptics_tests.m src/SCHaptics.m src/SCMath.c src/
 	$(MAC_CC) -fobjc-arc $(WARNINGS) -Werror -O1 -Isrc -framework Foundation -framework CoreHaptics -framework GameController -o $@ \
 		tests/haptics_tests.m src/SCHaptics.m src/SCMath.c src/SCProtocol.c
 
-test: build/mac/unit_tests build/mac/engine_tests build/mac/core_tests build/mac/haptics_tests build/mac/config_tests \
+test: build/mac/unit_tests build/mac/engine_tests build/mac/steam_tests build/mac/core_tests build/mac/haptics_tests build/mac/config_tests \
       build/mac/settings_tests build/ios/SCTweak.dylib build/ios/SCTestApp.app/SCTestApp
 	./build/mac/unit_tests
 	./build/mac/engine_tests
+	./build/mac/steam_tests
 	./build/mac/core_tests
 	./build/mac/haptics_tests
 	./build/mac/config_tests

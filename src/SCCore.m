@@ -17,29 +17,12 @@
 
 #pragma mark - Settings
 
-typedef NS_ENUM(NSInteger, SCGyroStickMode) {
-    SCGyroStickOff,
-    SCGyroStickAlways,
-    SCGyroStickWhileHeld,       // only while the chosen control is held
-    SCGyroStickUnlessHeld,      // always, except while the chosen control is held
-};
-
-// A control that gates the gyro: either a bit of the button field or a trigger pull.
-typedef struct {
-    uint32_t mask;
-    BOOL leftTrigger, rightTrigger;
-} SCGate;
-
 // Settings that may change while the game runs (SCCoreReloadSettings). Guarded by gLock, as
-// is the layout of the controls, which the engine holds.
+// is what the controls do, which the engine holds.
 typedef struct {
     double stickDeadZone;
     BOOL padHaptics;
     double padHapticStrength, padTickDistance;
-    SCGyroStickMode gyroStickMode;
-    SCGate gyroStickGate;
-    SCGyroStickConfig gyroStick;
-    BOOL gyroStickWorldYaw;     // steer about the vertical instead of the controller's own axis
 } SCLiveSettings;
 
 static SCLiveSettings gLive;
@@ -58,7 +41,6 @@ static struct {
 
 // Rates and thresholds that are not worth exposing.
 static const double kImuDeadAfterSeconds   = 0.5;   // no fresh IMU timestamp for this long = not live
-static const double kTriggerGateThreshold  = 0.3;   // a trigger counts as "held" for gating past this
 static const double kEngineTickAfterSeconds = 0.045; // no report for this long: the engine is told the time instead
 static const double kSilenceAfterSeconds   = 0.5;   // no report at all for this long = stalled
 static const double kMinStepSeconds        = 0.0002; // floor for device-clock steps only
@@ -86,6 +68,7 @@ static BOOL       gHasState;
 static SCRawState gState;
 static SCEngine  *gEngine;              // what the layout makes of the reports
 static SCEngineOutput gOut;             // ... of the latest one: what the game's controller shows
+static SCEngineMotion gHeld;            // how the controller is held and turned, for the engine
 static uint32_t   gOverlayPresses;      // how many of the requests for the floating menu were passed on
 static uint32_t   gLatchedButtons;      // pressed in any report since the last take
 static uint64_t   gReportCount;
@@ -143,8 +126,19 @@ static _Atomic int gLinkEventLines;
 
 static SCGyroBias  gBias;
 static SCFusion    gGCFusion, gCMFusion;
-static SCGyroStick gGyroStick;
 static SCOrientation gFusionOrientation;
+
+// The gyro as the stick that turns the camera, as the layout in effect has it. The engine
+// says when it is on; the stick is worked out here, because that takes every single sample.
+static struct {
+    BOOL used;                  // the gyro turns the camera at all (SCBehaviorGyroCamera)
+    BOOL on;                    // ... and does now
+    SCGyroStickConfig config;
+    BOOL world;                 // steers about the vertical instead of the controller's own axis
+    SCOutputAxis axis;
+    int stick;                  // 0 left, 1 right
+    SCGyroStick turned;
+} gCamera;
 
 static BOOL           gHasMotion;
 static SCMotionSample gMotion;
@@ -223,34 +217,6 @@ static SCAxisMap axisMapSetting(NSString *key, NSString *defaultText) {
     return map;
 }
 
-static SCGate gateSetting(NSString *name) {
-    static NSDictionary<NSString *, NSNumber *> *masks;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        masks = @{
-            @"rpadtouch": @(SC_BTN_RPAD_TOUCH), @"lpadtouch": @(SC_BTN_LPAD_TOUCH),
-            @"rpadclick": @(SC_BTN_RPAD_CLICK), @"lpadclick": @(SC_BTN_LPAD_CLICK),
-            @"rsticktouch": @(SC_BTN_RSTICK_TOUCH), @"lsticktouch": @(SC_BTN_LSTICK_TOUCH),
-            @"rgrip": @(SC_BTN_RGRIP_TOUCH), @"lgrip": @(SC_BTN_LGRIP_TOUCH),
-            @"l4": @(SC_BTN_L4), @"l5": @(SC_BTN_L5), @"r4": @(SC_BTN_R4), @"r5": @(SC_BTN_R5),
-            @"lb": @(SC_BTN_LB), @"rb": @(SC_BTN_RB), @"l3": @(SC_BTN_L3), @"r3": @(SC_BTN_R3),
-            @"a": @(SC_BTN_A), @"b": @(SC_BTN_B), @"x": @(SC_BTN_X), @"y": @(SC_BTN_Y),
-            @"qam": @(SC_BTN_QAM),
-        };
-    });
-    SCGate gate = { 0, NO, NO };
-    NSString *key = name.lowercaseString;
-    if ([key isEqualToString:@"lt"]) gate.leftTrigger = YES;
-    else if ([key isEqualToString:@"rt"]) gate.rightTrigger = YES;
-    else if (masks[key]) gate.mask = masks[key].unsignedIntValue;
-    else {
-        SCLogOnce([@"core.gyroStickButton." stringByAppendingString:key],
-                  @"core: config gyroStickButton = '%@' is not a known control; using rpadTouch", name);
-        gate.mask = SC_BTN_RPAD_TOUCH;
-    }
-    return gate;
-}
-
 #pragma mark - Settings that may change while the game runs
 
 // A number that has to lie within limits, or the default and a line in the log.
@@ -268,35 +234,6 @@ static SCLiveSettings readLiveSettings(void) {
     live.padHaptics = SCConfigBool(@"padHaptics", YES);
     live.padHapticStrength = limitedSetting(@"padHapticStrength", 1.0, SC_PAD_HAPTIC_STRENGTH_LIMITS);
     live.padTickDistance = limitedSetting(@"padTickDistance", 0.1, SC_PAD_TICK_DISTANCE_LIMITS);
-
-    // Off unless asked for. The gyro reaches games as motion of its own (the controller's
-    // motion profile and CMMotionManager), and a game with gyro aiming of its own treats
-    // any right-stick movement as the player taking over: a stick that moves with the gyro
-    // works against it. The mapping is for games that have no gyro support at all.
-    NSString *mode = SCConfigString(@"gyroStick", @"off").lowercaseString;
-    if ([mode isEqualToString:@"always"]) live.gyroStickMode = SCGyroStickAlways;
-    else if ([mode isEqualToString:@"hold"]) live.gyroStickMode = SCGyroStickWhileHeld;
-    else if ([mode isEqualToString:@"release"]) live.gyroStickMode = SCGyroStickUnlessHeld;
-    else {
-        if (![mode isEqualToString:@"off"]) {
-            SCLogOnce([@"core.gyroStick." stringByAppendingString:mode], @"core: config gyroStick = '%@' unknown (off|always|hold|release); using off", mode);
-        }
-        live.gyroStickMode = SCGyroStickOff;
-    }
-    live.gyroStickGate = gateSetting(SCConfigString(@"gyroStickButton", @"rpadTouch"));
-    live.gyroStick.fullScaleDps  = limitedSetting(@"gyroStickFullScale", 200.0, SC_GYRO_FULL_SCALE_LIMITS);
-    live.gyroStick.deadZoneDps   = SCConfigDouble(@"gyroStickDeadZone", 1.5);
-    live.gyroStick.minOutput     = SCConfigDouble(@"gyroStickMinOutput", 0.0);
-    live.gyroStick.curve         = SCConfigDouble(@"gyroStickCurve", 1.0);
-    live.gyroStick.smoothing     = SCConfigDouble(@"gyroStickSmoothing", 0.3);
-    live.gyroStick.invertX       = SCConfigBool(@"gyroStickInvertX", NO);
-    live.gyroStick.invertY       = SCConfigBool(@"gyroStickInvertY", NO);
-    NSString *steer = SCConfigString(@"gyroStickSteer", @"yaw").lowercaseString;
-    live.gyroStick.useRollForYaw = [steer isEqualToString:@"roll"];
-    live.gyroStickWorldYaw = [steer isEqualToString:@"world"];
-    if (![@[@"yaw", @"roll", @"world"] containsObject:steer]) {
-        SCLogOnce([@"core.steer." stringByAppendingString:steer], @"core: config gyroStickSteer = '%@' unknown (yaw|roll|world); using yaw", steer);
-    }
     return live;
 }
 
@@ -315,12 +252,11 @@ static void layoutProblem(void *context, const char *key, const char *value, con
 
 // What every control does, put together from all the places settings come from. The caller
 // frees it.
-static SCLayout *readLayout(void) {
-    SCLayout *layout = malloc(sizeof(SCLayout));
-    if (!layout) return NULL;
-    SCLayoutSetDefaults(layout);
+static SCProfile *readProfile(void) {
+    SCProfile *profile = SCProfileCreate();
+    if (!profile) return NULL;
     SCConfigReadGroup(^BOOL(NSString *key) {
-        return SCLayoutOwnsKey(key.UTF8String);
+        return SCProfileOwnsKey(key.UTF8String);
     }, ^(NSString *place, NSArray<NSString *> *keys, NSArray<NSString *> *values) {
         NSUInteger count = keys.count;
         const char **keyTexts = calloc(count, sizeof(char *)), **valueTexts = calloc(count, sizeof(char *));
@@ -329,62 +265,77 @@ static SCLayout *readLayout(void) {
                 keyTexts[i] = keys[i].UTF8String ?: "";
                 valueTexts[i] = values[i].UTF8String ?: "";
             }
-            SCLayoutApplyAll(layout, keyTexts, valueTexts, (int)count, layoutProblem, (__bridge void *)place);
+            SCProfileApplyAll(profile, keyTexts, valueTexts, (int)count, layoutProblem, (__bridge void *)place);
         }
         free(keyTexts);
         free(valueTexts);
     });
-    return layout;
+    SCProfileCheck(profile, layoutProblem, (__bridge void *)@"all settings together");
+    return profile;
 }
 
 static void addLine(void *context, const char *key, const char *value) {
     [(__bridge NSMutableArray *)context addObject:[NSString stringWithFormat:@"%s = %@", key, fromUTF8(value)]];
 }
 
-static NSString *layoutDescription(const SCLayout *layout) {
+static NSString *profileDescription(const SCProfile *profile) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    SCLayoutWrite(layout, addLine, (__bridge void *)lines);
+    SCProfileWrite(profile, addLine, (__bridge void *)lines);
     return lines.count ? [lines componentsJoinedByString:@"; "] : @"(nothing changed)";
 }
 
-static void logLiveSettings(const SCLiveSettings *live, const SCLayout *layout) {
-    SCLog(@"core: controls, where they differ from the defaults: %@", layoutDescription(layout));
+static void logLiveSettings(const SCLiveSettings *live, const SCProfile *profile) {
+    SCLog(@"core: controls, where they differ from the defaults: %@", profileDescription(profile));
     NSString *haptics = live->padHaptics
         ? [NSString stringWithFormat:@"on (strength %.2f, a tick every %.2f)", live->padHapticStrength, live->padTickDistance] : @"off";
-    SCLog(@"core: stick dead zone %.2f; haptic pulses on the trackpads %@; gyro to right stick %@", live->stickDeadZone, haptics,
-          live->gyroStickMode == SCGyroStickOff ? @"off" : @"on");
+    SCLog(@"core: stick dead zone %.2f; haptic pulses on the trackpads %@", live->stickDeadZone, haptics);
 }
 
-void SCCoreReloadSettings(void) {
+void SCCoreReloadSettings(BOOL startOver) {
     SCLiveSettings live = readLiveSettings();
-    SCLayout *layout = readLayout();
-    if (!layout) return;
+    SCProfile *profile = readProfile();
+    if (!profile) return;
     os_unfair_lock_lock(&gLock);
-    if (live.gyroStickMode != gLive.gyroStickMode) SCGyroStickReset(&gGyroStick);
     gLive = live;
     SCEngineSetOptions(gEngine, engineOptions(&live));
-    SCEngineSetLayout(gEngine, layout);
+    if (startOver) SCEngineStartProfile(gEngine, profile);
+    else SCEngineSetProfile(gEngine, profile);
     os_unfair_lock_unlock(&gLock);
-    free(layout);
+    SCProfileFree(profile);
     // The next report, or the time passing without one, shows the game the difference.
 }
 
 void SCCoreLogSettings(void) {
-    SCLayout *layout = malloc(sizeof(SCLayout));
-    if (!layout) return;
-    SCCoreCopyLayout(layout);
+    SCProfile *profile = SCCoreCopyProfile();
+    if (!profile) return;
     os_unfair_lock_lock(&gLock);
     SCLiveSettings live = gLive;
     os_unfair_lock_unlock(&gLock);
-    logLiveSettings(&live, layout);
-    free(layout);
+    logLiveSettings(&live, profile);
+    SCProfileFree(profile);
 }
 
-void SCCoreCopyLayout(SCLayout *layout) {
+SCProfile *SCCoreCopyProfile(void) {
     os_unfair_lock_lock(&gLock);
-    if (gEngine) *layout = *SCEngineLayout(gEngine);
-    else SCLayoutSetDefaults(layout);
+    SCProfile *profile = gEngine ? SCProfileCopy(SCEngineProfile(gEngine)) : NULL;
     os_unfair_lock_unlock(&gLock);
+    return profile;
+}
+
+BOOL SCCoreTurnCamera(SCSource source, double degrees) {
+    os_unfair_lock_lock(&gLock);
+    // Without a controller nothing moves; the engine would keep it for later.
+    BOOL turns = gHasState && SCEngineTurnCamera(gEngine, source, degrees);
+    os_unfair_lock_unlock(&gLock);
+    return turns;
+}
+
+int SCCoreCurrentSet(uint8_t *layers) {
+    os_unfair_lock_lock(&gLock);
+    int set = gOut.set;
+    if (layers) *layers = gOut.layers;
+    os_unfair_lock_unlock(&gLock);
+    return set;
 }
 
 #pragma mark - What the engine asks for besides buttons and sticks
@@ -392,12 +343,33 @@ void SCCoreCopyLayout(SCLayout *layout) {
 typedef struct {
     double micros[2];       // haptic pulse on the left and the right trackpad; 0 = none
     BOOL   overlay;         // the floating menu was asked for
+    int    set;             // the action set that was changed to, or -1
 } SCEffects;
+
+// What the layout in effect makes of the gyro. Caller holds gLock.
+static void followCameraLocked(BOOL gyroOn) {
+    const SCLayout *layout = SCEngineLayout(gEngine);
+    const int32_t *v = layout->values[SCSourceGyro];
+    BOOL used = layout->behavior[SCSourceGyro] == SCBehaviorGyroCamera;
+    if (used != gCamera.used) SCGyroStickReset(&gCamera.turned);
+    gCamera.used = used;
+    gCamera.on = used && gyroOn;
+    if (!used) return;
+    gCamera.config = (SCGyroStickConfig){
+        .fullScaleDps = v[SCSetGyroFullSpeed], .deadZoneDps = v[SCSetGyroDeadZone] / 10.0, .minOutput = v[SCSetMinOutput] / 32767.0,
+        .curve = SCCurveExponentOf(v), .smoothing = v[SCSetGyroSmoothing] / 100.0,
+        .invertX = v[SCSetInvertX], .invertY = v[SCSetInvertY], .useRollForYaw = v[SCSetGyroSteer] == SCGyroSteerRoll,
+    };
+    gCamera.world = v[SCSetGyroSteer] == SCGyroSteerWorld;
+    gCamera.axis = (SCOutputAxis)v[SCSetOutputAxis];
+    gCamera.stick = v[SCSetCameraStick] != 0;
+}
 
 // Takes over what an update of the engine came up with. Caller holds gLock and passes the
 // result to `performEffects` after letting go of it.
 static SCEffects adoptOutputLocked(const SCEngineOutput *out) {
-    SCEffects effects = {0};
+    SCEffects effects = { .set = out->set != gOut.set ? out->set : -1 };
+    followCameraLocked(out->gyro);
     if (gLive.padHaptics) {
         for (int i = 0; i < 2; i++) {
             if (out->pulse[i]) effects.micros[i] = fmin(fmax(out->pulse[i] * gLive.padHapticStrength, 20), 2000);
@@ -423,6 +395,7 @@ static void performEffects(SCEffects effects) {
         SCBLEPadPulse(i ? SCPadRight : SCPadLeft, (uint16_t)effects.micros[i], 0, 1);
     }
     if (effects.overlay) SCOverlayRequested();
+    if (effects.set >= 0) SCOverlaySetChanged(effects.set);
 }
 
 #pragma mark - Init
@@ -448,16 +421,18 @@ void SCCoreInit(void) {
     gSettings.gyroAutoCalibrate = SCConfigBool(@"gyroAutoCalibrate", YES);
 
     SCLiveSettings live = readLiveSettings();
-    SCLayout *layout = readLayout();
-    if (layout) logLiveSettings(&live, layout);
+    SCProfile *profile = readProfile();
+    if (profile) logLiveSettings(&live, profile);
     os_unfair_lock_lock(&gLock);
     gLive = live;
     SCEngineFree(gEngine);
-    gEngine = layout ? SCEngineCreate(layout, engineOptions(&live)) : NULL;
+    gEngine = profile ? SCEngineCreateWithProfile(profile, engineOptions(&live)) : NULL;
     memset(&gOut, 0, sizeof(gOut));
+    memset(&gCamera, 0, sizeof(gCamera));
+    memset(&gHeld, 0, sizeof(gHeld));
     gOverlayPresses = 0;
     os_unfair_lock_unlock(&gLock);
-    free(layout);
+    SCProfileFree(profile);
 
     gSettings.calibrationLog = SCConfigBool(@"calibrationLog", NO);
     gSettings.rawDump        = SCConfigBool(@"rawDump", NO);
@@ -470,7 +445,6 @@ void SCCoreInit(void) {
     gAccelScaleHintLogged = gAccelZeroLogged = NO;
     SCFusionReset(&gGCFusion);
     SCFusionReset(&gCMFusion);
-    SCGyroStickReset(&gGyroStick);
     gFusionOrientation = SCOrientationPortrait;
 }
 
@@ -478,16 +452,6 @@ void SCCoreInit(void) {
 
 static inline SCVec3 scaled(SCVec3 v, double k) { return SCVec3Make(v.x * k, v.y * k, v.z * k); }
 static inline SCVec3 minus(SCVec3 a, SCVec3 b) { return SCVec3Make(a.x - b.x, a.y - b.y, a.z - b.z); }
-
-static BOOL gyroStickActive(const SCRawState *state) {
-    if (gLive.gyroStickMode == SCGyroStickOff) return NO;
-    if (gLive.gyroStickMode == SCGyroStickAlways) return YES;
-    SCGate gate = gLive.gyroStickGate;
-    BOOL held = (state->buttons & gate.mask) != 0;
-    if (gate.leftTrigger)  held = held || state->trigL / 32767.0 > kTriggerGateThreshold;
-    if (gate.rightTrigger) held = held || state->trigR / 32767.0 > kTriggerGateThreshold;
-    return gLive.gyroStickMode == SCGyroStickWhileHeld ? held : !held;
-}
 
 static void restartUnitWindows(void) {
     gUnitWindowStartHost = 0;
@@ -743,15 +707,24 @@ static void processImu(const SCRawState *state, double hostTime, BOOL wasLive) {
     SCFusionUpdate(&gGCFusion, gcRateInAccelFrame, gcAccel, dt, gSettings.fusionKp);
     SCVec3 gcGravity = SCFusionGravity(&gGCFusion);
 
-    // Gyro to stick. Steering normally follows the controller's own yaw axis; "world"
-    // follows the vertical instead, so that turning left turns left however far the
+    // What the layout may make of it. Turning normally means the controller's own yaw axis;
+    // "world" follows the vertical instead, so that turning left turns left however far the
     // controller is tilted. That needs gravity, hence the order.
+    SCVec3 rateDps = scaled(gcRateInAccelFrame, 180.0 / M_PI);
+    gHeld.live = true;
+    gHeld.lifting = rawGyroDps.x;
+    gHeld.turning[SCGyroSteerYaw] = -rawGyroDps.z;
+    gHeld.turning[SCGyroSteerRoll] = rawGyroDps.y;
+    gHeld.turning[SCGyroSteerWorld] = gGCFusion.initialised ? rateDps.x * gcGravity.x + rateDps.y * gcGravity.y + rateDps.z * gcGravity.z
+                                                            : -rawGyroDps.z;
+    if (gGCFusion.initialised) SCTilt(gcGravity, &gHeld.steer, &gHeld.pitch);
+    SCEngineSetMotion(gEngine, &gHeld);
+
     SCVec3 stickRate = rawGyroDps;
-    if (gLive.gyroStickWorldYaw && gGCFusion.initialised) {
-        SCVec3 rateDps = scaled(gcRateInAccelFrame, 180.0 / M_PI);
-        stickRate.z = -(rateDps.x * gcGravity.x + rateDps.y * gcGravity.y + rateDps.z * gcGravity.z);
-    }
-    SCGyroStickAccumulate(&gGyroStick, &gLive.gyroStick, stickRate, dt, gyroStickActive(state));
+    if (gCamera.world) stickRate.z = -gHeld.turning[SCGyroSteerWorld];
+    if (gCamera.axis == SCAxisHorizontal) stickRate.x = 0;
+    if (gCamera.axis == SCAxisVertical) stickRate.y = stickRate.z = 0;
+    SCGyroStickAccumulate(&gCamera.turned, &gCamera.config, stickRate, dt, gCamera.on);
 
     // CoreMotion: the controller stands in for the tablet, so its vectors are first put in
     // the frame of the screen as the player sees it and then into the device frame, which
@@ -797,6 +770,10 @@ static void publishNoRotation(double hostTime) {
     gMotion.gcUserAcceleration = gMotion.cmUserAcceleration = zero;
     gMotion.gcAcceleration = gMotion.gcGravity;
     gMotion.cmAcceleration = gMotion.cmGravity;
+    gHeld.live = false;
+    gHeld.lifting = 0;
+    memset(gHeld.turning, 0, sizeof(gHeld.turning));
+    SCEngineSetMotion(gEngine, &gHeld);
 }
 
 #pragma mark - In
@@ -924,7 +901,7 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
         if (gHasImuTimestamp && hostTime - gLastFreshImuHostTime > kIdleAfterSeconds) {
             double idle = gLastReportHostTime > 0 ? hostTime - gLastReportHostTime : 0.0;
             if (idle > kMaxStepSeconds) idle = kMaxStepSeconds;
-            SCGyroStickAccumulate(&gGyroStick, &gLive.gyroStick, SCVec3Make(0, 0, 0), idle, NO);
+            SCGyroStickAccumulate(&gCamera.turned, &gCamera.config, SCVec3Make(0, 0, 0), idle, NO);
         }
         if (gHasImuTimestamp && hostTime - gLastFreshImuHostTime > kImuDeadAfterSeconds) {
             askMaintenance = YES;
@@ -993,7 +970,7 @@ void SCCoreHandleNotification(SCReportKind kind, const uint8_t *bytes, size_t le
 void SCCoreNoteSilence(double hostTime) {
     BOOL stalled = NO, wasLive = NO, hadMotion = NO, repeat = NO, changed = NO;
     SCMotionSample sample;
-    SCEffects effects = {0};
+    SCEffects effects = { .set = -1 };
     os_unfair_lock_lock(&gLock);
     if (gSilent && gHasMotion && hostTime - gMotion.hostTime > kNoRotationRepeatSeconds) {
         publishNoRotation(hostTime);
@@ -1013,7 +990,7 @@ void SCCoreNoteSilence(double hostTime) {
         // IMU was streaming: the controller then reports all the time, so this is a gap and
         // not a thumb at rest, and the touch it showed may have ended in it. (Without the
         // IMU a still thumb may simply send nothing, like a still stick.)
-        SCGyroStickReset(&gGyroStick);
+        SCGyroStickReset(&gCamera.turned);
         hadMotion = gHasMotion;
         if (hadMotion) {
             publishNoRotation(hostTime);
@@ -1081,7 +1058,8 @@ void SCCoreSetLinkReady(BOOL ready) {
         atomic_store(&gLinkEventLines, 0);
         SCFusionReset(&gGCFusion);
         SCFusionReset(&gCMFusion);
-        SCGyroStickReset(&gGyroStick);
+        memset(&gCamera, 0, sizeof(gCamera));
+        memset(&gHeld, 0, sizeof(gHeld));
     }
     os_unfair_lock_unlock(&gLock);
 
@@ -1104,15 +1082,15 @@ BOOL SCCoreTakeGamepadFrame(SCGamepadFrame *frame, BOOL *followUp) {
     SCEngineOutput out = gOut;
     uint32_t latched = gLatchedButtons;
     gLatchedButtons = 0;
-    float gyroX = 0, gyroY = 0;
-    if (gLive.gyroStickMode != SCGyroStickOff) SCGyroStickOutput(&gGyroStick, &gLive.gyroStick, &gyroX, &gyroY);
+    float turned[2][2] = {{0}};         // by the gyro: what it adds to each of the sticks
+    if (gCamera.used) SCGyroStickOutput(&gCamera.turned, &gCamera.config, &turned[gCamera.stick][0], &turned[gCamera.stick][1]);
     frame->reportCount = gReportCount;
     os_unfair_lock_unlock(&gLock);
 
-    frame->lx = out.lx;
-    frame->ly = out.ly;
-    frame->rx = fmaxf(-1.0f, fminf(1.0f, out.rx + gyroX));
-    frame->ry = fmaxf(-1.0f, fminf(1.0f, out.ry + gyroY));
+    frame->lx = fmaxf(-1.0f, fminf(1.0f, out.lx + turned[0][0]));
+    frame->ly = fmaxf(-1.0f, fminf(1.0f, out.ly + turned[0][1]));
+    frame->rx = fmaxf(-1.0f, fminf(1.0f, out.rx + turned[1][0]));
+    frame->ry = fmaxf(-1.0f, fminf(1.0f, out.ry + turned[1][1]));
     // Latched bits count for everything derived from buttons, so a d-pad or full-pull tap
     // that began and ended between two takes is shown once like any other button.
     uint32_t shown = out.buttons | latched;

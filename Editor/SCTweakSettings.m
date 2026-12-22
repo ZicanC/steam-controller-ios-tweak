@@ -91,6 +91,8 @@ static NSArray<SCOptionSection *> *makeOptionSections(void) {
             choice(@"overlay", SCText(@"游戏里的悬浮菜单", @"Floating Menu in Games"),
                    SCText(@"在游戏里直接改映射，也能看手柄电量", @"Changes the mapping inside a game, and shows the battery"), @"button",
                    @[@"button", SCText(@"悬浮按钮和“…”键", @"Floating Button and “…”"), @"qam", SCText(@"只用“…”键", @"Only the “…” Button"), @"off", off]),
+            onOff(@"setNotice", SCText(@"切换动作集时提示", @"Announce Action Set Changes"),
+                  SCText(@"在屏幕上方显示换到了哪个动作集", @"Shows at the top of the screen which action set it is now"), YES),
         ]),
         section(SCText(@"震动", @"Rumble and Haptics"),
                 SCText(@"关掉键盘模式后，手柄不再自己给触控板震感，由插件来模拟按下和滑动的手感。",
@@ -103,24 +105,7 @@ static NSArray<SCOptionSection *> *makeOptionSections(void) {
             number(@"padTickDistance", SCText(@"滑动震感的间距", @"Distance Between Slide Ticks"),
                    SCText(@"占触控板半宽的比例，越小越密", @"As a fraction of half the trackpad's width. Smaller is denser"), @"0.1", SC_PAD_TICK_DISTANCE_LIMITS, 0.02, 0.5, 0.01, @""),
         ]),
-        section(SCText(@"陀螺仪", @"Gyro"),
-                SCText(@"陀螺仪总是作为独立的体感交给游戏。“推右摇杆”只给完全不支持陀螺仪的游戏用，自带陀螺仪瞄准的游戏请保持关闭。",
-                       @"Games always get the gyro as motion of its own. Moving the right stick with it is only for games without any gyro support. Leave it off in games that have gyro aiming."), @[
-            choice(@"gyroStick", SCText(@"陀螺仪推右摇杆", @"Gyro Moves the Right Stick"), nil, @"off",
-                   @[@"off", off, @"always", always, @"hold", SCText(@"按住下面的键时", @"While the Gyro Button Is Held"),
-                     @"release", SCText(@"松开下面的键时", @"While It Is Not Held")]),
-            choice(@"gyroStickButton", SCText(@"控制键", @"Gyro Button"), nil, @"rpadTouch",
-                   @[@"rpadTouch", SCText(@"触摸右触控板", @"Right Trackpad Touch"), @"lpadTouch", SCText(@"触摸左触控板", @"Left Trackpad Touch"),
-                     @"rstickTouch", SCText(@"触摸右摇杆", @"Right Stick Touch"), @"lstickTouch", SCText(@"触摸左摇杆", @"Left Stick Touch"),
-                     @"rgrip", SCText(@"握住右握把", @"Right Grip"), @"lgrip", SCText(@"握住左握把", @"Left Grip"),
-                     @"rt", @"RT", @"lt", @"LT", @"rb", @"RB", @"lb", @"LB", @"r4", @"R4", @"r5", @"R5", @"l4", @"L4", @"l5", @"L5",
-                     @"rpadClick", SCText(@"按下右触控板", @"Right Trackpad Click"), @"lpadClick", SCText(@"按下左触控板", @"Left Trackpad Click"),
-                     @"r3", SCText(@"按下右摇杆", @"Right Stick Click"), @"l3", SCText(@"按下左摇杆", @"Left Stick Click"),
-                     @"a", @"A", @"b", @"B", @"x", @"X", @"y", @"Y", @"qam", SCText(@"“…”键", @"“…” Button")]),
-            number(@"gyroStickFullScale", SCText(@"推到底所需的转速", @"Turning Speed for Full Tilt"), SCText(@"越小越灵敏", @"Lower is more sensitive"),
-                   @"200", SC_GYRO_FULL_SCALE_LIMITS, 50, 500, 10, SCText(@"°/秒", @"°/s")),
-            onOff(@"gyroStickInvertX", SCText(@"左右反转", @"Invert Horizontal Axis"), nil, NO),
-            onOff(@"gyroStickInvertY", SCText(@"上下反转", @"Invert Vertical Axis"), nil, NO),
+        section(SCText(@"体感", @"Motion"), nil, @[
             atStart(choice(@"cm", SCText(@"替换 iPad 自身的陀螺仪", @"Replace the iPad's Own Gyro"),
                            SCText(@"给只读取 iPad 陀螺仪的游戏用", @"For games that only read the gyro of the iPad"), @"whenConnected",
                            @[@"whenConnected", SCText(@"手柄陀螺仪工作时", @"While the Controller's Works"), @"always", always, @"off", SCText(@"不替换", @"Never")])),
@@ -170,8 +155,31 @@ static NSArray<SCLayoutTemplate *> *makeTemplates(void) {
 
 #pragma mark - The settings
 
+void SCNameTake(char name[SC_NAME_BYTES], NSString *text) {
+    text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    memset(name, 0, SC_NAME_BYTES);
+    [text getBytes:name maxLength:SC_NAME_BYTES - 1 usedLength:NULL encoding:NSUTF8StringEncoding options:0 range:NSMakeRange(0, text.length) remainingRange:NULL];
+}
+
+// `below` with the behaviors of `layout`, and nothing else of it.
+static void getUsual(const SCLayout *layout, const SCLayout *below, SCLayout *usual) {
+    *usual = *below;
+    for (int source = 0; source < SCSourceCount; source++) {
+        if (layout->behavior[source] != below->behavior[source]) SCLayoutStartBehavior(usual, (SCSource)source, (SCBehavior)layout->behavior[source]);
+    }
+}
+
+static BOOL sameCommands(const SCLayout *a, const SCLayout *b, SCInput input) {
+    SCCommandList ofA, ofB;
+    SCLayoutGetCommands(a, input, &ofA);
+    SCLayoutGetCommands(b, input, &ofB);
+    return SCCommandListEqual(&ofA, &ofB);
+}
+
 @implementation SCTweakSettings {
-    SCLayout _layout;
+    SCProfile *_profile;
+    SCLayout _layout;           // what is being edited; -takeOver puts it where it belongs
+    SCLayout _usual;
     NSMutableDictionary<NSString *, NSString *> *_options;     // those that differ from their default
 }
 
@@ -199,55 +207,317 @@ static NSArray<SCLayoutTemplate *> *makeTemplates(void) {
 
 - (instancetype)init {
     if ((self = [super init])) {
-        SCLayoutSetDefaults(&_layout);
+        if (!(_profile = SCProfileCreate())) return nil;
         _options = [NSMutableDictionary dictionary];
+        _layer = -1;
+        [self lookUp];
     }
     return self;
 }
 
+- (void)dealloc { SCProfileFree(_profile); }
+
 - (id)copyWithZone:(NSZone *)zone {
+    [self takeOver];
     SCTweakSettings *copy = [[SCTweakSettings allocWithZone:zone] init];
-    copy->_layout = _layout;
+    SCProfile *profile = SCProfileCopy(_profile);
+    if (!copy || !profile) return nil;
+    SCProfileFree(copy->_profile);
+    copy->_profile = profile;
+    copy->_set = _set;
+    copy->_layer = _layer;
+    [copy lookUp];
     [copy->_options setDictionary:_options];
     return copy;
 }
 
+- (void)resetToDefaults {
+    SCProfileSetDefaults(_profile);
+    [self lookUp];
+    [_options removeAllObjects];
+    _startsOver = YES;
+}
+
+- (BOOL)useProfile:(const SCProfile *)profile {
+    SCProfile *copy = SCProfileCopy(profile);
+    if (!copy) return NO;
+    SCProfileFree(_profile);
+    _profile = copy;
+    _set = 0;
+    _layer = -1;
+    [self lookUp];
+    _startsOver = YES;
+    return YES;
+}
+
+- (BOOL)isEqualToSettings:(SCTweakSettings *)other { return SCProfileEqual(self.profile, other.profile) && [_options isEqualToDictionary:other->_options]; }
+
+#pragma mark What is being edited
+
+// The layout being edited is a copy. This puts it back; whoever reads the profile does it first.
+- (void)takeOver {
+    SCActionSet *set = _profile->sets[_set];
+    if (_layer < 0) set->layout = _layout;
+    else SCLayerTake(set->layers[_layer], &set->layout, &_layout);
+}
+
+// ... and this takes it out again after the profile was changed.
+- (void)lookUp {
+    if (_set >= _profile->setCount) { _set = 0; _layer = -1; }
+    if (_layer >= _profile->sets[_set]->layerCount) _layer = -1;
+    _layout = _profile->sets[_set]->layout;
+    if (_layer >= 0) SCLayerPutOn(_profile->sets[_set]->layers[_layer], &_layout);
+}
+
+- (const SCProfile *)profile {
+    [self takeOver];
+    return _profile;
+}
+
 - (SCLayout *)layout { return &_layout; }
 
-- (void)resetToDefaults {
-    SCLayoutSetDefaults(&_layout);
-    [_options removeAllObjects];
+- (BOOL)editSet:(int)set layer:(int)layer {
+    if (set < 0 || set >= _profile->setCount || layer < -1 || layer >= _profile->sets[set]->layerCount) return NO;
+    [self takeOver];
+    _set = set;
+    _layer = layer;
+    [self lookUp];
+    return YES;
 }
 
-- (BOOL)isEqualToSettings:(SCTweakSettings *)other {
-    return SCLayoutEqual(&_layout, &other->_layout) && [_options isEqualToDictionary:other->_options];
+- (const SCLayout *)usual {
+    SCLayout below;
+    if (_layer < 0) SCLayoutSetDefaults(&below);
+    else below = _profile->sets[_set]->layout;
+    getUsual(&_layout, &below, &_usual);
+    return &_usual;
 }
 
-- (void)useTemplate:(SCLayoutTemplate *)template {
-    SCLayoutSetDefaults(&_layout);
-    [self applyConfigurationText:template.text problems:nil];
+- (BOOL)hasOwnBehavior:(SCSource)source {
+    return _layout.behavior[source] != (_layer < 0 ? SCSourceDefaultBehavior(source) : (SCBehavior)_profile->sets[_set]->layout.behavior[source]);
 }
 
-- (SCLayoutTemplate *)currentTemplate {
-    SCTweakSettings *other = [SCTweakSettings new];
-    for (SCLayoutTemplate *template in [SCTweakSettings templates]) {
-        [other useTemplate:template];
-        if (SCLayoutEqual(&_layout, &other->_layout)) return template;
+- (BOOL)hasOwnValue:(SCSettingID)setting of:(SCSource)source { return _layout.values[source][setting] != self.usual->values[source][setting]; }
+- (BOOL)hasOwnCommands:(SCInput)input { return !sameCommands(&_layout, self.usual, input); }
+
+- (void)setBehavior:(SCBehavior)behavior of:(SCSource)source {
+    if (behavior == _layout.behavior[source]) return;
+    if (_layer < 0) { SCLayoutSetBehavior(&_layout, source, behavior); return; }
+    SCLayoutStartBehavior(&_layout, source, behavior);
+    const SCLayout *below = &_profile->sets[_set]->layout;
+    if (behavior != below->behavior[source]) return;
+    for (int input = 0; input < SCInputCount; input++) {
+        if (SCInputSource((SCInput)input) != source) continue;
+        SCCommandList list;
+        SCLayoutGetCommands(below, (SCInput)input, &list);
+        SCLayoutSetCommands(&_layout, (SCInput)input, &list);
     }
-    return nil;
+}
+
+- (void)resetBehaviorOf:(SCSource)source {
+    [self setBehavior:_layer < 0 ? SCSourceDefaultBehavior(source) : (SCBehavior)_profile->sets[_set]->layout.behavior[source] of:source];
+}
+
+- (void)resetCommands:(SCInput)input {
+    SCCommandList list;
+    SCLayoutGetCommands(self.usual, input, &list);
+    SCLayoutSetCommands(&_layout, input, &list);
+}
+
+- (void)swapSidesOf:(SCSource)source {
+    if (_layer >= 0) { SCLayoutSwapSides(&_layout, source); return; }
+    [self takeOver];
+    SCProfileSwapSides(_profile, _set, source);
+    [self lookUp];
 }
 
 - (NSInteger)changesOfSource:(SCSource)source {
     SCBehavior behavior = (SCBehavior)_layout.behavior[source];
-    NSInteger changes = behavior != SCSourceDefaultBehavior(source);
+    const SCLayout *usual = self.usual;
+    NSInteger changes = [self hasOwnBehavior:source];
     for (int setting = 0; setting < SCSettingCount; setting++) {
-        changes += SCSettingApplies(&_layout, source, (SCSettingID)setting) &&
-                   _layout.values[source][setting] != SCSettingDefault(source, (SCSettingID)setting);
+        changes += SCSettingApplies(&_layout, source, (SCSettingID)setting) && _layout.values[source][setting] != usual->values[source][setting];
     }
     for (int input = 0; input < SCInputCount; input++) {
-        changes += SCInputSource((SCInput)input) == source && SCInputExists((SCInput)input, behavior) && _layout.custom[input];
+        if (input == SCInputAlways || SCInputSource((SCInput)input) != source || !SCInputExists((SCInput)input, behavior)) continue;
+        changes += !sameCommands(&_layout, usual, (SCInput)input);
     }
     return changes;
+}
+
+#pragma mark Templates
+
+// The gyro of a layout, which no template is about.
+static void copyGyro(const SCLayout *from, SCLayout *to) {
+    to->behavior[SCSourceGyro] = from->behavior[SCSourceGyro];
+    memcpy(to->values[SCSourceGyro], from->values[SCSourceGyro], sizeof(to->values[SCSourceGyro]));
+    for (int input = 0; input < SCInputCount; input++) {
+        if (SCInputSource((SCInput)input) != SCSourceGyro) continue;
+        to->custom[input] = from->custom[input];
+        to->commands[input] = from->commands[input];
+    }
+}
+
+- (void)useTemplate:(SCLayoutTemplate *)template {
+    [self editSet:_set layer:-1];
+    SCTweakSettings *made = [SCTweakSettings new];
+    [made applyConfigurationText:template.text problems:nil];
+    copyGyro(&_layout, &made->_layout);
+    _layout = made->_layout;
+}
+
+- (SCLayoutTemplate *)currentTemplate {
+    if (_layer >= 0) return nil;
+    for (SCLayoutTemplate *template in [SCTweakSettings templates]) {
+        SCTweakSettings *made = [SCTweakSettings new];
+        [made applyConfigurationText:template.text problems:nil];
+        copyGyro(&_layout, &made->_layout);
+        if (SCLayoutEqual(&_layout, &made->_layout)) return template;
+    }
+    return nil;
+}
+
+#pragma mark Action sets and layers
+
+- (BOOL)hasSets { return _profile->setCount > 1; }
+
+- (int)addSetLike:(int)like name:(NSString *)name {
+    [self takeOver];
+    int set = SCProfileAddSet(_profile, like);
+    if (set >= 0) SCNameTake(_profile->sets[set]->name, name);
+    return set;
+}
+
+- (int)addLayerTo:(int)set like:(int)like name:(NSString *)name {
+    if (set < 0 || set >= _profile->setCount) return -1;
+    [self takeOver];
+    int layer = SCProfileAddLayer(_profile, set, like);
+    if (layer >= 0) SCNameTake(_profile->sets[set]->layers[layer]->name, name);
+    return layer;
+}
+
+- (void)removeSet:(int)set {
+    if (_profile->setCount < 2 || set < 0 || set >= _profile->setCount) return;
+    [self takeOver];
+    SCProfileRemoveSet(_profile, set);
+    if (_set == set) _layer = -1;
+    if (_set > set || _set == _profile->setCount) _set--;
+    [self lookUp];
+}
+
+- (void)removeLayer:(int)layer ofSet:(int)set {
+    if (set < 0 || set >= _profile->setCount || layer < 0 || layer >= _profile->sets[set]->layerCount) return;
+    [self takeOver];
+    SCProfileRemoveLayer(_profile, set, layer);
+    if (_set == set && _layer == layer) _layer = -1;
+    else if (_set == set && _layer > layer) _layer--;
+    [self lookUp];
+}
+
+- (void)setName:(NSString *)name ofSet:(int)set layer:(int)layer {
+    if (set < 0 || set >= _profile->setCount || layer < -1 || layer >= _profile->sets[set]->layerCount) return;
+    SCNameTake(layer < 0 ? _profile->sets[set]->name : _profile->sets[set]->layers[layer]->name, name);
+}
+
+- (NSInteger)changesOfLayer:(int)layer inSet:(int)set {
+    const SCLayer *l = self.profile->sets[set]->layers[layer];
+    NSInteger changes = 0;
+    for (int source = 0; source < SCSourceCount; source++) {
+        changes += l->ownBehavior[source];
+        for (int setting = 0; setting < SCSettingCount; setting++) changes += l->ownValue[source][setting];
+    }
+    for (int input = 0; input < SCInputCount; input++) changes += l->ownCommands[input];
+    return changes;
+}
+
+- (SCSource)onlySourceOfLayer:(int)layer inSet:(int)set {
+    const SCLayer *l = self.profile->sets[set]->layers[layer];
+    SCSource only = SCSourceCount;
+    for (int source = 0; source < SCSourceCount; source++) {
+        BOOL changes = l->ownBehavior[source];
+        for (int setting = 0; setting < SCSettingCount; setting++) changes = changes || l->ownValue[source][setting];
+        for (int input = 0; input < SCInputCount; input++) changes = changes || (l->ownCommands[input] && SCInputSource((SCInput)input) == (SCSource)source);
+        if (!changes) continue;
+        if (only != SCSourceCount || source == SCSourceButtons) return SCSourceCount;
+        only = (SCSource)source;
+    }
+    return only;
+}
+
+static BOOL exists(const SCLayout *layout, SCInput input) { return SCInputExists(input, (SCBehavior)layout->behavior[SCInputSource(input)]); }
+
+static BOOL presses(const SCCommand *command, SCTarget target) {
+    for (int i = 0; i < command->targetCount; i++) if (command->targets[i] == target) return YES;
+    return NO;
+}
+
+- (void)eachCommandInSet:(int)set pressing:(SCTarget)target do:(void (NS_NOESCAPE ^)(SCInput, int, const SCCommand *))visit {
+    const SCLayout *layout = &self.profile->sets[set]->layout;
+    for (int input = 0; input < SCInputCount; input++) {
+        if (!exists(layout, (SCInput)input)) continue;
+        SCCommandList list;
+        SCLayoutGetCommands(layout, (SCInput)input, &list);
+        for (int i = 0; i < list.count; i++) if (presses(&list.commands[i], target)) visit((SCInput)input, i, &list.commands[i]);
+    }
+}
+
+// What the input does already when a command is added.
+static void getOccupied(const SCLayout *layout, SCInput input, SCCommandList *list) {
+    SCLayoutGetCommands(layout, input, list);
+    if (layout->custom[input] || list->count != 1 || list->commands[0].targetCount != 1) return;
+    SCTarget target = (SCTarget)list->commands[0].targets[0];
+    if (target >= SCTargetPaddleL4 && target <= SCTargetPaddleR5) list->count = 0;
+}
+
+- (BOOL)addTarget:(SCTarget)target to:(SCInput)input type:(SCPressType)type inSet:(int)set {
+    if (set < 0 || set >= _profile->setCount) return NO;
+    [self takeOver];
+    SCLayout *layout = &_profile->sets[set]->layout;
+    SCCommandList list;
+    getOccupied(layout, input, &list);
+    if (list.count == SC_MAX_COMMANDS) return NO;
+    SCCommand command = SCCommandMake(input, type);
+    command.targets[command.targetCount++] = (uint8_t)target;
+    list.commands[list.count++] = command;
+    SCLayoutSetCommands(layout, input, &list);
+    [self lookUp];
+    return YES;
+}
+
+- (BOOL)addSwitchToSet:(int)set with:(SCInput)input {
+    if (set < 0 || set >= _profile->setCount) return NO;
+    [self takeOver];
+    // Where it is missing, and how it has to be pressed there; first only looked at.
+    SCPressType types[SC_MAX_SETS];
+    BOOL missing[SC_MAX_SETS] = { NO };
+    for (int from = 0; from < _profile->setCount; from++) {
+        const SCLayout *layout = &_profile->sets[from]->layout;
+        if ((from == set && set == 0) || !exists(layout, input)) continue;
+        SCCommandList list;
+        getOccupied(layout, input, &list);
+        missing[from] = YES;
+        for (int i = 0; i < list.count; i++) if (presses(&list.commands[i], (SCTarget)(SCTargetSet + (from == set ? 0 : set)))) missing[from] = NO;
+        if (missing[from] && list.count == SC_MAX_COMMANDS) return NO;
+        types[from] = list.count ? SCPressLong : SCPressRegular;
+    }
+    for (int from = 0; from < _profile->setCount; from++) {
+        if (missing[from]) [self addTarget:(SCTarget)(SCTargetSet + (from == set ? 0 : set)) to:input type:types[from] inSet:from];
+    }
+    return YES;
+}
+
+- (int)addModeShiftOf:(SCSource)source to:(SCBehavior)behavior heldBy:(SCInput)input {
+    int layer = [self addLayerTo:_set like:-1 name:nil];
+    if (layer < 0) return -1;
+    if (![self addTarget:(SCTarget)(SCTargetHoldLayer + layer) to:input type:SCPressRegular inSet:_set]) {
+        [self removeLayer:layer ofSet:_set];
+        return -1;
+    }
+    int before = _layer;
+    [self editSet:_set layer:layer];
+    [self setBehavior:behavior of:source];
+    [self editSet:_set layer:before];
+    return layer;
 }
 
 #pragma mark Options
@@ -302,7 +572,7 @@ static void addLine(void *context, const char *key, const char *value) {
 
 - (NSString *)configurationText {
     NSMutableString *text = [NSMutableString stringWithString:@"# Made with the SCTweak editor. Only settings that differ from the defaults are listed.\n"];
-    SCLayoutWrite(&_layout, addLine, (__bridge void *)text);
+    SCProfileWrite(self.profile, addLine, (__bridge void *)text);
     for (SCOptionSection *s in [SCTweakSettings optionSections]) {
         for (SCOption *o in s.options) if (_options[o.key]) [text appendFormat:@"%@ = %@\n", o.key, _options[o.key]];
     }
@@ -311,9 +581,9 @@ static void addLine(void *context, const char *key, const char *value) {
 
 - (NSString *)textOverBase:(SCTweakSettings *)base {
     NSMutableString *text = [NSMutableString string];
-    if (!SCLayoutEqual(&_layout, &base->_layout)) {
-        [text appendString:@"layout = full\n"];
-        SCLayoutWrite(&_layout, addLine, (__bridge void *)text);
+    if (!SCProfileEqual(self.profile, base.profile)) {
+        [text appendString:@"layout = new\n"];
+        SCProfileWrite(_profile, addLine, (__bridge void *)text);
     }
     for (SCOptionSection *s in [SCTweakSettings optionSections]) {
         for (SCOption *o in s.options) {
@@ -337,7 +607,7 @@ static void addProblem(void *context, const char *key, const char *value, const 
             NSString *target = mapped[value.lowercaseString];
             if (!target) [problems addObject:[NSString stringWithFormat:@"%@ = %@", key, value]];
             if (target.length) { [layoutKeys addObject:@"mapQAM"]; [layoutValues addObject:target]; }
-        } else if (SCLayoutOwnsKey(key.UTF8String)) {
+        } else if (SCProfileOwnsKey(key.UTF8String)) {
             [layoutKeys addObject:key];
             [layoutValues addObject:value];
         } else if (![self setOption:key value:value.length ? value : nil]) {
@@ -350,7 +620,9 @@ static void addProblem(void *context, const char *key, const char *value, const 
     const char **k = calloc(layoutKeys.count, sizeof(*k)), **v = calloc(layoutKeys.count, sizeof(*v));
     if (k && v) {
         for (NSUInteger i = 0; i < layoutKeys.count; i++) { k[i] = layoutKeys[i].UTF8String; v[i] = layoutValues[i].UTF8String; }
-        SCLayoutApplyAll(&_layout, k, v, (int)layoutKeys.count, problems ? addProblem : NULL, (__bridge void *)problems);
+        [self takeOver];
+        SCProfileApplyAll(_profile, k, v, (int)layoutKeys.count, problems ? addProblem : NULL, (__bridge void *)problems);
+        [self lookUp];
     }
     free(k);
     free(v);
@@ -386,7 +658,7 @@ static void eachLine(NSString *text, void (^take)(NSString *line, NSString *key,
 + (NSArray<NSString *> *)foreignLinesOf:(NSString *)text {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     eachLine(text, ^(NSString *line, NSString *key, NSString *value) {
-        if (!key || [self optionForKey:key] || SCLayoutOwnsKey(key.UTF8String) || [key caseInsensitiveCompare:kOldQAMKey] == NSOrderedSame) return;
+        if (!key || [self optionForKey:key] || SCProfileOwnsKey(key.UTF8String) || [key caseInsensitiveCompare:kOldQAMKey] == NSOrderedSame) return;
         [lines addObject:line];
     });
     return lines;

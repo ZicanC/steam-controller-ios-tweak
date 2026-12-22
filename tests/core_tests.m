@@ -73,6 +73,8 @@ void SCConfigReadGroup(BOOL (^NS_NOESCAPE owns)(NSString *), void (^NS_NOESCAPE 
 }
 
 void SCOverlayRequested(void) { gOverlayRequests++; }
+static NSMutableArray<NSNumber *> *gSets;           // what the floating menu was told to say
+void SCOverlaySetChanged(int set) { [gSets addObject:@(set)]; }
 void SCBLERequestMaintenance(void) { gMaintenanceRequests++; }
 void SCHapticsStopAll(void) {}
 static NSMutableArray<NSString *> *gPulses;
@@ -199,6 +201,7 @@ static void begin(const char *name, NSDictionary<NSString *, NSString *> *config
     gLog = [NSMutableArray array];
     gEvents = [NSMutableArray array];
     gPulses = [NSMutableArray array];
+    gSets = [NSMutableArray array];
     gLogEveryLast = [NSMutableDictionary dictionary];
     gConfig = [config mutableCopy] ?: [NSMutableDictionary dictionary];
     gPushedSamples = gMaintenanceRequests = gFramesAvailable = gOverlayRequests = 0;
@@ -666,37 +669,40 @@ static void testGyroStickOffByDefault(void) {
     check(SCVec3Length(m.cmRotationRate) > 2.0, @"and so does CoreMotion (|rate| %.3f rad/s)", SCVec3Length(m.cmRotationRate));
 
     begin("gyro-stick-unknown", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"banana" });
-    check(logHas(@"using off"), @"an unknown gyroStick value means off, and says so");
+    check(logHas(@"gyroStick = 'banana' (the test) is not understood"), @"an unknown gyroStick value is complained about");
+    SCProfile *profile = SCCoreCopyProfile();
+    check(profile->sets[0]->layout.behavior[SCSourceGyro] == SCBehaviorNone, @"and leaves the gyro alone");
+    SCProfileFree(profile);
 
-    // Every control the example names for gyroStickButton, and only while it is held.
-    NSString *example = [NSString stringWithContentsOfFile:@"SCTweak.conf.example" encoding:NSUTF8StringEncoding error:nil];
-    NSRange from = [example rangeOfString:@"# gyroStickButton = rpadTouch\n"], to = [example rangeOfString:@"# (an unknown name is reported in the log)"];
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    if (from.location != NSNotFound && to.location > NSMaxRange(from)) {
-        NSCharacterSet *between = [NSCharacterSet characterSetWithCharactersInString:@"# \n"];
-        for (NSString *name in [[example substringWithRange:NSMakeRange(NSMaxRange(from), to.location - NSMaxRange(from))] componentsSeparatedByCharactersInSet:between]) {
-            if (name.length) [names addObject:name];
+    // Every control that can switch it on, by the names of today and of version 0.2.0, and
+    // only while it is held.
+    NSDictionary<NSString *, NSNumber *> *bits = @{ @"RPadTouch": @(SC_BTN_RPAD_TOUCH), @"LPadTouch": @(SC_BTN_LPAD_TOUCH), @"RPadClick": @(SC_BTN_RPAD_CLICK), @"LPadClick": @(SC_BTN_LPAD_CLICK),
+        @"RStickTouch": @(SC_BTN_RSTICK_TOUCH), @"LStickTouch": @(SC_BTN_LSTICK_TOUCH), @"RGrip": @(SC_BTN_RGRIP_TOUCH), @"LGrip": @(SC_BTN_LGRIP_TOUCH), @"LB": @(SC_BTN_LB), @"RB": @(SC_BTN_RB),
+        @"L4": @(SC_BTN_L4), @"L5": @(SC_BTN_L5), @"R4": @(SC_BTN_R4), @"R5": @(SC_BTN_R5), @"LStickClick": @(SC_BTN_L3), @"RStickClick": @(SC_BTN_R3), @"A": @(SC_BTN_A), @"B": @(SC_BTN_B), @"X": @(SC_BTN_X),
+        @"Y": @(SC_BTN_Y), @"QAM": @(SC_BTN_QAM), @"View": @(SC_BTN_VIEW), @"Menu": @(SC_BTN_MENU), @"Steam": @(SC_BTN_STEAM),
+        @"LTSoft": @0, @"RTSoft": @0, @"LTFull": @(SC_BTN_LT_FULL), @"RTFull": @(SC_BTN_RT_FULL),
+        // 0.2.0
+        @"rpadTouch": @(SC_BTN_RPAD_TOUCH), @"lgrip": @(SC_BTN_LGRIP_TOUCH), @"l3": @(SC_BTN_L3), @"r3": @(SC_BTN_R3), @"qam": @(SC_BTN_QAM), @"lt": @0, @"rt": @0 };
+    for (int bit = 0; bit < SC_HOLD_INPUTS; bit++) check(bits[@(SCInputName(SCHoldInput(bit)))] != nil, @"%s is tried", SCInputName(SCHoldInput(bit)));
+    for (NSString *name in bits) {
+        for (int pass = 0; pass < 2; pass++) {
+            NSDictionary *config = pass ? @{ @"gyroStick": @"hold", @"gyroStickButton": name } : @{ @"gyro": @"camera", @"gyroButtons": name };
+            NSMutableDictionary *all = [@{ @"gyroAutoCalibrate": @"0", @"rightPad": @"singleButton" } mutableCopy];
+            [all addEntriesFromDictionary:config];
+            begin("gyro-buttons", all);
+            check(!logHas(@"is not understood"), @"%@ is known (%@)", name, gLog);
+            Sim held = simMake(SCReportStateA);
+            held.rateDps = SCVec3Make(0, 0, 100);
+            simRun(&held, 0.3, 250);
+            SCCoreTakeGamepadFrame(&frame, &followUp);
+            check(frame.rx == 0, @"without %@ the gyro moves nothing (%.3f)", name, frame.rx);
+            held.buttons = bits[name].unsignedIntValue;
+            if ([name.lowercaseString hasPrefix:@"lt"]) held.lt = 1;
+            if ([name.lowercaseString hasPrefix:@"rt"]) held.rt = 1;
+            simRun(&held, 0.3, 250);
+            SCCoreTakeGamepadFrame(&frame, &followUp);
+            check(frame.rx < -0.3, @"with %@ it moves the stick (%.3f)", name, frame.rx);
         }
-    }
-    check(names.count == 23, @"the example names 23 controls (%lu)", (unsigned long)names.count);
-    NSDictionary<NSString *, NSNumber *> *bits = @{ @"rpadTouch": @(SC_BTN_RPAD_TOUCH), @"lpadTouch": @(SC_BTN_LPAD_TOUCH), @"rpadClick": @(SC_BTN_RPAD_CLICK), @"lpadClick": @(SC_BTN_LPAD_CLICK),
-        @"rstickTouch": @(SC_BTN_RSTICK_TOUCH), @"lstickTouch": @(SC_BTN_LSTICK_TOUCH), @"rgrip": @(SC_BTN_RGRIP_TOUCH), @"lgrip": @(SC_BTN_LGRIP_TOUCH), @"lb": @(SC_BTN_LB), @"rb": @(SC_BTN_RB),
-        @"l4": @(SC_BTN_L4), @"l5": @(SC_BTN_L5), @"r4": @(SC_BTN_R4), @"r5": @(SC_BTN_R5), @"l3": @(SC_BTN_L3), @"r3": @(SC_BTN_R3), @"a": @(SC_BTN_A), @"b": @(SC_BTN_B), @"x": @(SC_BTN_X),
-        @"y": @(SC_BTN_Y), @"qam": @(SC_BTN_QAM), @"lt": @0, @"rt": @0 };
-    for (NSString *name in names) {
-        begin("gyro-stick-button", @{ @"gyroAutoCalibrate": @"0", @"gyroStick": @"hold", @"gyroStickButton": name, @"rightPad": @"singleButton" });
-        check(!logHas(@"is not a known control"), @"%@ is known", name);
-        Sim held = simMake(SCReportStateA);
-        held.rateDps = SCVec3Make(0, 0, 100);
-        simRun(&held, 0.3, 250);
-        SCCoreTakeGamepadFrame(&frame, &followUp);
-        check(frame.rx == 0, @"without %@ the gyro moves nothing (%.3f)", name, frame.rx);
-        held.buttons = bits[name].unsignedIntValue;
-        if ([name isEqualToString:@"lt"]) held.lt = 1;
-        if ([name isEqualToString:@"rt"]) held.rt = 1;
-        simRun(&held, 0.3, 250);
-        SCCoreTakeGamepadFrame(&frame, &followUp);
-        check(frame.rx < -0.3, @"with %@ it moves the stick (%.3f)", name, frame.rx);
     }
 }
 
@@ -704,6 +710,210 @@ static SCGamepadFrame take(void) {
     SCGamepadFrame frame = { 0 }; BOOL followUp;
     SCCoreTakeGamepadFrame(&frame, &followUp);
     return frame;
+}
+
+// The gyro turning the camera by what the layout says about it.
+static void testGyroCamera(void) {
+    NSDictionary *always = @{ @"gyroAutoCalibrate": @"0", @"gyro": @"camera", @"gyroEnable": @"always", @"gyroSmoothing": @"0", @"gyroSpeedDeadZone": @"0" };
+    SCGamepadFrame (^turned)(NSDictionary *, SCVec3) = ^(NSDictionary *more, SCVec3 rate) {
+        NSMutableDictionary *config = [always mutableCopy];
+        [config addEntriesFromDictionary:more];
+        begin("gyro camera", config);
+        Sim s = simMake(SCReportStateA);
+        simRun(&s, 0.5, 250);
+        take();
+        s.rateDps = rate;
+        simRun(&s, 0.1, 250);
+        return take();
+    };
+    SCVec3 left = SCVec3Make(0, 0, 100), leftAndUp = SCVec3Make(60, 0, 80);
+    SCGamepadFrame f = turned(@{}, left);
+    check(near(f.rx, -0.5, 0.01) && f.ry == 0 && f.lx == 0 && f.ly == 0, @"half of the full speed to the left is half a deflection (%.3f %.3f)", f.rx, f.ry);
+    f = turned(@{ @"gyroFullSpeed": @"100" }, left);
+    check(near(f.rx, -1, 0.01), @"with another full speed all of it (%.3f)", f.rx);
+    f = turned(@{ @"gyroCameraOutput": @"left" }, left);
+    check(near(f.lx, -0.5, 0.01) && f.rx == 0, @"it can be the left stick (%.3f %.3f)", f.lx, f.rx);
+    f = turned(@{ @"gyroInvertX": @"1" }, left);
+    check(near(f.rx, 0.5, 0.01), @"and turn the other way (%.3f)", f.rx);
+    f = turned(@{}, leftAndUp);
+    check(near(f.rx, -0.4, 0.01) && near(f.ry, 0.3, 0.01), @"both ways at once (%.3f %.3f)", f.rx, f.ry);
+    f = turned(@{ @"gyroAxis": @"horizontal" }, leftAndUp);
+    check(near(f.rx, -0.4, 0.01) && f.ry == 0, @"left and right only (%.3f %.3f)", f.rx, f.ry);
+    f = turned(@{ @"gyroAxis": @"vertical" }, leftAndUp);
+    check(f.rx == 0 && near(f.ry, 0.3, 0.01), @"up and down only (%.3f %.3f)", f.rx, f.ry);
+    f = turned(@{ @"gyroAxis": @"vertical", @"gyroSteer": @"roll" }, SCVec3Make(60, 80, 0));
+    check(f.rx == 0 && near(f.ry, 0.3, 0.01), @"also when it is rolling that steers (%.3f %.3f)", f.rx, f.ry);
+    f = turned(@{ @"gyroSteer": @"roll" }, SCVec3Make(0, 100, 0));
+    check(near(f.rx, 0.5, 0.01), @"rolled to the right (%.3f)", f.rx);
+    f = turned(@{ @"gyroCurve": @"custom", @"gyroCurveExponent": @"200" }, left);
+    check(near(f.rx, -0.25, 0.01), @"with a curve (%.3f)", f.rx);
+    f = turned(@{ @"gyroSpeedDeadZone": @"50" }, left);
+    check(logHas(@"gyroSpeedDeadZone = '50' (the test) is not understood"), @"a dead zone of 50 degrees/second is too much");
+    f = turned(@{ @"gyroSpeedDeadZone": @"20" }, SCVec3Make(0, 0, 19));
+    check(f.rx == 0, @"slower than the dead zone is rest (%.3f)", f.rx);
+    f = turned(@{ @"gyroMinOutput": @"16384" }, SCVec3Make(0, 0, 40));
+    check(near(f.rx, -(0.5 + 0.5 * 0.2), 0.01), @"the least deflection is under the rest (%.3f)", f.rx);
+}
+
+// The gyro in its other uses, from the motion sensors' bytes to the game's controller.
+static void testGyroTilt(void) {
+    begin("tilt", @{ @"gyroAutoCalibrate": @"0", @"gyro": @"tilt", @"gyroEnable": @"always", @"gyroTiltDeadZone": @"0", @"gyroTiltAxis": @"both" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 250);
+    check(near(take().lx, 0, 0.001) && near(take().ly, 0, 0.001), @"held level it does nothing (%.3f %.3f)", take().lx, take().ly);
+    // Turned like a steering wheel, the right side 20 degrees lower: the acceleration that
+    // holds it up points up, which is to its left.
+    double angle = 20 * M_PI / 180;
+    s.accelG = SCVec3Make(-sin(angle), 0, cos(angle));
+    simRun(&s, 4.0, 250);
+    SCGamepadFrame f = take();
+    check(near(f.lx, 0.5, 0.03) && near(f.ly, 0, 0.03) && f.rx == 0, @"20 of 40 degrees to the right are half a deflection of the left stick (%.3f %.3f)", f.lx, f.ly);
+    // The far edge 20 degrees lower: pushed away.
+    s.accelG = SCVec3Make(0, -sin(angle), cos(angle));
+    simRun(&s, 4.0, 250);
+    f = take();
+    check(near(f.lx, 0, 0.03) && near(f.ly, 0.5, 0.03), @"tilted away it goes up (%.3f %.3f)", f.lx, f.ly);
+    // By turning it, which is what the gyro sees at once.
+    s.accelG = SCVec3Make(0, 0, 1);
+    simRun(&s, 4.0, 250);
+    s.rateDps = SCVec3Make(0, 100, 0);
+    for (int i = 0; i < 50; i++) {
+        double now = (i + 1) * 0.4 * M_PI / 180;
+        s.accelG = SCVec3Make(-sin(now), 0, cos(now));
+        simStep(&s, 0.004);
+    }
+    f = take();
+    check(near(f.lx, 0.5, 0.03), @"rolled by 20 degrees in 0.2 s it is there right away (%.3f)", f.lx);
+
+    // The sensors stop: nobody knows how it is held.
+    s.rateDps = SCVec3Make(0, 0, 0);
+    s.imuOn = NO;
+    s.frozenTimestamp = (uint32_t)s.clockMicros;
+    simRun(&s, 1.0, 250);
+    check(take().lx == 0, @"without the motion sensors the stick is in the middle (%.3f)", take().lx);
+    s.imuOn = YES;
+    simRun(&s, 0.5, 250);
+    check(near(take().lx, 0.5, 0.05), @"and back once they are (%.3f)", take().lx);
+    SCCoreNoteSilence(gNow + 0.6);
+    check(take().lx == 0, @"the same when reports stop altogether (%.3f)", take().lx);
+
+    begin("gyro swipes", @{ @"gyroAutoCalibrate": @"0", @"gyro": @"swipe", @"gyroEnable": @"always", @"mapGyroLeft": @"x", @"mapGyroUp": @"y" });
+    s = simMake(SCReportStateA);
+    simRun(&s, 0.5, 250);
+    s.rateDps = SCVec3Make(0, 0, 400);
+    simRun(&s, 0.08, 250);
+    s.rateDps = SCVec3Make(0, 0, 0);
+    uint32_t seen = 0;
+    for (int i = 0; i < 10; i++) { simRun(&s, 0.02, 250); seen |= take().buttons; }
+    check(seen == SC_BTN_X, @"a jerk to the left taps X (0x%x)", seen);
+    simRun(&s, 0.3, 250);
+    s.rateDps = SCVec3Make(400, 0, 0);
+    simRun(&s, 0.08, 250);
+    s.rateDps = SCVec3Make(0, 0, 0);
+    seen = 0;
+    for (int i = 0; i < 10; i++) { simRun(&s, 0.02, 250); seen |= take().buttons; }
+    check(seen == SC_BTN_Y, @"and one upwards Y (0x%x)", seen);
+}
+
+// Action sets and layers, from the settings to the game's controller.
+static void testSets(void) {
+    begin("sets", @{ @"gyroAutoCalibrate": @"0", @"set2": @"Driving", @"mapView": @"set2", @"set2.mapView": @"set1", @"set2.mapA": @"rt", @"set2.gyro": @"camera",
+                     @"set2.gyroEnable": @"always", @"set2_layer1_mapA": @"b", @"set2.mapL4": @"holdLayer1", @"set2.layer1.gyroCameraOutput": @"left" });
+    check(!logHas(@"WARNING"), @"all of it is understood (%@)", gLog);
+    check(logHas(@"set2 = Driving; ") && logHas(@"set2.layer1.mapA = b"), @"and in the log");
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 0.5, 250);
+    uint8_t layers = 9;
+    check(SCCoreCurrentSet(&layers) == 0 && layers == 0 && gSets.count == 0, @"it begins with the first set, and nobody makes a fuss about it");
+    s.buttons = SC_BTN_A;
+    s.rateDps = SCVec3Make(0, 0, 100);
+    simRun(&s, 0.2, 250);
+    SCGamepadFrame f = take();
+    check(f.buttons == SC_BTN_A && f.rt == 0 && f.rx == 0, @"where A is A and the gyro moves nothing (0x%x %.3f)", f.buttons, f.rx);
+    s.buttons = SC_BTN_VIEW;
+    simRun(&s, 0.1, 250);
+    check([gSets isEqualToArray:@[@1]] && SCCoreCurrentSet(NULL) == 1, @"View changes to the second set, which is said once (%@)", gSets);
+    s.buttons = SC_BTN_A;
+    simRun(&s, 0.4, 250);
+    f = take();
+    check((f.buttons & SC_BTN_A) == 0 && f.rt == 1, @"in which A is RT (0x%x %.1f)", f.buttons, f.rt);
+    check(f.rx < -0.3 && f.lx == 0, @"and the gyro turns the camera (%.3f)", f.rx);
+    s.buttons = 0;
+    simRun(&s, 0.1, 250);
+    s.buttons = SC_BTN_L4;
+    simRun(&s, 0.4, 250);
+    s.buttons = SC_BTN_L4 | SC_BTN_A;
+    simRun(&s, 0.1, 250);
+    f = take();
+    check(f.buttons == SC_BTN_B && f.rt == 0 && f.lx < -0.3 && f.rx == 0, @"with L4 held the layer is on: A is B, the gyro is on the left stick (0x%x %.3f %.3f)", f.buttons, f.lx, f.rx);
+    check(SCCoreCurrentSet(&layers) == 1 && layers == 1 && gSets.count == 1, @"and layers are not announced");
+    s.buttons = 0;
+    simRun(&s, 0.1, 250);
+    check(SCCoreCurrentSet(&layers) == 1 && layers == 0, @"until L4 is let go");
+    s.buttons = SC_BTN_VIEW;
+    simRun(&s, 0.1, 250);
+    check([gSets isEqualToArray:(@[@1, @0])], @"and back to the first (%@)", gSets);
+    simRun(&s, 0.4, 250);
+    take();
+    check(take().rx == 0, @"which leaves nothing of the gyro on the stick (%.3f)", take().rx);
+
+    // A set that goes away while it is in use.
+    s.buttons = 0;
+    simRun(&s, 0.1, 250);
+    s.buttons = SC_BTN_VIEW;
+    simRun(&s, 0.1, 250);
+    [gConfig removeAllObjects];
+    gConfig[@"mapView"] = @"set2";
+    [gLog removeAllObjects];
+    SCCoreReloadSettings(NO);
+    check(logHas(@"mapView = 'set2' (all settings together) is not understood"), @"a command that leads nowhere is mentioned (%@)", gLog);
+    simRun(&s, 0.1, 250);
+    check(SCCoreCurrentSet(NULL) == 0 && [gSets.lastObject isEqual:@0], @"with its set gone it is the first one again (%@)", gSets);
+    SCCoreSetLinkReady(NO);
+    SCCoreSetLinkReady(YES);
+    NSUInteger said = gSets.count;
+    simRun(&s, 0.1, 250);
+    check(gSets.count == said, @"a new link says nothing about sets");
+
+    // The same sets with something changed go on where they are; others begin with the first.
+    for (int others = 0; others < 2; others++) {
+        begin("other sets", @{ @"mapView": @"set2", @"set2.mapA": @"b", @"set2.layer1.mapA": @"x", @"set2.mapB": @"addLayer1" });
+        s = simMake(SCReportStateA);
+        for (NSNumber *button in @[@(SC_BTN_VIEW), @(SC_BTN_B)]) {
+            s.buttons = button.unsignedIntValue;
+            simRun(&s, 0.1, 250);
+            s.buttons = 0;
+            simRun(&s, 0.1, 250);
+        }
+        check(SCCoreCurrentSet(&layers) == 1 && layers == 1, @"the second set with its layer");
+        gConfig[@"set2.layer1.mapA"] = @"y";
+        SCCoreReloadSettings(others);
+        simRun(&s, 0.1, 250);
+        check(SCCoreCurrentSet(&layers) == !others && layers == !others, @"in set %d with layers %d after a change of %@", SCCoreCurrentSet(NULL), layers, others ? @"everything" : @"a key");
+        take();
+        s.buttons = SC_BTN_A;
+        simRun(&s, 0.1, 250);
+        check(take().buttons == (uint32_t)(others ? SC_BTN_A : SC_BTN_Y), @"A does what it does there (0x%x)", take().buttons);
+    }
+}
+
+// The test button of the flick stick's page.
+static void testTurnCamera(void) {
+    begin("turn", @{ @"rightPad": @"flickStick", @"rightPadTurnSpeed": @"180", @"rightPadMinOutput": @"0" });
+    Sim s = simMake(SCReportStateA);
+    simRun(&s, 1.0, 250);               // until the pace of the reports is known
+    check(take().rx == 0, @"nothing at first");
+    check(SCCoreTurnCamera(SCSourceRightPad, 90) && !SCCoreTurnCamera(SCSourceRightStick, 90), @"only the flick stick turns it");
+    double turnedBy = 0;
+    for (int i = 0; i < 250; i++) { simStep(&s, 0.004); turnedBy += take().rx * 180 * 0.004; }
+    check(near(turnedBy, 90, 4) && take().rx == 0, @"a game that turns at 180 degrees/second has turned by 90 degrees (%.1f)", turnedBy);
+
+    SCCoreSetLinkReady(NO);
+    check(!SCCoreTurnCamera(SCSourceRightPad, 360), @"nothing turns without a controller");
+    SCCoreSetLinkReady(YES);
+    double most = 0;
+    for (int i = 0; i < 250; i++) { simStep(&s, 0.004); most = fmax(most, fabs(take().rx)); }
+    check(most == 0, @"and it is not kept for the next one (%.3f)", most);
 }
 
 // Time passing without a report, as the transport tells it: every 50 ms.
@@ -865,12 +1075,12 @@ static void testExtraButtons(void) {
     check(logHas(@"leftPad = 'mouse' (the test) is not understood"), @"as does an unknown behavior");
     check(logHas(@"stickDeadZone = 3 is outside 0..0.9; using 0.08"), @"and a number out of its range");
     NSUInteger lines = gLog.count;
-    SCCoreReloadSettings();
+    SCCoreReloadSettings(NO);
     check(gLog.count == lines, @"reading the settings again does not repeat the complaints");
 
     // As far as the example says, and not further.
     NSDictionary<NSString *, NSArray<NSString *> *> *limits = @{ @"stickDeadZone": @[@"0", @"0.9", @"-0.01", @"0.91"], @"padHapticStrength": @[@"0.1", @"3", @"0.09", @"3.1"],
-                                                                 @"padTickDistance": @[@"0.02", @"1", @"0.01", @"1.1"], @"gyroStickFullScale": @[@"1", @"10000", @"0", @"10001"] };
+                                                                 @"padTickDistance": @[@"0.02", @"1", @"0.01", @"1.1"] };
     for (NSString *key in limits) {
         for (NSUInteger i = 0; i < 4; i++) {
             begin("limits", @{ key: limits[key][i] });
@@ -934,7 +1144,7 @@ static void testReload(void) {
     check(take().buttons == (SC_BTN_A | SC_BTN_X), @"L4 presses A at first");
     gConfig[@"mapL4"] = @"b";
     gConfig[@"mapR4"] = @"y";
-    SCCoreReloadSettings();
+    SCCoreReloadSettings(NO);
     simRun(&s, 0.05, 250);
     take();
     check(take().buttons == SC_BTN_X, @"with a new command A is let go, B waits for the next press, X does not notice (0x%x)", take().buttons);
@@ -944,12 +1154,11 @@ static void testReload(void) {
     simRun(&s, 0.05, 250);
     take();
     check(take().buttons == (SC_BTN_B | SC_BTN_Y), @"then L4 presses B and R4 presses Y (0x%x)", take().buttons);
-    SCLayout *layout = malloc(sizeof(SCLayout));
-    SCCoreCopyLayout(layout);
+    SCProfile *profile = SCCoreCopyProfile();
     SCCommandList list;
-    SCLayoutGetCommands(layout, SCInputL4, &list);
-    check(list.count == 1 && list.commands[0].targets[0] == SCTargetB, @"the layout in effect can be read");
-    free(layout);
+    SCLayoutGetCommands(&profile->sets[0]->layout, SCInputL4, &list);
+    check(profile->setCount == 1 && list.count == 1 && list.commands[0].targets[0] == SCTargetB, @"what is in effect can be read");
+    SCProfileFree(profile);
 
     // The same for what is not part of the layout.
     s.buttons = 0; s.lx = 6000;
@@ -957,20 +1166,20 @@ static void testReload(void) {
     check(take().lx > 0.05, @"a small deflection is seen (%.3f)", take().lx);
     gConfig[@"stickDeadZone"] = @"0.3";
     gConfig[@"padHaptics"] = @"0";
-    SCCoreReloadSettings();
+    SCCoreReloadSettings(NO);
     simRun(&s, 0.05, 250);
     check(take().lx == 0, @"and is within the dead zone once that is wider (%.3f)", take().lx);
     s.buttons = SC_BTN_RPAD_TOUCH | SC_BTN_RPAD_CLICK;
     simRun(&s, 0.05, 250);
     check(gPulses.count == 0, @"haptic pulses can be switched off (%@)", gPulses);
     gConfig[@"gyroStick"] = @"always";
-    SCCoreReloadSettings();
+    SCCoreReloadSettings(NO);
     s.buttons = 0; s.lx = 0; s.rateDps = SCVec3Make(0, 0, 100);
     simRun(&s, 0.3, 250);
     check(take().rx < -0.3, @"and the gyro can be put on the stick (%.3f)", take().rx);
     [gLog removeAllObjects];
     SCCoreLogSettings();
-    check(logHas(@"mapR4 = y") && logHas(@"stick dead zone 0.30") && logHas(@"gyro to right stick on"), @"the log lists what is in effect when asked (%@)", gLog);
+    check(logHas(@"mapR4 = y") && logHas(@"gyro = camera; gyroEnable = always") && logHas(@"stick dead zone 0.30"), @"the log lists what is in effect when asked (%@)", gLog);
 }
 
 static void testOverlayButton(void) {
@@ -1166,6 +1375,10 @@ int main(void) {
         testLayoutChange();
         testWorldSteer();
         testGyroStickOffByDefault();
+        testGyroCamera();
+        testGyroTilt();
+        testSets();
+        testTurnCamera();
         testRightPadDefault();
         testRightPadSwipe();
         testLeftPadDpad();

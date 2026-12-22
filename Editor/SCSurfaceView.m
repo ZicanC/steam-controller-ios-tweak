@@ -33,11 +33,14 @@ static BOOL isTrigger(SCSource s) { return s == SCSourceLeftTrigger || s == SCSo
 }
 
 + (CGFloat)heightForSource:(SCSource)source layout:(const SCLayout *)layout {
-    SCBehavior behavior = (SCBehavior)layout->behavior[source];
-    if (source == SCSourceDpad || source == SCSourceButtons) return 0;
-    if (isTrigger(source)) return behavior == SCBehaviorTrigger ? 56 : 0;
-    if (behavior == SCBehaviorAsJoystick) return layout->values[source][SCSetEdgeSpin] > 0 ? 180 : 0;
-    return behavior == SCBehaviorJoystick || behavior == SCBehaviorDirectionalPad || behavior == SCBehaviorButtonPad ? 180 : 0;
+    if (source == SCSourceDpad || source == SCSourceButtons || source == SCSourceGyro) return 0;
+    switch (layout->behavior[source]) {
+        case SCBehaviorTrigger: return 56;
+        case SCBehaviorAsJoystick: return layout->values[source][SCSetEdgeSpin] > 0 ? 180 : 0;
+        case SCBehaviorJoystick: case SCBehaviorDirectionalPad: case SCBehaviorButtonPad:
+        case SCBehaviorWheel: case SCBehaviorFlickStick: case SCBehaviorSwipe: return 180;
+        default: return 0;
+    }
 }
 
 - (void)showLayout:(const SCLayout *)layout stickDeadZone:(double)stickDeadZone {
@@ -120,6 +123,9 @@ static void dashed(UIBezierPath *path, UIColor *color) {
         }
     }
     if (_behavior == SCBehaviorJoystick) [self drawDeadZoneAt:center half:half active:active dead:dead];
+    if (_behavior == SCBehaviorWheel) [self drawNotchesAt:center half:half active:active];
+    if (_behavior == SCBehaviorFlickStick) [self drawFlickAt:center half:half active:active];
+    if (_behavior == SCBehaviorSwipe) [self drawSwipesAt:center half:half];
     BOOL edgeSpin = _behavior == SCBehaviorAsJoystick && _values[SCSetEdgeSpin] > 0;
     if (edgeSpin || _behavior == SCBehaviorDirectionalPad || _behavior == SCBehaviorJoystick) {
         dashed(circle(center, (CGFloat)(_values[edgeSpin ? SCSetEdgeRadius : SCSetRingRadius] / kFull) * half), [UIColor systemOrangeColor]);
@@ -153,6 +159,87 @@ static void dashed(UIBezierPath *path, UIColor *color) {
     }
     [[UIColor secondarySystemGroupedBackgroundColor] setFill];
     [circle(center, (CGFloat)(_values[SCSetDeadZone] / kFull) * half) fill];
+}
+
+static CGPoint around(CGPoint center, double degrees, CGFloat distance) {      // clockwise from the top
+    return CGPointMake(center.x + (CGFloat)sin(degrees * M_PI / 180) * distance, center.y - (CGFloat)cos(degrees * M_PI / 180) * distance);
+}
+
+// A line for every notch, as far apart as the thumb has to go for it. Where the first one is
+// depends on where the thumb lands; only the distance is meant.
+- (void)drawNotchesAt:(CGPoint)center half:(CGFloat)half active:(UIColor *)active {
+    int motion = isPad(_source) ? _values[SCSetWheelMotion] : SCWheelCircular;
+    double step = MAX(_values[SCSetWheelStep], 1);
+    UIBezierPath *lines = [UIBezierPath bezierPath];
+    [active setFill];
+    UIRectFillUsingBlendMode(CGRectMake(center.x - half, center.y - half, 2 * half, 2 * half), kCGBlendModeNormal);
+    if (motion == SCWheelCircular) {
+        for (double at = 0; at < 360 - step / 2; at += step) {
+            [lines moveToPoint:center];
+            [lines addLineToPoint:around(center, at, half * 1.5)];
+        }
+    } else {
+        CGFloat distance = (CGFloat)(step / SC_WHEEL_TRAVEL) * half;
+        for (CGFloat at = 0; at < half; at += distance) {
+            for (int side = at > 0 ? -1 : 1; side <= 1; side += 2) {
+                CGFloat x = motion == SCWheelHorizontal ? side * at : half, y = motion == SCWheelHorizontal ? half : side * at;
+                [lines moveToPoint:CGPointMake(center.x + (motion == SCWheelHorizontal ? x : -x), center.y + (motion == SCWheelHorizontal ? -y : y))];
+                [lines addLineToPoint:CGPointMake(center.x + x, center.y + y)];
+            }
+        }
+    }
+    lines.lineWidth = 1.5;
+    [self.tintColor setStroke];
+    [lines stroke];
+    if (motion != SCWheelCircular) return;
+    [[UIColor secondarySystemGroupedBackgroundColor] setFill];
+    [circle(center, (CGFloat)(_values[SCSetDeadZone] / kFull) * half) fill];
+}
+
+// Past the ring the view turns; the lines are the directions it can turn to.
+- (void)drawFlickAt:(CGPoint)center half:(CGFloat)half active:(UIColor *)active {
+    CGFloat radius = (CGFloat)(_values[SCSetFlickRadius] / kFull) * half;
+    UIBezierPath *outside = [UIBezierPath bezierPathWithRect:CGRectMake(center.x - half, center.y - half, 2 * half, 2 * half)];
+    [outside appendPath:circle(center, radius)];
+    outside.usesEvenOddFillRule = YES;
+    [active setFill];
+    [outside fill];
+    int directions = 0;
+    switch (_values[SCSetFlickSnap]) {
+        case SCFlickSnapEighths:  directions = 8; break;
+        case SCFlickSnapSixths:   directions = 6; break;
+        case SCFlickSnapQuarters: directions = 4; break;
+        case SCFlickSnapHalves:   directions = 2; break;
+        case SCFlickForwardOnly:  directions = 1; break;
+        default: break;
+    }
+    UIBezierPath *lines = [UIBezierPath bezierPath];
+    for (int i = 0; i < directions; i++) {
+        [lines moveToPoint:around(center, i * 360.0 / directions, radius)];
+        [lines addLineToPoint:around(center, i * 360.0 / directions, half * 1.5)];
+    }
+    lines.lineWidth = 2.5;
+    [self.tintColor setStroke];
+    [lines stroke];
+}
+
+// How far a swipe is. It can begin anywhere; here it does in the middle.
+- (void)drawSwipesAt:(CGPoint)center half:(CGFloat)half {
+    CGFloat distance = (CGFloat)(_values[SCSetSwipeDistance] / kFull) * half, head = MIN(distance * 0.5, 9);
+    UIBezierPath *arrows = [UIBezierPath bezierPath];
+    for (int way = 0; way < 4; way++) {
+        CGPoint tip = around(center, way * 90, distance);
+        [arrows moveToPoint:center];
+        [arrows addLineToPoint:tip];
+        [arrows moveToPoint:around(tip, way * 90 + 145, head)];
+        [arrows addLineToPoint:tip];
+        [arrows addLineToPoint:around(tip, way * 90 - 145, head)];
+    }
+    arrows.lineWidth = 2.5;
+    arrows.lineCapStyle = kCGLineCapRound;
+    arrows.lineJoinStyle = kCGLineJoinRound;
+    [self.tintColor setStroke];
+    [arrows stroke];
 }
 
 - (void)drawDeadZoneAt:(CGPoint)center half:(CGFloat)half active:(UIColor *)active dead:(UIColor *)dead {

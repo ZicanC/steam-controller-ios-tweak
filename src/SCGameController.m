@@ -1281,8 +1281,8 @@ static void evaluate(void) {
         } else if (nativeState == 1) {
             SCLog(@"gc: *** NATIVE STEAM CONTROLLER PRESENT: %@ %@. The OS supports this controller itself, so the fake controller is NOT "
                   @"published (native = preferNative): buttons and sticks come from the OS, this tweak only redirects CoreMotion. "
-                  @"The gyro-to-stick mapping (gyroStick) is NOT applied in this mode, because it only exists on the fake controller's "
-                  @"right stick. \"native = preferFake\" in SCTweak.conf switches to the tweak's own controller (and hides the OS's one "
+                  @"Nothing of the layout (mappings, trackpads, the gyro on a stick) is applied in this mode, because it only exists on the "
+                  @"fake controller. \"native = preferFake\" in SCTweak.conf switches to the tweak's own controller (and hides the OS's one "
                   @"from the game); native = both lists the two side by side. ***", describe(native), describeNativeMatch(native));
         } else {
             SCLog(@"gc: *** NATIVE STEAM CONTROLLER PRESENT: %@ %@; native = %@, so the fake controller is published %@. ***",

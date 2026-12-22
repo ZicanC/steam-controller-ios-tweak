@@ -12,6 +12,9 @@ void SCOverlayStart(void);
 // A control of the controller that opens and closes the menu was pressed. Any thread.
 void SCOverlayRequested(void);
 
+// The controls changed to another action set, counted from 0. Any thread.
+void SCOverlaySetChanged(int set);
+
 // One-line summary for the periodic status line. Any thread.
 NSString *SCOverlayStatusLine(void);
 

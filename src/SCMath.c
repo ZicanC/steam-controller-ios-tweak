@@ -1,12 +1,11 @@
 // SCMath — see SCMath.h.
 
 #include "SCMath.h"
+#include "SCPlainText.h"
 #include "SCProtocol.h"
 
-#include <ctype.h>
 #include <math.h>
 #include <stddef.h>
-#include <string.h>
 
 static inline double clampd(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -24,7 +23,7 @@ bool SCAxisMapParse(const char *text, SCAxisMap *out) {
     bool used[3] = { false, false, false };
     for (int i = 0; i < 3; i++) {
         char sign = text[2 * i];
-        int axis = tolower((unsigned char)text[2 * i + 1]) - 'x';
+        int axis = SCToSmall(text[2 * i + 1]) - 'x';
         if ((sign != '+' && sign != '-') || axis < 0 || axis > 2 || used[axis]) return false;
         used[axis] = true;
         map.index[i] = (int8_t)axis;
@@ -253,6 +252,13 @@ SCVec3 SCGyroBiasUpdate(SCGyroBias *state, SCVec3 r, SCVec3 accel, double dt) {
 static const double kMinOutputRampDps = 4.0;
 
 void SCGyroStickReset(SCGyroStick *state) { memset(state, 0, sizeof(*state)); }
+
+void SCTilt(SCVec3 gravity, double *steer, double *pitch) {
+    double length = SCVec3Length(gravity);
+    if (!(length > 0.1)) return;
+    *steer = asin(clampd(gravity.x / length, -1.0, 1.0)) * 180.0 / M_PI;
+    if (hypot(gravity.y, gravity.z) > 0.2 * length) *pitch = atan2(gravity.z, -gravity.y) * 180.0 / M_PI;
+}
 
 void SCGyroStickAccumulate(SCGyroStick *state, const SCGyroStickConfig *config,
                            SCVec3 rateDps, double dt, bool active) {
